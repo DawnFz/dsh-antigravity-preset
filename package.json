@@ -1,0 +1,77 @@
+{
+  "name": "dsh-antigravity-preset",
+  "version": "0.8.2",
+  "description": "Google Antigravity 行为规范与工具集，支持双模型 Orchestrator、原生 Swarm 协作与 9 段式压缩。",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "antigravity",
+    "preset"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/DawnFz/dsh-antigravity-preset.git"
+  },
+  "homepage": "https://github.com/DawnFz/dsh-antigravity-preset#readme",
+  "bugs": {
+    "url": "https://github.com/DawnFz/dsh-antigravity-preset/issues"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./prompt": "./prompt-text.js",
+    "./client": "./client.js",
+    "./compaction": "./compaction.js",
+    "./sections": "./sections.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json",
+    "./focus": "./focus.js",
+    "./orchestrator": "./orchestrator.js",
+    "./swarm": "./swarm.js",
+    "./swarm-worktree": "./swarm-worktree.js",
+    "./swarm-approval": "./swarm-approval.js",
+    "./projections": "./projections.js",
+    "./llm-routes": "./llm-routes.js",
+    "./tools": "./tools.js",
+    "./adapters": "./adapters.js"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "prompt-text.js",
+    "sections.js",
+    "compaction.js",
+    "focus.js",
+    "orchestrator.js",
+    "swarm.js",
+    "swarm-worktree.js",
+    "swarm-approval.js",
+    "projections.js",
+    "llm-routes.js",
+    "adapters.js",
+    "tools.js",
+    "cordis.patch.yml",
+    "skills/*/SKILL.md",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-ui-conversation", "@deepseek-ai/dsh-client-ui-chat", "@deepseek-ai/dsh-client-ui-tool", "@deepseek-ai/dsh-client-locale"]
+    }
+  }
+}

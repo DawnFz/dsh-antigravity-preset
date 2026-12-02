@@ -1,0 +1,781 @@
+/**
+ * Dual-model Orchestrator plugin (Planner <-> Executor <-> Reviewer) for
+ * `dsh-antigravity-preset`.
+ *
+ * When inactive (the default), this plugin adds zero tools, zero prompt tokens,
+ * and passes through every lifecycle hook untouched. Once activated via
+ * `/orchestrator on`, it drives Antigravity's read-only planning -> execution ->
+ * friction hand-back -> auto-review -> planner-reset loop over native DSH seams:
+ * - `agent.model.select()` for step-boundary route switching;
+ * - `tools/pre-execute` for read-only hard enforcement in planning/reviewing;
+ * - `tools/post-execute` (`additionalContexts`) for non-blocking friction hand-back;
+ * - `agent/turn-stopping` (`agent.steer`) for post-mutation review and next-turn reset.
+ *
+ * Registers zero Cordis services so it mounts safely inside an isolated preset.
+ * @module dsh-antigravity-preset/orchestrator
+ */
+
+import { loadDefineTool, resolveHostModule } from './adapters.js';
+import {
+  STORAGE_DOMAIN_NAME,
+  acquireDefaultsDomain,
+  formatAvailableRoutes,
+  listAvailableRoutes,
+  parseRouteSpec,
+  readOrchestratorDefaults,
+  validateRoute,
+  writeOrchestratorDefaults,
+} from './llm-routes.js';
+import {
+  ORCHESTRATOR_EVENTS,
+  createOrchestratorProjection,
+  formatRoute,
+  normalizeRoute,
+  registerAntigravityCommand,
+  sameSelection,
+} from './projections.js';
+
+export const name = 'antigravity-orchestrator';
+export const inject = ['tools', 'systemPrompt', 'sessionProjections', 'agents', 'llm'];
+
+const MUTATION_TOOLS = new Set([
+  'write_file',
+  'edit_file',
+  'write',
+  'edit',
+  'apply_patch',
+  'str_replace_editor',
+]);
+
+const ORCHESTRATOR_TOOLS = new Set([
+  'orchestrator_handoff_to_executor',
+  'orchestrator_request_replan',
+]);
+
+const SHELL_TOOLS = new Set(['run_command', 'pwsh', 'bash']);
+
+const HOT_FILE_EDIT_THRESHOLD = 4;
+
+const COMMAND_USAGE = [
+  'Usage:',
+  '  /orchestrator status                         Show current phase and routes',
+  '  /orchestrator models                         List available provider/model routes',
+  '  /orchestrator on <planner> <executor>        Enable dual-model orchestration',
+  '  /orchestrator on <executor>                  Keep current model as Planner',
+  '  /orchestrator off                            Disable orchestration',
+  '  /orchestrator set planner|executor <route>   Update & save default route',
+  '  /orchestrator config auto-review on|off      Toggle post-edit auto-review',
+  '  /orchestrator config friction <1-10>         Set consecutive failure threshold',
+  '  /orchestrator phase planning|executing       Manually switch active phase',
+].join('\n');
+
+function isRootAgent(agent) {
+  return agent !== undefined && agent.session?.header?.origin !== 'subagent';
+}
+
+function buildPhasePrompt(state) {
+  const plannerLabel = formatRoute(state.planner);
+  const executorLabel = formatRoute(state.executor);
+  const header = `<orchestrator_mode phase="${state.phase}" planner="${plannerLabel}" executor="${executorLabel}">`;
+
+  if (state.phase === 'planning') {
+    return `${header}
+You are the Orchestrator Planner (${plannerLabel}). Your job is to explore the minimum needed context, eliminate ambiguity, and produce a concrete plan before any code changes happen.
+- This phase is READ-ONLY: file mutation tools (\`write_file\`, \`edit_file\`) are blocked until you hand off.
+- For trivial 1-2 step tasks, call \`orchestrator_handoff_to_executor\` immediately with \`fast_track: true\` and concise instructions.
+- For non-trivial tasks, specify the exact files, symbols, ordered edits, verification commands, and \`replan_triggers\` (when the executor must hand back).
+- Pure questions requiring no edits can be answered directly without handing off.
+- When ready to implement, call \`orchestrator_handoff_to_executor\`; the executor (${executorLabel}) will take over on the very next step.
+</orchestrator_mode>`;
+  }
+
+  if (state.phase === 'executing') {
+    return `${header}
+You are the Executor (${executorLabel}) carrying out the planner's plan.
+- Execute the plan step by step, follow existing repo conventions, and verify edits with relevant tests or checks.
+- Do NOT improvise past major unexpected findings, missing assumptions, 2+ consecutive failures, or unchosen design trade-offs.
+- If a replan trigger fires or execution hits friction, call \`orchestrator_request_replan\` with a concise \`reason\` and \`summary\` so the planner (${plannerLabel}) can revise the plan.
+</orchestrator_mode>`;
+  }
+
+  if (state.phase === 'reviewing') {
+    return `${header}
+You are the Orchestrator Planner (${plannerLabel}) reviewing the executor's completed changes.
+- Verify that all planned edits, edge cases, and test checks are genuinely complete and accurate (this phase is READ-ONLY).
+- If everything is verified, present your concise final reply to the user.
+- If fixes or missing steps remain, call \`orchestrator_handoff_to_executor\` with targeted corrective instructions for the executor (${executorLabel}).
+</orchestrator_mode>`;
+  }
+
+  return '';
+}
+
+function tokenizeArgs(rawInput) {
+  const tokens = [];
+  const pattern = /"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|(\S+)/g;
+  let match;
+  while ((match = pattern.exec(rawInput)) !== null) {
+    tokens.push(match[1] ?? match[2] ?? match[3]);
+  }
+  return tokens;
+}
+
+function firstTextBlock(content) {
+  if (!Array.isArray(content)) return '';
+  for (const block of content) {
+    if (block?.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+      return block.text.trim();
+    }
+  }
+  return '';
+}
+
+function clipText(text, max = 180) {
+  const singleLine = String(text ?? '').replace(/\s+/g, ' ').trim();
+  if (singleLine.length <= max) return singleLine;
+  return `${singleLine.slice(0, max - 1)}…`;
+}
+
+/**
+ * Detect whether a finished tool result represents an execution failure.
+ * Non-zero shell exits are treated as failures even when the tool envelope itself
+ * returns `isError: false`.
+ */
+function detectToolFailure(exec, result) {
+  if (ORCHESTRATOR_TOOLS.has(exec.name)) return { failed: false };
+  if (result?.isError === true) {
+    const snippet = clipText(result.error?.message || firstTextBlock(result.content) || `${exec.name} failed`);
+    return { failed: true, summary: snippet };
+  }
+  if (SHELL_TOOLS.has(exec.name)) {
+    const exitCode = result?.value?.exitCode;
+    if (typeof exitCode === 'number' && exitCode !== 0) {
+      return { failed: true, summary: `${exec.name} exited with code ${exitCode}` };
+    }
+    const text = firstTextBlock(result?.content);
+    const match = /^Command exited with code (?!0\.)(-?\d+)\./.exec(text);
+    if (match) {
+      return { failed: true, summary: `${exec.name} exited with code ${match[1]}` };
+    }
+  }
+  return { failed: false };
+}
+
+function formatStatusReport(state, savedDefaults) {
+  const planner = state.planner ?? savedDefaults.planner ?? null;
+  const executor = state.executor ?? savedDefaults.executor ?? null;
+  const autoReview = state.enabled ? state.autoReview : (savedDefaults.autoReview ?? state.autoReview);
+  const frictionThreshold = state.enabled
+    ? state.frictionThreshold
+    : (savedDefaults.frictionThreshold ?? state.frictionThreshold);
+
+  const headerLine = state.enabled
+    ? `Orchestrator: ON (phase: ${state.phase}) | Planner: ${formatRoute(planner)} | Executor: ${formatRoute(executor)}`
+    : `Orchestrator: OFF | Planner: ${formatRoute(planner)} | Executor: ${formatRoute(executor)}`;
+
+  return [
+    headerLine,
+    `Auto-review after edits: ${autoReview ? 'on' : 'off'} | Friction threshold: ${frictionThreshold} | Session handoffs: ${state.handoffCount}`,
+    ...(state.lastTransition ? [`Last transition: ${state.lastTransition.from} -> ${state.lastTransition.to} (${state.lastTransition.kind}: ${state.lastTransition.reason || 'n/a'})`] : []),
+    '',
+    COMMAND_USAGE,
+  ].join('\n');
+}
+
+function mutationTargetPath(args) {
+  const raw = args?.Path ?? args?.path ?? args?.file_path ?? args?.filePath;
+  return typeof raw === 'string' && raw.trim() ? raw.trim().replaceAll('\\', '/') : null;
+}
+
+/**
+ * Register Orchestrator projection, prompt section, handoff tools, lifecycle hooks,
+ * and `/orchestrator` slash command inside the Antigravity preset scope.
+ * @param ctx - Cordis preset plugin context.
+ */
+export async function apply(ctx) {
+  const [defineTool, { z: zod }, { createUserMessage }, sessionMod, brandMod, scopeMod] = await Promise.all([
+    loadDefineTool(ctx),
+    resolveHostModule(ctx, 'zod'),
+    resolveHostModule(ctx, '@deepseek-ai/dsh-llm'),
+    resolveHostModule(ctx, '@deepseek-ai/dsh-session').catch(() => ({})),
+    resolveHostModule(ctx, '@deepseek-ai/dsh-brand').catch(() => ({ brandString: (s) => s })),
+    resolveHostModule(ctx, '@deepseek-ai/dsh-scope').catch(() => ({})),
+  ]);
+  const brandString = typeof brandMod?.brandString === 'function' ? brandMod.brandString : (s) => s;
+  const scopeKey = typeof scopeMod?.scopeOf === 'function' ? scopeMod.scopeOf(ctx) : undefined;
+  const SessionClass = sessionMod?.Session;
+  const appendPluginRecord = sessionMod?.appendPluginRecord;
+
+  const recordEvent = (session, type, data) => {
+    if (SessionClass && typeof appendPluginRecord === 'function' && session instanceof SessionClass) {
+      return appendPluginRecord(session, type, data);
+    }
+    return session.append(type, data);
+  };
+
+  const projectionHandle = await ctx.sessionProjections.register(createOrchestratorProjection(zod));
+  let disposed = false;
+  ctx.effect?.(() => () => {
+    disposed = true;
+  }, 'antigravity-orchestrator: lifecycle');
+
+  const readState = (session) => projectionHandle.stateOf(session);
+  const isActiveRoot = (agent) => isRootAgent(agent) && readState(agent.session).enabled === true;
+
+  const frictionBySession = new WeakMap();
+  const getTracker = (session) => {
+    let tracker = frictionBySession.get(session);
+    if (!tracker) {
+      tracker = { consecutiveErrors: 0, editCounts: new Map(), recentErrors: [] };
+      frictionBySession.set(session, tracker);
+    }
+    return tracker;
+  };
+  const resetTracker = (session) => {
+    const tracker = frictionBySession.get(session);
+    if (!tracker) return;
+    tracker.consecutiveErrors = 0;
+    tracker.editCounts.clear();
+    tracker.recentErrors.length = 0;
+  };
+
+  async function ensureDefaultsDomain() {
+    const storageDomain = typeof ctx.get === 'function' ? ctx.get('storageDomain') : ctx.storageDomain;
+    const existing = storageDomain?.get?.(STORAGE_DOMAIN_NAME);
+    if (existing) return existing;
+    const { domain } = await acquireDefaultsDomain(ctx, zod);
+    return domain;
+  }
+
+  function registerClosedTool(definition, options) {
+    const tool = defineTool(definition);
+    tool.parameters.additionalProperties = false;
+    ctx.tools.register(tool, options);
+  }
+
+  // ── System Prompt Section ───────────────────────────────────────────────────
+  ctx.systemPrompt.section({
+    name: 'antigravity:orchestrator',
+    order: (ctx.systemPrompt.getSectionOrder?.('PLAN_POLICY') ?? 500) + 10,
+    interpolate: false,
+    text: ({ agent }) => (isActiveRoot(agent) ? buildPhasePrompt(readState(agent.session)) : ''),
+  });
+
+  // ── Conditional Handoff Tools (0 token cost when Orchestrator is OFF) ───────
+  const handoffOutput = {
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        ok: { type: 'boolean', required: true },
+        phase: { type: 'string', required: true },
+        route: { type: 'string', required: true },
+      },
+    },
+    render: (_args, value) => [{
+      type: 'text',
+      text: value.phase === 'executing'
+        ? `Switched to executor (${value.route}). Carry out the plan above.`
+        : `Returned to planner (${value.route}). Review the report and revise the plan.`,
+    }],
+  };
+
+  registerClosedTool({
+    name: 'orchestrator_handoff_to_executor',
+    description: 'Planner-only handoff: deliver a concrete plan and switch the next step to the faster Executor model.',
+    parameters: {
+      plan: {
+        type: 'string',
+        required: true,
+        description: 'Actionable implementation plan: target files/symbols, concrete changes, and verification steps.',
+      },
+      replan_triggers: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Explicit conditions under which the executor should call orchestrator_request_replan.',
+      },
+      fast_track: {
+        type: 'boolean',
+        description: 'Set true for small 1-2 step edits that do not need a detailed plan.',
+      },
+    },
+    output: handoffOutput,
+    async execute(args, exec) {
+      if (!isActiveRoot(exec.agent)) {
+        throw new Error('orchestrator_handoff_to_executor is only available when Orchestrator is active in a root session');
+      }
+      const state = readState(exec.agent.session);
+      if (state.phase !== 'planning' && state.phase !== 'reviewing') {
+        throw new Error(`orchestrator_handoff_to_executor requires planning or reviewing phase (currently "${state.phase}")`);
+      }
+      const plan = typeof args.plan === 'string' ? args.plan.trim() : '';
+      if (!plan) throw new Error('orchestrator_handoff_to_executor requires a non-empty `plan`');
+      if (!state.executor) throw new Error('Orchestrator executor route is not configured');
+
+      resetTracker(exec.agent.session);
+      recordEvent(exec.agent.session, ORCHESTRATOR_EVENTS.handoff, {
+        from: state.phase,
+        to: 'executing',
+        reason: args.fast_track ? 'fast-track handoff' : 'plan ready',
+      });
+      exec.agent.model.select(state.executor);
+      return { ok: true, phase: 'executing', route: formatRoute(state.executor) };
+    },
+    presentCall: (args) => ({
+      card: 'generic',
+      title: args.fast_track ? 'Fast-track handoff to executor' : 'Handoff plan to executor',
+      kind: 'other',
+      rawInput: args,
+    }),
+  }, { when: ({ agent }) => isActiveRoot(agent) });
+
+  registerClosedTool({
+    name: 'orchestrator_request_replan',
+    description: 'Executor-only hand-back: return control to the Orchestrator Planner when a replan trigger fires, assumptions fail, or a design choice arises.',
+    parameters: {
+      reason: {
+        type: 'string',
+        required: true,
+        description: 'Short explanation of why the current plan cannot proceed cleanly.',
+      },
+      summary: {
+        type: 'string',
+        required: true,
+        description: 'What has already been completed and what blocker or unexpected finding occurred.',
+      },
+    },
+    output: handoffOutput,
+    async execute(args, exec) {
+      if (!isActiveRoot(exec.agent)) {
+        throw new Error('orchestrator_request_replan is only available when Orchestrator is active in a root session');
+      }
+      const state = readState(exec.agent.session);
+      if (state.phase !== 'executing') {
+        throw new Error(`orchestrator_request_replan is only valid in executing phase (currently "${state.phase}")`);
+      }
+      const reason = typeof args.reason === 'string' ? args.reason.trim() : '';
+      const summary = typeof args.summary === 'string' ? args.summary.trim() : '';
+      if (!reason || !summary) {
+        throw new Error('orchestrator_request_replan requires non-empty `reason` and `summary`');
+      }
+      if (!state.planner) throw new Error('Orchestrator planner route is not configured');
+
+      resetTracker(exec.agent.session);
+      recordEvent(exec.agent.session, ORCHESTRATOR_EVENTS.handoff, {
+        from: 'executing',
+        to: 'planning',
+        reason,
+      });
+      exec.agent.model.select(state.planner);
+      return { ok: true, phase: 'planning', route: formatRoute(state.planner) };
+    },
+    presentCall: (args) => ({
+      card: 'generic',
+      title: 'Request replan from planner',
+      kind: 'other',
+      rawInput: args,
+    }),
+  }, { when: ({ agent }) => isActiveRoot(agent) });
+
+  // ── Read-Only Guard in Planning / Reviewing ─────────────────────────────────
+  ctx.on('tools/pre-execute', async (exec, next) => {
+    if (isActiveRoot(exec.agent)) {
+      const state = readState(exec.agent.session);
+      if ((state.phase === 'planning' || state.phase === 'reviewing') && MUTATION_TOOLS.has(exec.name)) {
+        return {
+          kind: 'deny',
+          reason: `Orchestrator is in read-only ${state.phase} phase (${formatRoute(state.planner)}). Call orchestrator_handoff_to_executor before modifying files.`,
+        };
+      }
+    }
+    return next();
+  });
+
+  // ── Execution Tracking & Automatic Friction Hand-Back ───────────────────────
+  ctx.on('tools/post-execute', async (exec, result, next) => {
+    const downstream = await next();
+    if (!isActiveRoot(exec.agent)) return downstream;
+    const state = readState(exec.agent.session);
+    if (
+      state.phase === 'planning'
+      && exec.name === 'exit_plan_mode'
+      && result?.isError !== true
+      && result?.value?.approved === true
+      && state.executor
+    ) {
+      resetTracker(exec.agent.session);
+      recordEvent(exec.agent.session, ORCHESTRATOR_EVENTS.handoff, {
+        from: 'planning',
+        to: 'executing',
+        reason: 'plan approved via exit_plan_mode',
+      });
+      exec.agent.model.select(state.executor);
+      return downstream;
+    }
+    if (state.phase !== 'executing') return downstream;
+
+    const tracker = getTracker(exec.agent.session);
+    if (MUTATION_TOOLS.has(exec.name) && result?.isError !== true) {
+      if (!state.mutatedThisTurn) {
+        recordEvent(exec.agent.session, ORCHESTRATOR_EVENTS.mutated, {});
+      }
+      const target = mutationTargetPath(exec.arguments);
+      if (target) {
+        tracker.editCounts.set(target, (tracker.editCounts.get(target) ?? 0) + 1);
+      }
+    }
+
+    const { failed, summary } = detectToolFailure(exec, result);
+    if (failed) {
+      tracker.consecutiveErrors += 1;
+      tracker.recentErrors.push({ tool: exec.name, summary });
+      if (tracker.recentErrors.length > 4) tracker.recentErrors.shift();
+    } else if (!ORCHESTRATOR_TOOLS.has(exec.name)) {
+      tracker.consecutiveErrors = 0;
+    }
+
+    const hotFile = [...tracker.editCounts.entries()].find(([, count]) => count >= HOT_FILE_EDIT_THRESHOLD);
+    let frictionReason = null;
+    if (tracker.consecutiveErrors >= state.frictionThreshold) {
+      frictionReason = `${tracker.consecutiveErrors} consecutive tool failures`;
+    } else if (failed && hotFile) {
+      frictionReason = `repeated edits (${hotFile[1]}x) to ${hotFile[0]} with ongoing errors`;
+    }
+
+    if (!frictionReason || !state.planner) return downstream;
+
+    const recentLines = tracker.recentErrors
+      .map((item) => `- ${item.tool}: ${item.summary}`)
+      .join('\n');
+    resetTracker(exec.agent.session);
+
+    recordEvent(exec.agent.session, ORCHESTRATOR_EVENTS.friction, { reason: frictionReason });
+    exec.agent.model.select(state.planner);
+
+    const notice = createUserMessage({
+      content: [{
+        type: 'text',
+        text: `[orchestrator friction hand-back]\nExecution hit friction (${frictionReason}) and control has returned to the planner (${formatRoute(state.planner)}).\nRecent failures:\n${recentLines}\nDiagnose the root cause and revise the plan before calling orchestrator_handoff_to_executor again.`,
+      }],
+      source: {
+        kind: 'antigravity-orchestrator',
+        form: 'notice',
+        summary: `Friction hand-back: ${frictionReason}`,
+      },
+    });
+
+    return {
+      ...downstream,
+      additionalContexts: [notice, ...(downstream.additionalContexts ?? [])],
+    };
+  });
+
+  // ── Pre-Step: Clear Friction on User Input & Sync Manual Picker Overrides ───
+  ctx.on('agent/pre-step', async ({ agent, messages, modelSelection }, next) => {
+    if (isRootAgent(agent)) {
+      if (Array.isArray(messages) && messages.some((m) => m?.source?.kind === 'user')) {
+        resetTracker(agent.session);
+      }
+      const state = readState(agent.session);
+      if (state.enabled && modelSelection && state.expectedRoute && !sameSelection(modelSelection, state.expectedRoute)) {
+        const override = normalizeRoute(modelSelection);
+        const rolePatch = state.phase === 'executing' ? { executor: override } : { planner: override };
+        recordEvent(agent.session, ORCHESTRATOR_EVENTS.config, {
+          ...rolePatch,
+          expectedRoute: override,
+        });
+      }
+    }
+    return next();
+  });
+
+  // ── Turn Stopping: Auto-Review & Next-Turn Planner Reset ────────────────────
+  ctx.on('agent/turn-stopping', async ({ agent }) => {
+    if (!isActiveRoot(agent)) return;
+    const state = readState(agent.session);
+    if (!state.planner) return;
+
+    if (state.phase === 'executing' && state.autoReview && state.mutatedThisTurn && !state.reviewedThisTurn) {
+      recordEvent(agent.session, ORCHESTRATOR_EVENTS.phase, {
+        phase: 'reviewing',
+        expectedRoute: state.planner,
+        reason: 'auto-review after file changes',
+      });
+      agent.model.select(state.planner);
+      agent.steer(createUserMessage({
+        content: [{
+          type: 'text',
+          text: '[orchestrator review] Execution finished after modifying files. Verify the diff and test results against the plan: if complete and verified, present your concise final reply; if anything is missing or broken, call orchestrator_handoff_to_executor with targeted fixes.',
+        }],
+        source: {
+          kind: 'antigravity-orchestrator',
+          form: 'notice',
+          summary: 'Orchestrator auto-review',
+        },
+      }));
+      return;
+    }
+
+    if (state.phase !== 'planning') {
+      resetTracker(agent.session);
+      recordEvent(agent.session, ORCHESTRATOR_EVENTS.phase, {
+        phase: 'planning',
+        expectedRoute: state.planner,
+        reason: 'turn completed; reset to planner',
+      });
+      agent.model.select(state.planner);
+    }
+  });
+
+  // ── Plan-Mode Coordination (without crossing isolate: { planMode: true }) ───
+  ctx.on('session/event', (session, event) => {
+    if (event?.type !== 'plan/mode') return;
+    const active = event.data?.active;
+    queueMicrotask(() => {
+      if (disposed) return;
+      const agent = ctx.agents.get(session.id);
+      if (!isActiveRoot(agent)) return;
+      const state = readState(session);
+
+      if (active === true && state.phase === 'executing' && state.planner) {
+        resetTracker(session);
+        recordEvent(session, ORCHESTRATOR_EVENTS.phase, {
+          phase: 'planning',
+          expectedRoute: state.planner,
+          reason: 'entered /plan mode',
+        });
+        agent.model.select(state.planner);
+        return;
+      }
+
+      if (active === false && state.phase === 'planning' && state.executor) {
+        const hasOpenTurn = ctx.agents.turnBoundaryOf?.(session)?.openTurnStartSeq !== null;
+        if (hasOpenTurn) {
+          resetTracker(session);
+          recordEvent(session, ORCHESTRATOR_EVENTS.handoff, {
+            from: 'planning',
+            to: 'executing',
+            reason: 'plan approved via exit_plan_mode',
+          });
+          agent.model.select(state.executor);
+        }
+      }
+    });
+  });
+
+  // ── Optional /orchestrator Slash Command ────────────────────────────────────
+  ctx.effect(() => registerAntigravityCommand(ctx, {
+    name: 'orchestrator',
+    description: 'Configure or toggle dual-model Orchestrator (Planner + Executor)',
+    hint: '[on|off|status|models|set|config|phase]',
+    handler: async ({ agent, rawInput, signal }) => {
+        if (!isRootAgent(agent)) {
+          return { kind: 'error', text: '/orchestrator can only be used in the root session.' };
+        }
+        const tokens = tokenizeArgs(rawInput);
+        const sub = (tokens[0] ?? 'status').toLowerCase();
+        const domain = await ensureDefaultsDomain();
+        const saved = readOrchestratorDefaults(domain);
+        const state = readState(agent.session);
+
+        if (sub === 'status' || sub === 'help') {
+          return { kind: 'success', text: formatStatusReport(state, saved) };
+        }
+
+        if (sub === 'models') {
+          const current = agent.model.current();
+          const catalog = await listAvailableRoutes(ctx.llm);
+          const usableProviders = catalog.filter((entry) => Array.isArray(entry.models) && entry.models.length > 0);
+          const totalModels = usableProviders.reduce((sum, entry) => sum + entry.models.length, 0);
+          const allRoutes = usableProviders.flatMap((entry) => entry.models.map((model) => `${entry.provider}/${model.id}`));
+          const currentId = current ? `${current.provider}/${current.model}` : null;
+          const alt = allRoutes.find((route) => route !== currentId);
+          let exampleLine = '';
+          if (currentId && alt) {
+            exampleLine = `Example: /orchestrator on ${currentId} ${alt}`;
+          } else if (allRoutes.length >= 2) {
+            exampleLine = `Example: /orchestrator on ${allRoutes[0]} ${allRoutes[1]}`;
+          }
+          return {
+            kind: 'success',
+            text: [
+              `Current model: ${formatRoute(current)} | ${totalModels} listable models across ${usableProviders.length} provider(s)`,
+              formatAvailableRoutes(catalog, 20),
+              ...(exampleLine ? ['', exampleLine] : []),
+            ].join('\n'),
+          };
+        }
+
+        if (sub === 'off') {
+          resetTracker(agent.session);
+          recordEvent(agent.session, ORCHESTRATOR_EVENTS.config, { enabled: false });
+          return {
+            kind: 'success',
+            text: `Orchestrator disabled. Staying on ${formatRoute(agent.model.current())}.`,
+          };
+        }
+
+        if (sub === 'on') {
+          const fallbackProvider = agent.model.current()?.provider;
+          let plannerSpec;
+          let executorSpec;
+          const positional = [];
+          for (const token of tokens.slice(1)) {
+            if (token.startsWith('planner=')) plannerSpec = token.slice('planner='.length);
+            else if (token.startsWith('executor=')) executorSpec = token.slice('executor='.length);
+            else positional.push(token);
+          }
+          if (positional.length === 1 && !executorSpec) {
+            executorSpec = positional[0];
+          } else if (positional.length >= 2) {
+            plannerSpec ??= positional[0];
+            executorSpec ??= positional[1];
+          }
+
+          let planner = state.planner ?? saved.planner ?? (agent.model.current() ? normalizeRoute(agent.model.current()) : null);
+          let executor = state.executor ?? saved.executor ?? null;
+
+          try {
+            if (plannerSpec !== undefined) {
+              planner = await validateRoute(ctx.llm, parseRouteSpec(plannerSpec, fallbackProvider), signal);
+            } else if (planner) {
+              planner = await validateRoute(ctx.llm, planner, signal);
+            }
+            if (executorSpec !== undefined) {
+              executor = await validateRoute(ctx.llm, parseRouteSpec(executorSpec, fallbackProvider), signal);
+            } else if (executor) {
+              executor = await validateRoute(ctx.llm, executor, signal);
+            }
+          } catch (error) {
+            return { kind: 'error', text: error instanceof Error ? error.message : String(error) };
+          }
+
+          if (!planner || !executor) {
+            const catalog = await listAvailableRoutes(ctx.llm);
+            return {
+              kind: 'error',
+              text: [
+                'Cannot start Orchestrator without both Planner and Executor routes.',
+                'Example: /orchestrator on <planner-provider/model> <executor-provider/model> (or /orchestrator on <executor-provider/model> to keep current model as Planner).',
+                '',
+                'Available routes:',
+                formatAvailableRoutes(catalog, 20),
+              ].join('\n'),
+            };
+          }
+
+          const autoReview = state.enabled ? state.autoReview : (saved.autoReview ?? state.autoReview);
+          const frictionThreshold = state.enabled
+            ? state.frictionThreshold
+            : (saved.frictionThreshold ?? state.frictionThreshold);
+
+          if (plannerSpec !== undefined || executorSpec !== undefined) {
+            await writeOrchestratorDefaults(domain, { planner, executor });
+          }
+
+          resetTracker(agent.session);
+          recordEvent(agent.session, ORCHESTRATOR_EVENTS.config, {
+            enabled: true,
+            planner,
+            executor,
+            autoReview,
+            frictionThreshold,
+            expectedRoute: planner,
+          });
+          agent.model.select(planner);
+
+          const identicalNote = sameSelection(planner, executor)
+            ? 'Note: Planner and Executor currently use the exact same route and reasoning effort; model switches will be no-ops until one is changed.'
+            : '';
+
+          return {
+            kind: 'success',
+            text: [
+              `Orchestrator enabled (phase: planning) | Planner: ${formatRoute(planner)} | Executor: ${formatRoute(executor)}`,
+              `- Planner: ${formatRoute(planner)}`,
+              `- Executor: ${formatRoute(executor)}`,
+              `- Auto-review after edits: ${autoReview ? 'on' : 'off'} | Friction threshold: ${frictionThreshold}`,
+              ...(identicalNote ? [identicalNote] : []),
+            ].join('\n'),
+          };
+        }
+
+        if (sub === 'set') {
+          const role = tokens[1]?.toLowerCase();
+          const spec = tokens[2];
+          if ((role !== 'planner' && role !== 'executor') || !spec) {
+            return { kind: 'error', text: 'Usage: /orchestrator set planner|executor <provider/model[@effort]>' };
+          }
+          let route;
+          try {
+            route = await validateRoute(ctx.llm, parseRouteSpec(spec, agent.model.current()?.provider), signal);
+          } catch (error) {
+            return { kind: 'error', text: error instanceof Error ? error.message : String(error) };
+          }
+
+          await writeOrchestratorDefaults(domain, { [role]: route });
+          if (state.enabled) {
+            const switchingActive = (role === 'planner' && state.phase !== 'executing')
+              || (role === 'executor' && state.phase === 'executing');
+            recordEvent(agent.session, ORCHESTRATOR_EVENTS.config, {
+              [role]: route,
+              ...(switchingActive ? { expectedRoute: route } : {}),
+            });
+            if (switchingActive) agent.model.select(route);
+          }
+          return {
+            kind: 'success',
+            text: `Saved default ${role} route: ${formatRoute(route)}.`,
+          };
+        }
+
+        if (sub === 'config') {
+          const key = tokens[1]?.toLowerCase();
+          const val = tokens[2]?.toLowerCase();
+          if (key === 'auto-review' && (val === 'on' || val === 'off')) {
+            const autoReview = val === 'on';
+            await writeOrchestratorDefaults(domain, { autoReview });
+            if (state.enabled) recordEvent(agent.session, ORCHESTRATOR_EVENTS.config, { autoReview });
+            return { kind: 'success', text: `Orchestrator auto-review set to ${val}.` };
+          }
+          if (key === 'friction') {
+            const n = Number(val);
+            if (!Number.isInteger(n) || n < 1 || n > 10) {
+              return { kind: 'error', text: 'Friction threshold must be an integer between 1 and 10.' };
+            }
+            await writeOrchestratorDefaults(domain, { frictionThreshold: n });
+            if (state.enabled) recordEvent(agent.session, ORCHESTRATOR_EVENTS.config, { frictionThreshold: n });
+            return { kind: 'success', text: `Orchestrator friction threshold set to ${n}.` };
+          }
+          return { kind: 'error', text: 'Usage: /orchestrator config auto-review on|off or /orchestrator config friction <1-10>' };
+        }
+
+        if (sub === 'phase') {
+          const targetPhase = tokens[1]?.toLowerCase();
+          if (targetPhase !== 'planning' && targetPhase !== 'executing') {
+            return { kind: 'error', text: 'Usage: /orchestrator phase planning|executing' };
+          }
+          if (!state.enabled) {
+            return { kind: 'error', text: 'Orchestrator is off. Run /orchestrator on first.' };
+          }
+          const targetRoute = targetPhase === 'executing' ? state.executor : state.planner;
+          if (!targetRoute) {
+            return { kind: 'error', text: `Cannot switch to ${targetPhase}: route is not configured.` };
+          }
+          resetTracker(agent.session);
+          recordEvent(agent.session, ORCHESTRATOR_EVENTS.phase, {
+            phase: targetPhase,
+            expectedRoute: targetRoute,
+            reason: 'manual /orchestrator phase command',
+          });
+          agent.model.select(targetRoute);
+          return {
+            kind: 'success',
+            text: `Switched Orchestrator phase to ${targetPhase} (${formatRoute(targetRoute)}).`,
+          };
+        }
+
+        return { kind: 'error', text: `Unknown subcommand "${sub}".\n\n${COMMAND_USAGE}` };
+      },
+  }, scopeKey), 'antigravity: /orchestrator command');
+}

@@ -1,0 +1,1110 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { after, test } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const packageDir = process.env.AG_PRESET_TEST_DIR ?? dirname(fileURLToPath(import.meta.url));
+const host = createRequire(join(process.env.DSH_INSTALL_DIR, 'package.json'));
+
+const { Context } = host('@deepseek-ai/cordis');
+const { z: zod } = host('zod');
+const { SessionStore, SessionId, appendPluginRecord } = host('@deepseek-ai/dsh-session');
+const { SessionProjectionRegistry } = host('@deepseek-ai/dsh-session-projection');
+const persistenceJsonlMod = host('@deepseek-ai/dsh-session-persistence-jsonl');
+const storageMod = host('@deepseek-ai/dsh-storage');
+const storageJsonMod = host('@deepseek-ai/dsh-storage-json');
+const storageDomainMod = host('@deepseek-ai/dsh-storage-domain');
+const { CommandRuntime } = host('@deepseek-ai/dsh-commands');
+const { SystemPrompt, renderPrompt } = host('@deepseek-ai/dsh-system-prompt');
+const { ToolsService, validateJsonSchemaValue } = host('@deepseek-ai/dsh-tools');
+const toolExecutorNativeMod = host('@deepseek-ai/dsh-tool-executor-native');
+const { scopeChainOf, scopeTarget } = host('@deepseek-ai/dsh-scope');
+const { leakedServices } = host('@deepseek-ai/dsh-agent-preset-registry');
+const v4Format = host('@deepseek-ai/dsh-session-format-v3-to-v4');
+
+const adaptersMod = await import(pathToFileURL(join(packageDir, 'adapters.js')).href);
+const focusMod = await import(pathToFileURL(join(packageDir, 'focus.js')).href);
+const projectionsMod = await import(pathToFileURL(join(packageDir, 'projections.js')).href);
+const routesMod = await import(pathToFileURL(join(packageDir, 'llm-routes.js')).href);
+const orchestratorMod = await import(pathToFileURL(join(packageDir, 'orchestrator.js')).href);
+const hostIndexMod = await import(pathToFileURL(join(packageDir, 'index.js')).href);
+
+const { resolveHostModule } = adaptersMod;
+
+const {
+  ORCHESTRATOR_EVENTS,
+  ORCHESTRATOR_PROJECTION_KEY,
+  createOrchestratorProjection,
+  executeAntigravityCommand,
+  formatRoute,
+} = projectionsMod;
+const {
+  STORAGE_DOMAIN_NAME,
+  formatAvailableRoutes,
+  listAvailableRoutes,
+  parseRouteSpec,
+  readOrchestratorDefaults,
+  validateRoute,
+} = routesMod;
+
+const tempRoot = await mkdtemp(join(tmpdir(), 'ag-orch-test-'));
+after(async () => {
+  await rm(tempRoot, { recursive: true, force: true });
+});
+
+const PLANNER_ROUTE = { provider: 'workbuddy', model: 'gemini-4-carbon', reasoningEffort: 'high' };
+const EXECUTOR_ROUTE = { provider: 'workbuddy', model: 'deepseek-v4.1-flash', reasoningEffort: 'low' };
+const ALT_ROUTE = { provider: 'deepseek-official', model: 'deepseek-pro' };
+
+function createMockLlm(routes = [PLANNER_ROUTE, EXECUTOR_ROUTE, ALT_ROUTE]) {
+  const providers = new Map();
+  for (const r of routes) {
+    if (!providers.has(r.provider)) providers.set(r.provider, new Set());
+    providers.get(r.provider).add(r.model);
+  }
+  return {
+    listProviders: () => [...providers.keys()].map((id) => ({ id, name: `${id} Provider` })),
+    listModels: async (providerId) => {
+      const models = providers.get(providerId);
+      if (!models) throw new Error(`Unknown provider ${providerId}`);
+      return [...models].map((id) => ({ id, name: id }));
+    },
+    resolveCallConfig: async (route) => {
+      const models = providers.get(route.provider);
+      if (!models || !models.has(route.model)) {
+        throw new Error(`Unknown model route: ${route.provider}/${route.model}`);
+      }
+      if (route.reasoningEffort && !['low', 'medium', 'high'].includes(route.reasoningEffort)) {
+        throw new Error(`Invalid reasoning effort: ${route.reasoningEffort}`);
+      }
+      return route;
+    },
+  };
+}
+
+function createFakeAgent(session, initialRoute = PLANNER_ROUTE, { origin } = {}) {
+  let current = { ...initialRoute };
+  const selectedHistory = [];
+  const steered = [];
+  if (origin === 'subagent') {
+    // Session.header is frozen; test subagents via shallow wrapper when needed.
+  }
+  const agent = {
+    id: session.id,
+    session,
+    model: {
+      current: () => ({ ...current }),
+      select: (next) => {
+        current = {
+          provider: next.provider,
+          model: next.model,
+          ...(next.reasoningEffort ? { reasoningEffort: next.reasoningEffort } : {}),
+        };
+        selectedHistory.push(current);
+      },
+    },
+    steer: (msg) => steered.push(msg),
+    _selectedHistory: selectedHistory,
+    _steered: steered,
+  };
+  return agent;
+}
+
+async function createOrchestratorHarness({ withHostIndex = false, storageDir, persistenceDir } = {}) {
+  const app = new Context();
+  app.baseUrl = pathToFileURL(join(process.env.DSH_INSTALL_DIR, 'package.json')).href;
+  const fibers = [];
+  const mount = async (plugin, config) => {
+    const fiber = app.plugin(plugin, config);
+    fibers.push(fiber);
+    await fiber;
+    return fiber;
+  };
+
+  await mount(SessionStore);
+  if (persistenceDir) {
+    await mount(persistenceJsonlMod.default ?? persistenceJsonlMod, { root: persistenceDir });
+  }
+  await mount(SessionProjectionRegistry);
+  await mount(SystemPrompt, { personaPrefix: '' });
+  await mount(ToolsService);
+  await mount(toolExecutorNativeMod.default ?? toolExecutorNativeMod);
+  await mount(CommandRuntime);
+
+  if (storageDir) {
+    await mount(storageMod.default ?? storageMod);
+    await mount(storageJsonMod.default ?? storageJsonMod, { root: storageDir });
+    await mount(storageDomainMod.default ?? storageDomainMod, { backend: 'json' });
+  }
+
+  const liveAgents = new Map();
+  const fetchRoutes = new Map();
+  const turnBoundary = { openTurnStartSeq: null, lastTurn: 1 };
+  app.provide('agents', {
+    get: (id) => liveAgents.get(id),
+    list: () => [...liveAgents.values()],
+    turnBoundaryOf: () => turnBoundary,
+  });
+  app.provide('connection', {
+    fetch: {
+      register: (route) => {
+        fetchRoutes.set(route.path, route);
+        return () => fetchRoutes.delete(route.path);
+      },
+    },
+  });
+  app.provide('llm', createMockLlm());
+
+  if (withHostIndex) {
+    await mount(hostIndexMod);
+  }
+  const orchestratorFiber = await mount(orchestratorMod);
+  const projectionHandle = await app.sessionProjections.register(createOrchestratorProjection(zod));
+  const readState = (session) => projectionHandle.stateOf(session);
+
+  const registerAgent = async (id, initialRoute = PLANNER_ROUTE, sessionOpts = {}) => {
+    const session = await app.sessions.create(SessionId(id), sessionOpts);
+    const agent = createFakeAgent(session, initialRoute);
+    liveAgents.set(session.id, agent);
+    return { session, agent };
+  };
+
+  const runCommand = async (agent, line) => {
+    return executeAntigravityCommand(agent, line, new AbortController().signal, scopeChainOf);
+  };
+
+  const getTool = (name) => {
+    const entry = app.tools.get(name, {});
+    return entry;
+  };
+
+  const resolveToolAdmission = async (agent) => {
+    const toolSet = await app.tools.resolve({
+      agent,
+      modelSelection: agent.model.current(),
+      signal: new AbortController().signal,
+    });
+    return toolSet;
+  };
+
+  const callOrchestratorTool = async (name, args, agent) => {
+    const tool = app.tools.get(name, agent);
+    assert.ok(tool, `tool ${name} should exist`);
+    const value = await tool.execute(args, {
+      callId: `call-${Math.random().toString(36).slice(2)}`,
+      rootCallId: 'root-call',
+      agent,
+      signal: new AbortController().signal,
+    });
+    assert.deepEqual(validateJsonSchemaValue(tool.output.schema, value, ''), []);
+    return value;
+  };
+
+  const dispatchPreExecute = async (exec) => {
+    return app.waterfall(
+      scopeTarget(app.tools, exec.agent),
+      'tools/pre-execute',
+      exec,
+      () => Promise.resolve({ kind: 'allow' }),
+    );
+  };
+
+  const dispatchPostExecute = async (exec, result) => {
+    return app.waterfall(
+      scopeTarget(app.tools, exec.agent),
+      'tools/post-execute',
+      exec,
+      result,
+      () => Promise.resolve({ kind: 'accept' }),
+    );
+  };
+
+  const dispatchPreStep = async (agent, messages = [], modelSelection = agent.model.current()) => {
+    return app.waterfall(
+      scopeTarget(agent, agent),
+      'agent/pre-step',
+      {
+        agent,
+        messages,
+        turn: 1,
+        step: 1,
+        signal: new AbortController().signal,
+        modelSelection,
+      },
+      () => Promise.resolve({ kind: 'enter', messages }),
+    );
+  };
+
+  const dispatchTurnStopping = async (agent, turn = 1) => {
+    return app.serial(scopeTarget(agent, agent), 'agent/turn-stopping', {
+      agent,
+      turn,
+      signal: new AbortController().signal,
+    });
+  };
+
+  const renderPromptSections = async (agent) => {
+    const toolSet = await resolveToolAdmission(agent);
+    try {
+      const assembly = await app.systemPrompt.assemble({
+        agent,
+        scope: agent,
+        modelSelection: agent.model.current(),
+        toolSet,
+      });
+      return {
+        sections: assembly.sections ?? [],
+        rendered: renderPrompt(assembly),
+      };
+    } finally {
+      toolSet.dispose();
+    }
+  };
+
+  const cleanup = async () => {
+    await projectionHandle.dispose();
+    for (const fiber of fibers.reverse()) {
+      await fiber.dispose();
+    }
+  };
+
+  return {
+    app,
+    orchestratorFiber,
+    liveAgents,
+    fetchRoutes,
+    turnBoundary,
+    readState,
+    registerAgent,
+    runCommand,
+    getTool,
+    resolveToolAdmission,
+    callOrchestratorTool,
+    dispatchPreExecute,
+    dispatchPostExecute,
+    dispatchPreStep,
+    dispatchTurnStopping,
+    renderPromptSections,
+    cleanup,
+  };
+}
+
+test('1. projection fold, wire view, shared Host+Preset registration, and real JSONL persistence cold reload', async () => {
+  const persistenceDir = join(tempRoot, 'persist-roundtrip');
+  const h = await createOrchestratorHarness({ withHostIndex: true, persistenceDir });
+  try {
+    const { session, agent } = await h.registerAgent('persist-sess');
+    const handle = await h.app.sessionPersistence.create(session.header);
+
+    const res = await h.runCommand(
+      agent,
+      '/orchestrator on workbuddy/gemini-4-carbon@high workbuddy/deepseek-v4.1-flash@low',
+    );
+    assert.equal(res.result.kind, 'success');
+
+    await h.callOrchestratorTool(
+      'orchestrator_handoff_to_executor',
+      { plan: '1. Edit a.js\n2. Run tests', replan_triggers: ['Missing file'] },
+      agent,
+    );
+    appendPluginRecord(session, ORCHESTRATOR_EVENTS.mutated, {});
+    appendPluginRecord(session, ORCHESTRATOR_EVENTS.friction, { reason: '2 consecutive failures' });
+
+    await h.app.sessions.flush(session);
+    await handle.close();
+
+    // Cold read back from JSONL persistence without errors
+    const reopen = await h.app.sessionPersistence.open(session.id, 'read');
+    const cold = await reopen.read(0);
+    await reopen.close();
+    assert.ok(cold.events.some((e) => e.type === ORCHESTRATOR_EVENTS.config && e.ignorable === true));
+    assert.ok(cold.events.some((e) => e.type === ORCHESTRATOR_EVENTS.handoff && e.ignorable === true));
+    assert.ok(cold.events.some((e) => e.type === ORCHESTRATOR_EVENTS.friction && e.ignorable === true));
+
+    // Replay into a fresh Session + fresh projection instance
+    const def = createOrchestratorProjection(zod);
+    let folded = def.init();
+    for (const ev of cold.events) folded = def.apply(folded, ev);
+    assert.equal(folded.enabled, true);
+    assert.equal(folded.phase, 'planning');
+    assert.equal(folded.handoffCount, 2);
+    assert.equal(folded.mutatedThisTurn, true);
+    assert.equal(folded.lastTransition.kind, 'friction');
+    assert.deepEqual(folded.planner, PLANNER_ROUTE);
+    assert.deepEqual(folded.executor, EXECUTOR_ROUTE);
+    assert.doesNotThrow(() => def.stateSchema.parse(folded));
+    const view = def.wire.view(folded);
+    assert.doesNotThrow(() => def.wire.viewSchema.parse(view));
+    assert.equal(def.wire.summary, false);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('2. route parser, validation, and model catalog discovery', async () => {
+  assert.deepEqual(parseRouteSpec('workbuddy/gemini-4-carbon@high'), {
+    provider: 'workbuddy',
+    model: 'gemini-4-carbon',
+    reasoningEffort: 'high',
+  });
+  assert.deepEqual(parseRouteSpec('openrouter/openai/gpt-5@medium'), {
+    provider: 'openrouter',
+    model: 'openai/gpt-5',
+    reasoningEffort: 'medium',
+  });
+  assert.deepEqual(parseRouteSpec('deepseek-v4.1-flash@low', 'workbuddy'), {
+    provider: 'workbuddy',
+    model: 'deepseek-v4.1-flash',
+    reasoningEffort: 'low',
+  });
+  assert.throws(() => parseRouteSpec(''), /empty/);
+  assert.throws(() => parseRouteSpec('workbuddy/model@'), /effort/);
+  assert.throws(() => parseRouteSpec('bare-model'), /missing provider/);
+
+  const llm = createMockLlm();
+  assert.deepEqual(await validateRoute(llm, PLANNER_ROUTE), PLANNER_ROUTE);
+  await assert.rejects(() => validateRoute(llm, { provider: 'workbuddy', model: 'nope' }), /Unknown model/);
+  await assert.rejects(() => validateRoute(llm, { provider: 'workbuddy', model: 'gemini-4-carbon', reasoningEffort: 'ultra' }), /Invalid reasoning/);
+
+  const catalog = await listAvailableRoutes(llm);
+  assert.equal(catalog.length, 2);
+  const formatted = formatAvailableRoutes([
+    { provider: 'empty-first', providerName: 'Empty Provider', models: [] },
+    ...catalog,
+  ]);
+  assert.match(formatted, /workbuddy\/gemini-4-carbon/);
+  assert.match(formatted, /deepseek-official\/deepseek-pro/);
+  assert.doesNotMatch(formatted, /\*\*|`/);
+  const wbIdx = formatted.indexOf('workbuddy (');
+  const emptyIdx = formatted.indexOf('Providers with no listable models: empty-first');
+  assert.ok(wbIdx >= 0 && emptyIdx > wbIdx);
+  assert.equal(formatRoute(PLANNER_ROUTE), 'workbuddy/gemini-4-carbon@high');
+  assert.equal(formatRoute(null), '(unset)');
+});
+
+test('3. zero overhead when orchestrator is OFF', async () => {
+  const h = await createOrchestratorHarness();
+  try {
+    const { agent } = await h.registerAgent('idle-sess');
+
+    const toolSet = await h.resolveToolAdmission(agent);
+    try {
+      assert.equal(toolSet.view(agent).has('orchestrator_handoff_to_executor'), false);
+      assert.equal(toolSet.view(agent).has('orchestrator_request_replan'), false);
+    } finally {
+      toolSet.dispose();
+    }
+
+    const { sections, rendered } = await h.renderPromptSections(agent);
+    const section = sections.find((s) => s.name === 'antigravity:orchestrator');
+    assert.equal(section?.text ?? '', '');
+    assert.doesNotMatch(rendered, /<orchestrator_mode/);
+    assert.equal(rendered, 'You are an AI agent powered by DeepSeek Harness.');
+
+    const gate = await h.dispatchPreExecute({ name: 'write_file', arguments: { Path: 'a.txt' }, agent });
+    assert.equal(gate.kind, 'allow');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('4. /orchestrator commands and persistent defaults via storageDomain', async () => {
+  const storageDir = join(tempRoot, 'storage-domain');
+  const h1 = await createOrchestratorHarness({ withHostIndex: true, storageDir });
+  try {
+    const { session, agent } = await h1.registerAgent('cmd-sess');
+
+    assert.equal(
+      h1.app.commands.list(agent).some((c) => c.name === 'orchestrator'),
+      false,
+      '/orchestrator should not populate DSH generic commands list',
+    );
+    const listRoute = h1.fetchRoutes.get('/api/dsh-antigravity/commands');
+    const execRoute = h1.fetchRoutes.get('/api/dsh-antigravity/command');
+    assert.ok(listRoute && execRoute, 'index.js should register /api/dsh-antigravity/* host routes');
+    const listHttp = await (await listRoute.fetch({
+      json: async () => ({ sessionId: session.id }),
+      signal: new AbortController().signal,
+    })).json();
+    assert.equal(listHttp.ok, true);
+    assert.deepEqual(listHttp.value.commands.map((c) => c.name), ['orchestrator']);
+    const execHttp = await (await execRoute.fetch({
+      json: async () => ({ sessionId: session.id, line: '/orchestrator status' }),
+      signal: new AbortController().signal,
+    })).json();
+    assert.equal(execHttp.ok, true);
+    assert.equal(execHttp.value.name, 'orchestrator');
+    assert.equal(execHttp.value.result.kind, 'success');
+    assert.match(execHttp.value.result.text, /Orchestrator: OFF/);
+
+    // Missing executor on fresh setup fails with model hint
+    const missing = await h1.runCommand(agent, '/orchestrator on');
+    assert.equal(missing.result.kind, 'error');
+    assert.match(missing.result.text, /Available routes/);
+
+    // Models command lists catalog cleanly with Current model and Example
+    const modelsRes = await h1.runCommand(agent, '/orchestrator models');
+    assert.equal(modelsRes.result.kind, 'success');
+    assert.match(modelsRes.result.text, /^Current model: workbuddy\/gemini-4-carbon@high/);
+    assert.match(modelsRes.result.text, /workbuddy\/deepseek-v4\.1-flash/);
+    assert.match(modelsRes.result.text, /Example: \/orchestrator on workbuddy\/gemini-4-carbon/);
+
+    // Single positional route keeps current model as planner and saves both defaults
+    const onRes = await h1.runCommand(agent, '/orchestrator on workbuddy/deepseek-v4.1-flash@low');
+    assert.equal(onRes.result.kind, 'success');
+    assert.match(onRes.result.text, /Planner: workbuddy\/gemini-4-carbon@high/);
+    assert.match(onRes.result.text, /Executor: workbuddy\/deepseek-v4\.1-flash@low/);
+
+    // Identical route warning
+    const sameRes = await h1.runCommand(agent, '/orchestrator on deepseek-official/deepseek-pro deepseek-official/deepseek-pro');
+    assert.equal(sameRes.result.kind, 'success');
+    assert.match(sameRes.result.text, /exact same route/);
+
+    // Set & config commands persist and update active state
+    assert.equal((await h1.runCommand(agent, '/orchestrator set planner workbuddy/gemini-4-carbon@high')).result.kind, 'success');
+    assert.equal((await h1.runCommand(agent, '/orchestrator set executor workbuddy/deepseek-v4.1-flash@low')).result.kind, 'success');
+    assert.equal((await h1.runCommand(agent, '/orchestrator config auto-review off')).result.kind, 'success');
+    assert.equal((await h1.runCommand(agent, '/orchestrator config friction 3')).result.kind, 'success');
+
+    const phaseRes = await h1.runCommand(agent, '/orchestrator phase executing');
+    assert.equal(phaseRes.result.kind, 'success');
+    assert.deepEqual(agent.model.current(), EXECUTOR_ROUTE);
+
+    const statusRes = await h1.runCommand(agent, '/orchestrator status');
+    assert.match(statusRes.result.text, /ON \(phase: executing\)/);
+    assert.match(statusRes.result.text, /Auto-review after edits: off/);
+    assert.match(statusRes.result.text, /Friction threshold: 3/);
+
+    assert.equal((await h1.runCommand(agent, '/orchestrator off')).result.kind, 'success');
+    const domain = h1.app.storageDomain.get(STORAGE_DOMAIN_NAME);
+    assert.ok(domain);
+    const saved = readOrchestratorDefaults(domain);
+    assert.deepEqual(saved.planner, PLANNER_ROUTE);
+    assert.deepEqual(saved.executor, EXECUTOR_ROUTE);
+    assert.equal(saved.autoReview, false);
+    assert.equal(saved.frictionThreshold, 3);
+  } finally {
+    await h1.cleanup();
+  }
+
+  // Reopen in a brand-new Context and confirm defaults auto-load on `/orchestrator on`
+  const h2 = await createOrchestratorHarness({ withHostIndex: true, storageDir });
+  try {
+    const { agent: agent2 } = await h2.registerAgent('cmd-sess-2');
+    const resumedOn = await h2.runCommand(agent2, '/orchestrator on');
+    assert.equal(resumedOn.result.kind, 'success');
+    assert.match(resumedOn.result.text, /Planner: workbuddy\/gemini-4-carbon@high/);
+    assert.match(resumedOn.result.text, /Executor: workbuddy\/deepseek-v4\.1-flash@low/);
+  } finally {
+    await h2.cleanup();
+  }
+});
+
+test('5 & 6. read-only hard guard in planning/reviewing and handoff to executor', async () => {
+  const h = await createOrchestratorHarness();
+  try {
+    const { session, agent } = await h.registerAgent('ro-sess');
+    await h.runCommand(agent, '/orchestrator on workbuddy/gemini-4-carbon@high workbuddy/deepseek-v4.1-flash@low');
+
+    // Tools now admitted
+    const toolSet = await h.resolveToolAdmission(agent);
+    try {
+      assert.ok(toolSet.view(agent).has('orchestrator_handoff_to_executor'));
+      assert.ok(toolSet.view(agent).has('orchestrator_request_replan'));
+    } finally {
+      toolSet.dispose();
+    }
+
+    // Prompt section active in planning phase
+    const { rendered: planningPrompt } = await h.renderPromptSections(agent);
+    assert.match(planningPrompt, /<orchestrator_mode phase="planning"/);
+
+    // Read-only guard blocks write/edit during planning, allows read/run_command
+    assert.equal((await h.dispatchPreExecute({ name: 'write_file', arguments: { Path: 'a.js' }, agent })).kind, 'deny');
+    assert.equal((await h.dispatchPreExecute({ name: 'edit_file', arguments: { Path: 'a.js' }, agent })).kind, 'deny');
+    assert.equal((await h.dispatchPreExecute({ name: 'read_file', arguments: { Path: 'a.js' }, agent })).kind, 'allow');
+    assert.equal((await h.dispatchPreExecute({ name: 'run_command', arguments: { CommandLine: 'git status' }, agent })).kind, 'allow');
+
+    // Handoff transitions to executing and selects executor model
+    const handoff = await h.callOrchestratorTool(
+      'orchestrator_handoff_to_executor',
+      { plan: 'Update target.js', fast_track: true },
+      agent,
+    );
+    assert.equal(handoff.phase, 'executing');
+    assert.deepEqual(agent.model.current(), EXECUTOR_ROUTE);
+    assert.equal((await h.dispatchPreExecute({ name: 'edit_file', arguments: { Path: 'a.js' }, agent })).kind, 'allow');
+
+    // Also verify reviewing phase blocks mutations
+    appendPluginRecord(session, ORCHESTRATOR_EVENTS.phase, { phase: 'reviewing', reason: 'test review' });
+    assert.equal((await h.dispatchPreExecute({ name: 'write_file', arguments: { Path: 'a.js' }, agent })).kind, 'deny');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('7. executor explicit hand-back via orchestrator_request_replan', async () => {
+  const h = await createOrchestratorHarness();
+  try {
+    const { session, agent } = await h.registerAgent('replan-sess');
+    await h.runCommand(agent, '/orchestrator on workbuddy/gemini-4-carbon@high workbuddy/deepseek-v4.1-flash@low');
+    await h.callOrchestratorTool('orchestrator_handoff_to_executor', { plan: 'Step 1' }, agent);
+
+    const back = await h.callOrchestratorTool(
+      'orchestrator_request_replan',
+      { reason: 'API signature mismatch', summary: 'Found v2 signature instead of v1' },
+      agent,
+    );
+    assert.equal(back.phase, 'planning');
+    assert.deepEqual(agent.model.current(), PLANNER_ROUTE);
+    const state = h.readState(session);
+    assert.equal(state.phase, 'planning');
+    assert.equal(state.lastTransition.reason, 'API signature mismatch');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('8. automatic friction hand-back in tools/post-execute (consecutive failures, shell exitCode, hot-file churn)', async () => {
+  const h = await createOrchestratorHarness();
+  try {
+    const { session, agent } = await h.registerAgent('friction-sess');
+    await h.runCommand(agent, '/orchestrator on workbuddy/gemini-4-carbon@high workbuddy/deepseek-v4.1-flash@low');
+
+    // (a) 2 consecutive tool failures -> friction hand-back without throwing/rejecting
+    await h.callOrchestratorTool('orchestrator_handoff_to_executor', { plan: 'Fix bug' }, agent);
+    const fail1 = await h.dispatchPostExecute(
+      { name: 'edit_file', arguments: { Path: 'src/a.js' }, agent },
+      { isError: true, error: { message: 'Target not found' }, content: [{ type: 'text', text: 'Target not found' }] },
+    );
+    assert.equal(fail1.kind, 'accept');
+    assert.equal(fail1.additionalContexts, undefined);
+
+    const fail2 = await h.dispatchPostExecute(
+      { name: 'run_command', arguments: { CommandLine: 'npm test' }, agent },
+      { isError: false, value: { exitCode: 1 }, content: [{ type: 'text', text: 'Command exited with code 1.' }] },
+    );
+    assert.equal(fail2.kind, 'accept');
+    assert.equal(fail2.additionalContexts.length, 1);
+    const notice = fail2.additionalContexts[0];
+    assert.equal(notice.role, 'user');
+    assert.equal(notice.source.kind, 'antigravity-orchestrator');
+    assert.match(notice.content[0].text, /2 consecutive tool failures/);
+    assert.deepEqual(agent.model.current(), PLANNER_ROUTE);
+
+    // Validate the notice passes V4 message source format check
+    assert.doesNotThrow(() => v4Format.assertV4RowAdmission({
+      type: 'user/message',
+      seq: 0,
+      time: Date.now(),
+      data: notice,
+      surfaceOp: 'append',
+    }));
+
+    // (b) Reset consecutive error count on success, then test hot-file churn (4 edits + 1 failure)
+    await h.callOrchestratorTool('orchestrator_handoff_to_executor', { plan: 'Retry fix' }, agent);
+    for (let i = 0; i < 4; i++) {
+      const ed = await h.dispatchPostExecute(
+        { name: 'edit_file', arguments: { Path: 'src/hot.js' }, agent },
+        { isError: false, value: { path: 'src/hot.js', replacements: 1 }, content: [{ type: 'text', text: 'ok' }] },
+      );
+      assert.equal(ed.additionalContexts, undefined);
+    }
+    const afterHot = await h.dispatchPostExecute(
+      { name: 'run_command', arguments: { CommandLine: 'npm test' }, agent },
+      { isError: false, value: { exitCode: 2 }, content: [{ type: 'text', text: 'Command exited with code 2.' }] },
+    );
+    assert.equal(afterHot.additionalContexts.length, 1);
+    assert.match(afterHot.additionalContexts[0].content[0].text, /repeated edits \(4x\) to src\/hot\.js/);
+    assert.deepEqual(agent.model.current(), PLANNER_ROUTE);
+    assert.equal(h.readState(session).phase, 'planning');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('9. agent/turn-stopping auto-review runs once after mutations and resets to planner', async () => {
+  const h = await createOrchestratorHarness();
+  try {
+    const { session, agent } = await h.registerAgent('review-sess');
+    await h.runCommand(agent, '/orchestrator on workbuddy/gemini-4-carbon@high workbuddy/deepseek-v4.1-flash@low');
+
+    // Turn 1: with mutation -> auto-review triggers once, then resets to planning
+    session.append('turn/start', { turn: 1 });
+    await h.callOrchestratorTool('orchestrator_handoff_to_executor', { plan: 'Edit b.js' }, agent);
+    await h.dispatchPostExecute(
+      { name: 'write_file', arguments: { Path: 'b.js' }, agent },
+      { isError: false, value: { path: 'b.js', operation: 'update' }, content: [{ type: 'text', text: 'ok' }] },
+    );
+
+    await h.dispatchTurnStopping(agent, 1);
+    assert.equal(agent._steered.length, 1);
+    assert.deepEqual(agent.model.current(), PLANNER_ROUTE);
+    assert.equal(h.readState(session).phase, 'reviewing');
+
+    // Second turn-stopping in same turn (after Planner finishes review) does NOT loop; resets to planning
+    await h.dispatchTurnStopping(agent, 1);
+    assert.equal(agent._steered.length, 1);
+    assert.equal(h.readState(session).phase, 'planning');
+
+    // Turn 2: no mutation -> skips auto-review, directly resets to planning
+    session.append('turn/start', { turn: 2 });
+    await h.callOrchestratorTool('orchestrator_handoff_to_executor', { plan: 'Read only check' }, agent);
+    await h.dispatchPostExecute(
+      { name: 'read_file', arguments: { Path: 'b.js' }, agent },
+      { isError: false, value: { content: 'ok', truncated: false }, content: [{ type: 'text', text: 'ok' }] },
+    );
+    await h.dispatchTurnStopping(agent, 2);
+    assert.equal(agent._steered.length, 1);
+    assert.deepEqual(agent.model.current(), PLANNER_ROUTE);
+    assert.equal(h.readState(session).phase, 'planning');
+
+    // Turn 3: auto-review off skips review even with mutation
+    await h.runCommand(agent, '/orchestrator config auto-review off');
+    session.append('turn/start', { turn: 3 });
+    await h.callOrchestratorTool('orchestrator_handoff_to_executor', { plan: 'Edit c.js' }, agent);
+    await h.dispatchPostExecute(
+      { name: 'edit_file', arguments: { Path: 'c.js' }, agent },
+      { isError: false, value: { path: 'c.js', replacements: 1 }, content: [{ type: 'text', text: 'ok' }] },
+    );
+    await h.dispatchTurnStopping(agent, 3);
+    assert.equal(agent._steered.length, 1);
+    assert.equal(h.readState(session).phase, 'planning');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('10. dsh-plan-mode coordination via exit_plan_mode post-execute and non-reentrant session/event', async () => {
+  const h = await createOrchestratorHarness();
+  try {
+    const { session, agent } = await h.registerAgent('plan-coord-sess');
+    await h.runCommand(agent, '/orchestrator on workbuddy/gemini-4-carbon@high workbuddy/deepseek-v4.1-flash@low');
+
+    // (a) Approved exit_plan_mode in tools/post-execute immediately hands off to executor for the next step
+    const post = await h.dispatchPostExecute(
+      { name: 'exit_plan_mode', arguments: { plan: '# My Plan' }, agent },
+      { isError: false, value: { approved: true }, content: [{ type: 'text', text: 'approved' }] },
+    );
+    assert.equal(post.kind, 'accept');
+    assert.deepEqual(agent.model.current(), EXECUTOR_ROUTE);
+    assert.equal(h.readState(session).phase, 'executing');
+
+    // (b) Real SessionStore session.append('plan/mode', { active: true }) must NOT throw re-entrancy
+    assert.doesNotThrow(() => session.append('plan/mode', { active: true }));
+    await Promise.resolve();
+    assert.equal(h.readState(session).phase, 'planning');
+    assert.deepEqual(agent.model.current(), PLANNER_ROUTE);
+
+    // (c) /plan off between turns (openTurnStartSeq === null) stays in planning
+    h.turnBoundary.openTurnStartSeq = null;
+    session.append('plan/mode', { active: false });
+    await Promise.resolve();
+    assert.equal(h.readState(session).phase, 'planning');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('11. manual override sync, subagent exclusion, and zero leakedServices in preset realm', async () => {
+  const h = await createOrchestratorHarness();
+  try {
+    const { session, agent } = await h.registerAgent('override-sess');
+    await h.runCommand(agent, '/orchestrator on workbuddy/gemini-4-carbon@high workbuddy/deepseek-v4.1-flash@low');
+
+    // Simulate user manually switching planner via UI model picker before next step
+    agent.model.select(ALT_ROUTE);
+    const decision = await h.dispatchPreStep(agent, [{ role: 'user', source: { kind: 'user' }, content: [] }], ALT_ROUTE);
+    assert.equal(decision.kind, 'enter');
+    const state = h.readState(session);
+    assert.deepEqual(state.planner, ALT_ROUTE);
+
+    // Subagent session is completely ignored by Orchestrator
+    const subSession = await h.app.sessions.create(SessionId('sub-sess'), {
+      meta: { origin: 'subagent', parentSession: session.id, delegationDepth: 1 },
+    });
+    const subAgent = createFakeAgent(subSession, EXECUTOR_ROUTE);
+    h.liveAgents.set(subSession.id, subAgent);
+
+    const subTools = await h.resolveToolAdmission(subAgent);
+    try {
+      assert.equal(subTools.view(subAgent).has('orchestrator_handoff_to_executor'), false);
+    } finally {
+      subTools.dispose();
+    }
+    const { sections: subSections, rendered: subRendered } = await h.renderPromptSections(subAgent);
+    assert.equal(subSections.find((s) => s.name === 'antigravity:orchestrator')?.text ?? '', '');
+    assert.doesNotMatch(subRendered, /<orchestrator_mode/);
+    const subCmd = await h.runCommand(subAgent, '/orchestrator on');
+    assert.equal(subCmd.result.kind, 'error');
+
+    // Verify orchestrator.js leaks ZERO services into the root realm
+    assert.deepEqual(leakedServices(h.app, h.orchestratorFiber), []);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('12. adapters.js resolveHostModule safely handles strict Cordis proxies without loader inject', async () => {
+  const throwingCtx = {
+    get baseUrl() {
+      return undefined;
+    },
+    get loader() {
+      throw new Error('cannot get property "loader" without inject');
+    },
+    get root() {
+      throw new Error('cannot get property "root" without inject');
+    },
+    get(key) {
+      if (key === 'loader') return undefined;
+      return undefined;
+    },
+  };
+
+  const pathMod = await resolveHostModule(throwingCtx, 'node:path');
+  assert.equal(typeof pathMod.join, 'function');
+});
+
+test('13. focus.js writes ignorable V4 plugin records that survive JSONL cold reload', async () => {
+  const focusPersistenceDir = join(tempRoot, 'focus-persist-roundtrip');
+  const app = new Context();
+  app.baseUrl = pathToFileURL(join(process.env.DSH_INSTALL_DIR, 'package.json')).href;
+
+  const fibers = [];
+  const mount = async (plugin, config) => {
+    const fiber = app.plugin(plugin, config);
+    fibers.push(fiber);
+    await fiber;
+    return fiber;
+  };
+
+  let registeredFocusDef = null;
+  let focusProjectionHandle = null;
+  try {
+    await mount(SessionStore);
+    await mount(persistenceJsonlMod.default ?? persistenceJsonlMod, { root: focusPersistenceDir });
+    await mount(SessionProjectionRegistry);
+    await mount(SystemPrompt, { personaPrefix: '' });
+    await mount(ToolsService);
+    await mount(toolExecutorNativeMod.default ?? toolExecutorNativeMod);
+
+    const origRegister = app.sessionProjections.register.bind(app.sessionProjections);
+    app.sessionProjections.register = async (def) => {
+      const handle = await origRegister(def);
+      if (def?.key === 'focus') {
+        registeredFocusDef = def;
+        focusProjectionHandle = handle;
+      }
+      return handle;
+    };
+
+    await mount(focusMod);
+    assert.ok(registeredFocusDef, 'focus projection definition should register');
+
+    const session = await app.sessions.create(SessionId('focus-persist-sess'));
+    const agent = createFakeAgent(session, PLANNER_ROUTE);
+    const handle = await app.sessionPersistence.create(session.header);
+
+    const tool = app.tools.get('update_focus', agent);
+    assert.ok(tool, 'update_focus tool should be registered');
+    await tool.execute(
+      { focus: 'Verifying checkout validation' },
+      { callId: 'focus-c1', rootCallId: 'focus-c1', agent, signal: new AbortController().signal },
+    );
+    assert.equal(focusProjectionHandle.stateOf(session), 'Verifying checkout validation');
+
+    await app.sessions.flush(session);
+    await handle.close();
+
+    const reopen = await app.sessionPersistence.open(session.id, 'read');
+    const cold = await reopen.read(0);
+    await reopen.close();
+
+    assert.ok(
+      cold.events.some(
+        (e) => e.type === 'plugin:dsh-antigravity-preset/focus/update'
+          && e.ignorable === true
+          && e.data?.focus === 'Verifying checkout validation',
+      ),
+      'cold JSONL log should persist ignorable plugin focus record',
+    );
+
+    let replayed = registeredFocusDef.init();
+    for (const ev of cold.events) replayed = registeredFocusDef.apply(replayed, ev);
+    assert.equal(replayed, 'Verifying checkout validation');
+
+    const legacyReplayed = registeredFocusDef.apply(null, {
+      type: 'focus/update',
+      data: { focus: 'Legacy focus' },
+    });
+    assert.equal(legacyReplayed, 'Legacy focus');
+  } finally {
+    for (const fiber of fibers.reverse()) {
+      await fiber.dispose();
+    }
+  }
+});
+
+test('14. client.js registers all 8 tool rows plus OrchestratorDock and OrchestratorCommandCard', async () => {
+  const collectText = (node) => {
+    if (node == null || typeof node === 'boolean') return '';
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (Array.isArray(node)) return node.map(collectText).join(' ');
+    const own = collectText(node.children ?? node.props?.children);
+    return own;
+  };
+
+  const clientSource = await readFile(join(packageDir, 'client.js'), 'utf8');
+  const prevWindow = globalThis.window;
+  let loadedEntry = null;
+  globalThis.window = {
+    __ModuleLoader__: {
+      load(entry) {
+        loadedEntry = entry;
+      },
+    },
+  };
+
+  const effectCleanups = [];
+  try {
+    new Function(clientSource)();
+    assert.ok(loadedEntry && typeof loadedEntry.factory === 'function', 'client.js should register module loader entry');
+
+    const mockReact = {
+      createElement: (type, props, ...children) => ({
+        type,
+        props: props ?? null,
+        children: children.flat(),
+      }),
+      useState: (init) => [typeof init === 'function' ? init() : init, () => {}],
+      useEffect: () => {},
+      useRef: (init) => ({ current: init }),
+    };
+
+    const plugin = loadedEntry.factory((id) => {
+      if (id === 'react') return mockReact;
+      throw new Error(`Unexpected require: ${id}`);
+    });
+    assert.deepEqual(plugin.inject, ['slots', 'locale', 'uiConversation']);
+
+    const registeredSlots = [];
+    const registeredLocales = [];
+    const listeners = new Map();
+    const executedRemote = [];
+    const mockCtx = {
+      locale: {
+        register(ns, dict) {
+          registeredLocales.push({ ns, dict });
+          return () => {};
+        },
+      },
+      uiConversation: {
+        events: {
+          register() {
+            return () => {};
+          },
+        },
+      },
+      slots: {
+        register(meta, component) {
+          return { meta, component, dispose() {} };
+        },
+        inject(_slotName, factory) {
+          const produced = factory();
+          if (produced && typeof produced[Symbol.iterator] === 'function' && typeof produced !== 'string') {
+            for (const item of produced) registeredSlots.push(item);
+          } else if (produced) {
+            registeredSlots.push(produced);
+          }
+          return () => {};
+        },
+      },
+      effect(fn) {
+        const res = fn();
+        if (typeof res === 'function') effectCleanups.push(res);
+        return () => {};
+      },
+      on(eventName, fn) {
+        if (!listeners.has(eventName)) listeners.set(eventName, new Set());
+        listeners.get(eventName).add(fn);
+        return () => listeners.get(eventName)?.delete(fn);
+      },
+      inject(deps, fn) {
+        if (Array.isArray(deps) && deps.includes('remote.commands')) {
+          assert.ok(deps.includes('remote'), 'client.js must inject both remote and remote.commands before reading remote.commands');
+          fn({
+            remote: {
+              commands: {
+                execute: async (sid, line) => {
+                  executedRemote.push([sid, line]);
+                  return { ok: true, value: { result: { kind: 'success' } } };
+                },
+              },
+            },
+            effect: (cb) => {
+              const d = cb();
+              if (typeof d === 'function') effectCleanups.push(d);
+            },
+          });
+        }
+      },
+    };
+
+    plugin.apply(mockCtx);
+
+    const toolSlots = registeredSlots.filter((s) => s.meta?.name === 'tool.call.toolview');
+    const toolKeys = toolSlots.map((s) => s.meta.key).sort();
+    assert.deepEqual(toolKeys, [
+      'edit_file',
+      'orchestrator_handoff_to_executor',
+      'orchestrator_request_replan',
+      'read_file',
+      'run_command',
+      'swarm',
+      'swarm_post',
+      'update_focus',
+      'update_steps',
+      'write_file',
+    ]);
+
+    for (const [toolName, key, val, expected] of [
+      ['update_focus', 'focus', 'Reviewing codebase', 'Reviewing codebase'],
+      ['orchestrator_handoff_to_executor', 'plan', 'Edit a.js\nRun tests', 'Edit a.js'],
+      ['orchestrator_request_replan', 'reason', 'Missing SPEC\nExtra', 'Missing SPEC'],
+    ]) {
+      const slotEntry = toolSlots.find((s) => s.meta.key === toolName);
+      const vnode = slotEntry.component({
+        toolName,
+        phase: 'result',
+        block: {
+          args: {
+            complete: (k) => k === key,
+            text: (k) => (k === key ? val : ''),
+            textPrefix: (k) => (k === key ? val : ''),
+            value: () => undefined,
+          },
+          content: [{ type: 'text', text: 'ok' }],
+          isError: false,
+        },
+        openFile: () => {},
+        inspect: null,
+        useDisclosure: () => ({ expanded: false, toggle: () => {} }),
+        t: (k) => k,
+      });
+      const text = collectText(vnode);
+      assert.match(text, new RegExp(toolName));
+      assert.match(text, new RegExp(expected));
+    }
+
+    const dockSlot = registeredSlots.find(
+      (s) => s.meta?.name === 'conversation.input.dock' && s.meta?.id === 'antigravity-orchestrator',
+    );
+    const cmdViewSlot = registeredSlots.find(
+      (s) => s.meta?.name === 'conversation.chat.commandview' && s.meta?.key === 'orchestrator',
+    );
+    assert.ok(dockSlot, 'conversation.input.dock slot should register antigravity-orchestrator');
+    assert.ok(cmdViewSlot, 'conversation.chat.commandview slot should register orchestrator');
+
+    const idleRender = dockSlot.component({
+      sessionId: 'sess-dock-idle',
+      useSession: () => false,
+      useProjection: () => null,
+      t: (k) => k,
+    });
+    assert.equal(idleRender, null);
+
+    for (const listener of listeners.get('command/executed') ?? []) {
+      listener('sess-dock-1', 'orchestrator', {
+        kind: 'success',
+        text: 'Orchestrator: OFF\nLine 2',
+      });
+    }
+    const outputRender = dockSlot.component({
+      sessionId: 'sess-dock-1',
+      useSession: () => false,
+      useProjection: () => null,
+      t: (k) => k,
+    });
+    assert.ok(outputRender !== null);
+    const outputText = collectText(outputRender);
+    assert.match(outputText, /\/orchestrator/);
+    assert.match(outputText, /Orchestrator: OFF/);
+
+    const activeRender = dockSlot.component({
+      sessionId: 'sess-dock-active',
+      useSession: () => false,
+      useProjection: () => ({
+        enabled: true,
+        phase: 'planning',
+        planner: PLANNER_ROUTE,
+        executor: EXECUTOR_ROUTE,
+        handoffCount: 2,
+      }),
+      t: (k) => k,
+    });
+    const activeText = collectText(activeRender);
+    assert.match(activeText, /planning/);
+    assert.match(activeText, /workbuddy\/gemini-4-carbon@high/);
+    assert.match(activeText, /workbuddy\/deepseek-v4\.1-flash@low/);
+    assert.match(activeText, /2/);
+
+    const findElements = (node, type, out = []) => {
+      if (!node || typeof node !== 'object') return out;
+      if (Array.isArray(node)) {
+        for (const child of node) findElements(child, type, out);
+        return out;
+      }
+      if (node.type === type) out.push(node);
+      findElements(node.children ?? node.props?.children, type, out);
+      return out;
+    };
+    const buttons = findElements(activeRender, 'button');
+    const offButton = buttons.find((b) => collectText(b).trim() === 'turnOff');
+    assert.ok(offButton && typeof offButton.props?.onClick === 'function');
+    await offButton.props.onClick();
+    assert.deepEqual(executedRemote, [['sess-dock-active', '/orchestrator off']]);
+
+    const runningRender = dockSlot.component({
+      sessionId: 'sess-dock-active',
+      useSession: () => true,
+      useProjection: () => ({
+        enabled: true,
+        phase: 'executing',
+        planner: PLANNER_ROUTE,
+        executor: EXECUTOR_ROUTE,
+        handoffCount: 2,
+      }),
+      t: (k) => k,
+    });
+    const runningButtons = findElements(runningRender, 'button');
+    const runningPhaseBtn = runningButtons.find((b) => collectText(b).trim() === 'toPlanning');
+    const runningOffBtn = runningButtons.find((b) => collectText(b).trim() === 'turnOff');
+    assert.ok(runningPhaseBtn && runningOffBtn, 'Phase switch and close buttons stay visible while running');
+    assert.equal(runningPhaseBtn.props.disabled, true);
+    assert.equal(runningOffBtn.props.disabled, true);
+    await runningPhaseBtn.props.onClick?.();
+    await runningOffBtn.props.onClick?.();
+    assert.deepEqual(executedRemote, [['sess-dock-active', '/orchestrator off']]);
+
+    const cmdCard = cmdViewSlot.component({
+      node: {
+        name: 'orchestrator',
+        args: ' on',
+        outcome: { kind: 'error', text: 'Missing route\nDetails here' },
+      },
+      t: (k) => k,
+    });
+    const cmdText = collectText(cmdCard);
+    assert.match(cmdText, /\/orchestrator on/);
+    assert.match(cmdText, /Missing route/);
+    assert.match(cmdText, /Details here/);
+  } finally {
+    for (const cleanup of effectCleanups) cleanup();
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  }
+});
