@@ -2,7 +2,7 @@
 
 > Language: [简体中文](./README.md) · [English](./README.en.md)
 
-**Google Antigravity Agent Mode Plugin** for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) (`v0.8.2`).
+**Google Antigravity Agent Mode Plugin** for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) (`v0.8.3`).
 
 Integrates Antigravity's native behavioral directives, low-level file/shell/checklist tools, and 9-section continuation compaction into DSH, alongside opt-in **dual-model Orchestrator** (`Planner <-> Executor <-> Reviewer`) and **native no-sidecar Swarm** multi-agent coordination — while fully honoring DSH sandboxing, approvals, job lifecycles, and V4 JSONL session persistence.
 

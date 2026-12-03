@@ -1,6 +1,6 @@
 {
   "name": "dsh-antigravity-preset",
-  "version": "0.8.2",
+  "version": "0.8.3",
   "description": "Google Antigravity 行为规范与工具集，支持双模型 Orchestrator、原生 Swarm 协作与 9 段式压缩。",
   "keywords": [
     "dsh",

@@ -2,6 +2,14 @@
 
 All notable changes to `dsh-antigravity-preset` are documented in this file.
 
+## [0.8.3] - 2026-12-03
+
+### Fixed
+- 补全 `locale/en.json` 英文标题（`Antigravity Mode`）与英文简介，修复英文语言环境下仍显示中文元信息的问题。
+
+### Added
+- 仓库根目录新增 `screenshots.json` 与 `assets/` 界面演示截图，供 `dsh-market` 商店自动抓取展示。
+
 ## [0.8.2] - 2026-12-02
 
 ### Added
