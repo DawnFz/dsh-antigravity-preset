@@ -26,13 +26,17 @@ import {
 import {
   SWARM_EVENTS,
   createSwarmProjection,
+  findShellMutationReason,
   formatRoute,
   normalizeRoute,
   registerAntigravityCommand,
+  sameSelection,
 } from './projections.js';
 import { registerSwarmApprovalBridge } from './swarm-approval.js';
 import {
   createWorkerWorktree,
+  getWorktreeDirtyFiles,
+  landWorkerWorktree,
   removeWorkerWorktree,
   validateWorkerName,
 } from './swarm-worktree.js';
@@ -40,17 +44,32 @@ import {
 export const name = 'antigravity-swarm';
 export const inject = ['tools', 'systemPrompt', 'sessionProjections', 'agents', 'subagents', 'llm'];
 
+const MUTATION_TOOLS = new Set([
+  'write_file',
+  'edit_file',
+  'write',
+  'edit',
+  'apply_patch',
+  'str_replace_editor',
+]);
+const SHELL_TOOLS = new Set(['run_command', 'pwsh', 'bash']);
+const RESERVED_SWARM_SUBCOMMANDS = new Set([
+  'status', 'help', 'on', 'start', 'off', 'stop', 'title', 'config', 'board', 'kill', 'land',
+]);
+
 const SWARM_COMMAND_USAGE = [
   'Usage:',
   '  /swarm status                          Show roster, settings, and board count',
   '  /swarm on [title]                      Enable native Swarm in this session',
+  '  /swarm <task>                          Enable Swarm and kick off coordinator on <task>',
   '  /swarm off                             Stop active workers and disable Swarm',
   '  /swarm title <title>                   Set Swarm display title',
   '  /swarm config worktree on|off          Toggle default git worktree isolation (default off)',
   '  /swarm config max-workers <1-16>       Set max concurrent non-killed workers',
   '  /swarm config approval delegate-root|auto-read|strict',
   '  /swarm board [limit]                   Show recent board posts',
-  '  /swarm kill <name|all>                 Stop a worker or all workers',
+  '  /swarm land <name> [auto|ff-only|no-ff]  Merge worker worktree branch into root repo',
+  '  /swarm kill <name|all> [force]         Stop a worker (or all) and clean clean worktree',
 ].join('\n');
 
 function isRootSession(session) {
@@ -108,14 +127,35 @@ function extractMentions(text, explicitMentions, state) {
   return [...resolved];
 }
 
-function buildWorkerPrompt({ workerName, parentName, brief, workspace, cwd, swarmTitle }) {
+function isQuotaOrRateLimitFailure(failure) {
+  if (!failure || typeof failure !== 'object') return false;
+  const status = failure.status ?? failure.statusCode ?? failure.httpStatus;
+  if (status === 429) return true;
+  const text = [
+    failure.code,
+    failure.kind,
+    failure.type,
+    failure.message,
+    failure.reason,
+  ].filter(Boolean).join(' ');
+  return /\b429\b|quota|rate[_ -]?limit|too many requests|insufficient[_ -]?quota|capacity|overloaded|exhausted/i.test(text);
+}
+
+function buildWorkerPrompt({ workerName, parentName, role = 'worker', brief, workspace, cwd, swarmTitle }) {
   const titleLine = swarmTitle ? ` (${swarmTitle})` : '';
   const workspaceNote = workspace === 'inherit'
     ? 'Workspace: shared root working directory (edits are immediately visible to all members; stay strictly inside your assigned file scope).'
-    : `Workspace: isolated git worktree (${workspace}) at ${cwd || 'assigned directory'}. Commit or clearly report branch changes before termination.`;
+    : `Workspace: isolated git worktree (${workspace}) at ${cwd || 'assigned directory'}. Commit changes before reporting done so @coordinator can land them.`;
+
+  const roleNote = role === 'verifier'
+    ? `Role: VERIFIER (READ-ONLY — file editing tools and mutating shell commands are blocked). Try to break the implementation: inspect diffs, run tests/checks, look for edge cases or missed requirements, and send concrete bug reports or pass/fail evidence via \`swarm_post\` directly to the author and @${parentName}.`
+    : role === 'monitor'
+      ? `Role: MONITOR (READ-ONLY — file editing tools and mutating shell commands are blocked). Check board state when woken, spot stalled or conflicting workers, and alert @${parentName} cleanly via \`swarm_post\`.`
+      : 'Role: worker. Complete only your assigned slice cleanly and verify your edits before reporting.';
 
   return [
-    `You are Swarm worker "@${workerName}" spawned by @${parentName}${titleLine}.`,
+    `You are Swarm worker "@${workerName}" (role: ${role}) spawned by @${parentName}${titleLine}.`,
+    roleNote,
     workspaceNote,
     '',
     'Collaboration rules:',
@@ -129,33 +169,36 @@ function buildWorkerPrompt({ workerName, parentName, brief, workspace, cwd, swar
 }
 
 const STATIC_SWARM_POLICY = `<swarm_mode>
-Native Antigravity Swarm is active in this session. Coordinate via \`swarm\` and \`swarm_post\`; dynamic roster state is intentionally omitted from system instructions to preserve prompt prefix caching.
-- Coordinator (@coordinator): inspect live members, available models, and worktree/approval settings via \`swarm(action="status")\` or \`swarm(action="models")\`; spawn workers via \`swarm(action="add")\` (set \`workspace: "share"\` only when parallel edits touch overlapping files); send follow-ups via \`swarm_post\`; never \`kill\` a worktree worker (\`share\`/\`branch\`) before reviewing and landing its changes.
-- Workers: follow the identity, workspace boundary, and brief delivered in your initial prompt and subsequent \`swarm_post\` messages; report findings, blockers, or completion via \`swarm_post\` addressing \`@coordinator\` or your parent; end your turn cleanly after reporting or asking instead of polling \`swarm status\`; only \`kill\` or re-\`model\` helper workers you added.
+Native Antigravity Swarm is active in this session. Coordinate exclusively via \`swarm\` and \`swarm_post\` (generic \`subagent\` / \`send_message\` tools are disabled while Swarm is on); dynamic roster state is intentionally omitted from system instructions to preserve prompt prefix caching.
+- Coordinator (@coordinator): inspect live members, available models, and worktree/approval settings via \`swarm(action="status")\` or \`swarm(action="models")\`; spawn workers via \`swarm(action="add")\` (set \`workspace: "worktree"\` when parallel edits touch overlapping files; spawn \`role: "verifier"\` to independently verify nontrivial edits); review and \`swarm(action="land")\` worktree branches before \`kill\`; send follow-ups via \`swarm_post\`.
+- Workers: follow the identity, role constraints, workspace boundary, and brief delivered in your initial prompt and subsequent \`swarm_post\` messages; report findings, blockers, or completion via \`swarm_post\` addressing \`@coordinator\` or your parent; end your turn cleanly after reporting or asking instead of polling \`swarm status\`; only \`kill\` or re-\`model\` helper workers you added.
 </swarm_mode>`;
 
-function formatSwarmStatus(state, savedDefaults) {
+function formatSwarmStatus(state, savedDefaults, hostMaxWorkers) {
   const active = state.enabled ? activeMembers(state) : [];
   const working = active.filter((m) => m.state === 'working').length;
   const defaultWorktree = state.enabled ? state.defaultWorktree : (savedDefaults.defaultWorktree ?? state.defaultWorktree);
   const maxWorkers = state.enabled ? state.maxWorkers : (savedDefaults.maxWorkers ?? state.maxWorkers);
   const approvalPolicy = state.enabled ? state.approvalPolicy : (savedDefaults.approvalPolicy ?? state.approvalPolicy);
+  const capLabel = Number.isInteger(hostMaxWorkers) && hostMaxWorkers < maxWorkers
+    ? `${maxWorkers} (host cap ${hostMaxWorkers})`
+    : String(maxWorkers);
 
   const head = state.enabled
     ? `Swarm: ON${state.title ? ` (${state.title})` : ''} | Workers: ${active.length} active (${working} working) | Posts: ${state.totalPosts}`
-    : `Swarm: OFF | Default worktree: ${defaultWorktree ? 'on' : 'off'} | Max workers: ${maxWorkers} | Approval: ${approvalPolicy}`;
+    : `Swarm: OFF | Default worktree: ${defaultWorktree ? 'on' : 'off'} | Max workers: ${capLabel} | Approval: ${approvalPolicy}`;
 
   const workers = Object.values(state.members);
   const roster = workers.length === 0
     ? ['Members: (none)']
     : [
       'Members:',
-      ...workers.map((m) => `  - ${m.name} [${m.state}] parent=${m.parent} model=${formatRoute(m.model)} workspace=${m.workspace}${m.worktreeBranch ? ` branch=${m.worktreeBranch}` : ''}`),
+      ...workers.map((m) => `  - ${m.name} [${m.state}${m.role && m.role !== 'worker' ? `/${m.role}` : ''}] parent=${m.parent} model=${formatRoute(m.model)} workspace=${m.workspace}${m.worktreeBranch ? ` branch=${m.worktreeBranch}` : ''}`),
     ];
 
   return [
     head,
-    `Settings: worktree=${defaultWorktree ? 'on' : 'off'} | max-workers=${maxWorkers} | approval=${approvalPolicy}`,
+    `Settings: worktree=${defaultWorktree ? 'on' : 'off'} | max-workers=${capLabel} | approval=${approvalPolicy}`,
     ...roster,
     '',
     SWARM_COMMAND_USAGE,
@@ -181,14 +224,18 @@ function formatSwarmBoard(state, limit = 12) {
  * approval bridge, subagent lifecycle observer, and `/swarm` slash command.
  * @param ctx - Cordis preset plugin context.
  */
-export async function apply(ctx) {
-  const [defineTool, { z: zod }, sessionMod, brandMod, scopeMod] = await Promise.all([
+export async function apply(ctx, config = {}) {
+  const [defineTool, { z: zod }, llmMod, sessionMod, brandMod, scopeMod] = await Promise.all([
     loadDefineTool(ctx),
     resolveHostModule(ctx, 'zod'),
+    resolveHostModule(ctx, '@deepseek-ai/dsh-llm').catch(() => ({})),
     resolveHostModule(ctx, '@deepseek-ai/dsh-session').catch(() => ({})),
     resolveHostModule(ctx, '@deepseek-ai/dsh-brand').catch(() => ({ brandString: (s) => s })),
     resolveHostModule(ctx, '@deepseek-ai/dsh-scope').catch(() => ({})),
   ]);
+  const createUserMessage = typeof llmMod?.createUserMessage === 'function'
+    ? llmMod.createUserMessage
+    : ({ content, source }) => ({ role: 'user', content, source });
   const brandString = typeof brandMod?.brandString === 'function' ? brandMod.brandString : (s) => s;
   const scopeKey = typeof scopeMod?.scopeOf === 'function' ? scopeMod.scopeOf(ctx) : undefined;
   const SessionClass = sessionMod?.Session;
@@ -204,8 +251,95 @@ export async function apply(ctx) {
   const projectionHandle = await ctx.sessionProjections.register(createSwarmProjection(zod));
   let disposed = false;
   const worktreeRepos = new Map();
+  const liveActivations = new Map();
+  const stallTimers = new Map();
+  const stallTimeoutMs = Number.isInteger(config?.stallWatchdogMs) && config.stallWatchdogMs > 0
+    ? config.stallWatchdogMs
+    : 120_000;
 
   const readState = (session) => projectionHandle.stateOf(session);
+
+  function getHostMaxActiveSubagents() {
+    const cap = ctx.subagents?.config?.maxActiveSubagents?.get?.();
+    return Number.isInteger(cap) && cap > 0 ? cap : 8;
+  }
+
+  function clearStallTimer(rootId) {
+    const existing = stallTimers.get(rootId);
+    if (existing !== undefined) {
+      clearTimeout(existing);
+      stallTimers.delete(rootId);
+    }
+  }
+
+  function scheduleStallCheck(rootAgent) {
+    if (!rootAgent?.id || disposed) return;
+    clearStallTimer(rootAgent.id);
+    const state = readState(rootAgent.session);
+    if (!state?.enabled) return;
+    const active = activeMembers(state);
+    if (active.length === 0 || active.some((m) => m.state === 'working')) return;
+
+    const timer = setTimeout(() => {
+      stallTimers.delete(rootAgent.id);
+      if (disposed) return;
+      const latest = readState(rootAgent.session);
+      if (!latest?.enabled) return;
+      const stillActive = activeMembers(latest);
+      if (stillActive.length === 0 || stillActive.some((m) => m.state === 'working')) return;
+
+      const summaryNames = stillActive.map((m) => `@${m.name}[${m.state}]`).join(', ');
+      recordEvent(rootAgent.session, SWARM_EVENTS.post, {
+        id: `post-${randomUUID().slice(0, 8)}`,
+        from: 'coordinator',
+        to: ['coordinator'],
+        body: `Swarm idle alert: all ${stillActive.length} active worker(s) are idle/paused (${summaryNames}). Review outputs or wake members via swarm_post.`,
+        kind: 'status',
+        ts: Date.now(),
+      });
+      const monitor = stillActive.find((m) => m.role === 'monitor' && m.sessionId);
+      if (monitor) {
+        ctx.subagents?.sendMessage?.(
+          rootAgent,
+          monitor.sessionId,
+          [{ type: 'text', text: `[swarm stall check]\nAll ${stillActive.length} active members are idle/paused (${summaryNames}). Inspect board state and alert @coordinator if anything is stuck.` }],
+          { signal: new AbortController().signal },
+        ).catch(() => {});
+      }
+    }, stallTimeoutMs);
+    timer.unref?.();
+    stallTimers.set(rootAgent.id, timer);
+  }
+
+  function trackActivation(sessionId, activation) {
+    if (!sessionId || !activation) return;
+    liveActivations.set(sessionId, activation);
+    const drop = () => {
+      if (liveActivations.get(sessionId) === activation) {
+        liveActivations.delete(sessionId);
+      }
+    };
+    Promise.resolve(activation.result).then(drop, drop);
+  }
+
+  async function disposeActivation(sessionId) {
+    if (!sessionId) return;
+    const activation = liveActivations.get(sessionId);
+    liveActivations.delete(sessionId);
+    const liveAgent = ctx.agents.get(sessionId);
+    try {
+      liveAgent?.cancel?.({ kind: 'user' }, { keepInbox: false });
+    } catch {
+      // Ignore if agent is already cancelled or idle.
+    }
+    if (typeof activation?.dispose === 'function') {
+      try {
+        await activation.dispose();
+      } catch {
+        // Ignore teardown errors when closing/disposed.
+      }
+    }
+  }
 
   function resolveRoot(agent) {
     if (!agent) return undefined;
@@ -233,8 +367,12 @@ export async function apply(ctx) {
     }
     if (typeof ctx.subagents?.namesOf === 'function') {
       try {
-        const { name: agentName } = ctx.subagents.namesOf(agent);
-        if (agentName && agentName !== 'lead') return agentName;
+        const names = ctx.subagents.namesOf(agent);
+        const raw = typeof names?.self === 'string'
+          ? names.self
+          : (typeof names?.name === 'string' ? names.name : '');
+        const leaf = raw.includes('/') ? raw.slice(raw.lastIndexOf('/') + 1) : raw;
+        if (leaf && leaf !== 'lead') return leaf;
       } catch {
         // Ignore when not registered in live subagent tree.
       }
@@ -261,7 +399,7 @@ export async function apply(ctx) {
     return domain;
   }
 
-  async function killWorker({ caller, callerName, isRoot, root, state, workerName, reason }) {
+  async function killWorker({ caller, callerName, isRoot, root, state, workerName, reason, force = false, allowDirtyPreserve = false }) {
     const member = state.members[workerName];
     if (!member) {
       throw new Error(`Swarm worker "${workerName}" does not exist.`);
@@ -273,12 +411,24 @@ export async function apply(ctx) {
       throw new Error(`Worker "${callerName}" can only kill helper workers it added (owner of "${workerName}" is "${member.parent}").`);
     }
 
+    if (member.worktreePath && !force && !allowDirtyPreserve) {
+      const dirtyFiles = await getWorktreeDirtyFiles(member.worktreePath).catch(() => null);
+      if (Array.isArray(dirtyFiles) && dirtyFiles.length > 0) {
+        throw new Error(
+          `Cannot kill "@${workerName}": worktree has ${dirtyFiles.length} uncommitted file(s). Commit and run swarm(action="land") first, or pass force=true to discard.`,
+        );
+      }
+    }
+
     if (member.sessionId && typeof ctx.subagents?.interrupt === 'function') {
       try {
         ctx.subagents.interrupt(member.sessionId, { kind: 'ancestor', agent: caller });
       } catch {
         // Worker may already be inactive or unloaded.
       }
+    }
+    if (member.sessionId) {
+      await disposeActivation(member.sessionId);
     }
 
     let worktreeResult = { removed: true };
@@ -287,6 +437,7 @@ export async function apply(ctx) {
         repoRoot: worktreeRepos.get(member.worktreePath),
         worktreePath: member.worktreePath,
         branch: member.worktreeBranch,
+        force,
       });
       if (worktreeResult.removed) {
         worktreeRepos.delete(member.worktreePath);
@@ -296,15 +447,17 @@ export async function apply(ctx) {
     recordEvent(root.session, SWARM_EVENTS.member, {
       name: workerName,
       state: 'killed',
-      worktreePath: null,
-      worktreeBranch: null,
+      ...(worktreeResult.removed ? { worktreePath: null, worktreeBranch: null } : {}),
       updatedAt: Date.now(),
     });
+    const preserveNote = !worktreeResult.removed && member.worktreePath
+      ? ` (uncommitted worktree preserved at ${member.worktreePath})`
+      : '';
     recordEvent(root.session, SWARM_EVENTS.post, {
       id: `post-${randomUUID().slice(0, 8)}`,
       from: callerName,
       to: [workerName],
-      body: reason || `Terminated worker @${workerName}.`,
+      body: (reason || `Terminated worker @${workerName}.`) + preserveNote,
       kind: 'status',
       ts: Date.now(),
     });
@@ -312,12 +465,106 @@ export async function apply(ctx) {
     return { member, worktreeResult };
   }
 
-  // ── Approval Bridge & Worker Lifecycle Observer ─────────────────────────────
+  // ── Approval Bridge, Exclusive Guard, Model Sync & Lifecycle Observers ─────
   const offApproval = registerSwarmApprovalBridge(ctx, {
     resolveRoot,
     readState,
     workerNameOf,
     recordEvent,
+  });
+
+  ctx.on('tools/pre-execute', async (exec, next) => {
+    if (!exec?.agent) return next();
+    const root = resolveRoot(exec.agent);
+    if (!root) return next();
+    const state = readState(root.session);
+    if (!state?.enabled) return next();
+
+    if (exec.name === 'subagent' || exec.name === 'subagent_fork') {
+      return {
+        kind: 'deny',
+        reason: 'Swarm is active in this session. Use `swarm(action="add")` instead of generic subagent tools so workers appear on the shared board.',
+      };
+    }
+    if (exec.name === 'send_message') {
+      return {
+        kind: 'deny',
+        reason: 'Swarm is active in this session. Use `swarm_post` with @mentions instead of generic `send_message`.',
+      };
+    }
+
+    if (exec.agent.id !== root.id) {
+      const wName = workerNameOf(exec.agent, state);
+      const member = wName ? state.members[wName] : undefined;
+      if (member && (member.role === 'verifier' || member.role === 'monitor')) {
+        if (MUTATION_TOOLS.has(exec.name)) {
+          return {
+            kind: 'deny',
+            reason: `Swarm ${member.role} "@${member.name}" is read-only. Report issues via swarm_post instead of editing files.`,
+          };
+        }
+        if (SHELL_TOOLS.has(exec.name)) {
+          const cmd = exec.arguments?.command ?? exec.arguments?.CommandLine ?? exec.arguments?.script ?? '';
+          const mutationReason = findShellMutationReason(cmd);
+          if (mutationReason) {
+            return {
+              kind: 'deny',
+              reason: `Swarm ${member.role} "@${member.name}" is read-only: blocked ${mutationReason}.`,
+            };
+          }
+        }
+      }
+    }
+
+    return next();
+  });
+
+  ctx.on('agent/pre-step', async ({ agent, modelSelection }, next) => {
+    if (agent && agent.session?.header?.origin === 'subagent') {
+      const root = resolveRoot(agent);
+      if (root && root.id !== agent.id) {
+        const state = readState(root.session);
+        if (state?.enabled) {
+          const wName = workerNameOf(agent, state);
+          const member = wName ? state.members[wName] : undefined;
+          if (member?.model && member.state !== 'killed' && !sameSelection(modelSelection, member.model)) {
+            agent.model?.select?.(member.model);
+          }
+        }
+      }
+    }
+    return next();
+  });
+
+  ctx.on('agent/request-error', async (event, next) => {
+    const agent = event?.agent;
+    if (agent && agent.session?.header?.origin === 'subagent' && isQuotaOrRateLimitFailure(event.failure)) {
+      const root = resolveRoot(agent);
+      if (root && root.id !== agent.id) {
+        const state = readState(root.session);
+        if (state?.enabled) {
+          const wName = workerNameOf(agent, state);
+          const member = wName ? state.members[wName] : undefined;
+          if (member && member.state !== 'killed' && member.state !== 'paused') {
+            recordEvent(root.session, SWARM_EVENTS.member, {
+              name: member.name,
+              state: 'paused',
+              updatedAt: Date.now(),
+            });
+            recordEvent(root.session, SWARM_EVENTS.post, {
+              id: `post-${randomUUID().slice(0, 8)}`,
+              from: member.name,
+              to: ['coordinator'],
+              body: `@coordinator Worker @${member.name} hit rate-limit/quota (${clipText(event.failure?.message || event.failure?.code || '429', 90)}) and is paused. Run swarm(action="model", name="${member.name}", model="...") to switch models.`,
+              kind: 'status',
+              ts: Date.now(),
+            });
+            scheduleStallCheck(root);
+          }
+        }
+      }
+    }
+    return next();
   });
 
   ctx.on('session/event', (session, event) => {
@@ -336,14 +583,21 @@ export async function apply(ctx) {
         const state = readState(rootCandidate.session);
         if (!state?.enabled) continue;
         for (const member of Object.values(state.members)) {
-          if (member.sessionId === session.id && member.state !== 'killed' && member.state !== nextWorkerState) {
+          if (member.sessionId !== session.id || member.state === 'killed') continue;
+          if (nextWorkerState === 'waiting' && member.state === 'paused') {
+            scheduleStallCheck(rootCandidate);
+            return;
+          }
+          if (member.state !== nextWorkerState) {
             recordEvent(rootCandidate.session, SWARM_EVENTS.member, {
               name: member.name,
               state: nextWorkerState,
               updatedAt: Date.now(),
             });
-            return;
           }
+          if (nextWorkerState === 'working') clearStallTimer(rootCandidate.id);
+          else scheduleStallCheck(rootCandidate);
+          return;
         }
       }
     });
@@ -352,6 +606,12 @@ export async function apply(ctx) {
   ctx.effect?.(() => () => {
     disposed = true;
     if (typeof offApproval === 'function') offApproval();
+    for (const timer of stallTimers.values()) clearTimeout(timer);
+    stallTimers.clear();
+    for (const activation of liveActivations.values()) {
+      activation?.dispose?.().catch?.(() => {});
+    }
+    liveActivations.clear();
     worktreeRepos.clear();
   }, 'antigravity-swarm: lifecycle');
 
@@ -372,17 +632,17 @@ export async function apply(ctx) {
 
   registerClosedTool({
     name: 'swarm',
-    description: 'Manage the native Swarm cluster: inspect status/models, spawn named workers (or n/tasks groups), switch models on waiting workers, set swarm title, or kill finished workers.',
+    description: 'Manage the native Swarm cluster: inspect status/models, spawn named workers (or n/tasks groups), switch models on waiting/paused workers, land worktree branches, set swarm title, or kill finished workers.',
     parameters: {
       action: {
         type: 'string',
         required: true,
-        enum: ['status', 'models', 'add', 'model', 'kill', 'title'],
+        enum: ['status', 'models', 'add', 'model', 'kill', 'land', 'title'],
         description: 'Operation to perform on the Swarm.',
       },
       name: {
         type: 'string',
-        description: 'Worker roster name (for add, model, kill; base name when n > 1 or tasks is set).',
+        description: 'Worker roster name (for add, model, kill, land; base name when n > 1 or tasks is set).',
       },
       brief: {
         type: 'string',
@@ -394,8 +654,13 @@ export async function apply(ctx) {
       },
       workspace: {
         type: 'string',
-        enum: ['inherit', 'share', 'branch'],
-        description: 'Workspace mode for add: inherit (shared dir, default), share (.agents/worktrees/<worker>), or branch.',
+        enum: ['inherit', 'worktree', 'share', 'branch'],
+        description: 'Workspace mode for add: inherit (shared dir, default) or worktree/share/branch (isolated git worktree).',
+      },
+      role: {
+        type: 'string',
+        enum: ['worker', 'verifier', 'monitor'],
+        description: 'Worker role for add: worker (default), verifier (read-only), or monitor (read-only stall watcher).',
       },
       fork: {
         type: 'string',
@@ -413,6 +678,15 @@ export async function apply(ctx) {
       title: {
         type: 'string',
         description: 'Swarm display title (coordinator-only, for action="title").',
+      },
+      force: {
+        type: 'boolean',
+        description: 'For action="kill": discard uncommitted changes in worker worktree (default false).',
+      },
+      strategy: {
+        type: 'string',
+        enum: ['auto', 'ff-only', 'no-ff'],
+        description: 'For action="land": git merge strategy (default auto).',
       },
       all: {
         type: 'boolean',
@@ -449,21 +723,23 @@ export async function apply(ctx) {
         const roster = Object.values(state.members).map((m) => ({
           name: m.name,
           parent: m.parent,
+          role: m.role ?? 'worker',
           state: m.state,
           model: formatRoute(m.model),
           workspace: m.workspace,
           ...(m.worktreePath ? { worktreePath: m.worktreePath } : {}),
+          ...(m.worktreeBranch ? { worktreeBranch: m.worktreeBranch } : {}),
         }));
         const summary = [
           `Swarm${state.title ? ` (${state.title})` : ''}: ${roster.length} member(s), ${state.totalPosts} post(s), approval=${state.approvalPolicy}, defaultWorktree=${state.defaultWorktree}`,
-          ...roster.map((m) => `- @${m.name} [${m.state}] parent=@${m.parent} model=${m.model} workspace=${m.workspace}`),
+          ...roster.map((m) => `- @${m.name} [${m.state}${m.role !== 'worker' ? `/${m.role}` : ''}] parent=@${m.parent} model=${m.model} workspace=${m.workspace}`),
         ].join('\n');
         return {
           ok: true,
           action: 'status',
           title: state.title,
           defaultWorktree: state.defaultWorktree,
-          maxWorkers: state.maxWorkers,
+          maxWorkers: Math.min(state.maxWorkers, getHostMaxActiveSubagents()),
           approvalPolicy: state.approvalPolicy,
           totalPosts: state.totalPosts,
           members: roster,
@@ -505,6 +781,7 @@ export async function apply(ctx) {
         if (!baseName || !brief) {
           throw new Error('swarm(action="add") requires non-empty `name` and `brief`.');
         }
+        const role = args.role ?? 'worker';
 
         let targets;
         if (Array.isArray(args.tasks) && args.tasks.length > 0) {
@@ -530,9 +807,11 @@ export async function apply(ctx) {
         }
 
         const currentActive = activeMembers(state);
-        if (currentActive.length + targets.length > state.maxWorkers) {
+        const hostCap = getHostMaxActiveSubagents();
+        const effectiveCap = Math.min(state.maxWorkers, hostCap);
+        if (currentActive.length + targets.length > effectiveCap) {
           throw new Error(
-            `Cannot spawn ${targets.length} worker(s): active count (${currentActive.length}) + ${targets.length} exceeds maxWorkers (${state.maxWorkers}).`,
+            `Cannot spawn ${targets.length} worker(s): active count (${currentActive.length}) + ${targets.length} exceeds cap (${effectiveCap}; maxWorkers=${state.maxWorkers}, hostMaxActiveSubagents=${hostCap}).`,
           );
         }
 
@@ -557,7 +836,8 @@ export async function apply(ctx) {
           );
         }
 
-        const workspace = args.workspace ?? (state.defaultWorktree ? 'share' : 'inherit');
+        const workspace = args.workspace ?? (state.defaultWorktree ? 'worktree' : 'inherit');
+        const needsWorktree = workspace === 'worktree' || workspace === 'share' || workspace === 'branch';
         const canFork = Boolean(
           args.fork
           && (args.fork === 'coordinator' || args.fork === callerName)
@@ -566,60 +846,87 @@ export async function apply(ctx) {
         );
         const provider = canFork ? 'fork' : 'spawn';
         const workingDirSvc = typeof ctx.get === 'function' ? ctx.get('workingDirectory') : ctx.workingDirectory;
-        const parentCwd = workspace === 'share' || workspace === 'branch'
+        const parentCwd = needsWorktree
           ? (typeof workingDirSvc?.ensure === 'function'
             ? await workingDirSvc.ensure(caller, exec.signal)
             : (caller.session?.header?.cwd || process.cwd()))
           : undefined;
 
-        const spawned = [];
-        for (const target of targets) {
-          let worktree = null;
-          if (workspace === 'share' || workspace === 'branch') {
-            worktree = await createWorkerWorktree({
-              cwd: parentCwd,
-              workerName: target.name,
-              mode: workspace,
-            });
-            worktreeRepos.set(worktree.worktreePath, worktree.repoRoot);
-          }
-
-          let activation;
-          try {
-            activation = await ctx.subagents.startActivation({
-              provider,
-              parent: caller,
-              name: target.name,
-              label: clipText(target.brief, 80),
-              ...(worktree ? { cwd: worktree.worktreePath } : {}),
-              prompt: [{
-                type: 'text',
-                text: buildWorkerPrompt({
-                  workerName: target.name,
-                  parentName: callerName,
-                  brief: target.brief,
-                  workspace,
-                  cwd: worktree?.worktreePath ?? parentCwd,
-                  swarmTitle: state.title,
-                }),
-              }],
-              ...(route ? { agentOptions: route } : {}),
-              signal: exec.signal,
-              delivery: 'parent',
-            });
-          } catch (error) {
-            if (worktree) {
-              await removeWorkerWorktree(worktree);
-              worktreeRepos.delete(worktree.worktreePath);
+        const createdBatch = [];
+        try {
+          for (const target of targets) {
+            let worktree = null;
+            if (needsWorktree) {
+              worktree = await createWorkerWorktree({
+                cwd: parentCwd,
+                workerName: target.name,
+                mode: workspace,
+              });
+              worktreeRepos.set(worktree.worktreePath, worktree.repoRoot);
             }
-            throw error;
-          }
 
-          const sessionId = activation?.childId ?? activation?.id ?? null;
+            let activation;
+            try {
+              activation = await ctx.subagents.startActivation({
+                provider,
+                parent: caller,
+                name: target.name,
+                label: clipText(target.brief, 80),
+                ...(worktree ? { cwd: worktree.worktreePath } : {}),
+                prompt: [{
+                  type: 'text',
+                  text: buildWorkerPrompt({
+                    workerName: target.name,
+                    parentName: callerName,
+                    role,
+                    brief: target.brief,
+                    workspace,
+                    cwd: worktree?.worktreePath ?? parentCwd,
+                    swarmTitle: state.title,
+                  }),
+                }],
+                ...(route ? { agentOptions: route } : {}),
+                signal: exec.signal,
+                delivery: 'parent',
+              });
+            } catch (error) {
+              if (worktree) {
+                await removeWorkerWorktree({ ...worktree, force: true });
+                worktreeRepos.delete(worktree.worktreePath);
+              }
+              throw error;
+            }
+
+            const sessionId = activation?.childId ?? activation?.id ?? null;
+            trackActivation(sessionId, activation);
+            createdBatch.push({ target, worktree, activation, sessionId });
+          }
+        } catch (batchError) {
+          for (const item of createdBatch.reverse()) {
+            if (item.sessionId && typeof ctx.subagents?.interrupt === 'function') {
+              try {
+                ctx.subagents.interrupt(item.sessionId, { kind: 'ancestor', agent: caller });
+              } catch {
+                // Best-effort interrupt on batch rollback.
+              }
+            }
+            if (item.sessionId) await disposeActivation(item.sessionId);
+            if (item.worktree) {
+              await removeWorkerWorktree({ ...item.worktree, force: true }).catch(() => {});
+              worktreeRepos.delete(item.worktree.worktreePath);
+            }
+          }
+          throw batchError;
+        }
+
+        clearStallTimer(root.id);
+        const spawned = [];
+        for (const { target, worktree, sessionId } of createdBatch) {
           recordEvent(root.session, SWARM_EVENTS.member, {
             name: target.name,
             sessionId,
             parent: callerName,
+            role,
             model: route,
             workspace,
             worktreePath: worktree?.worktreePath ?? null,
@@ -638,6 +945,7 @@ export async function apply(ctx) {
           });
           spawned.push({
             name: target.name,
+            role,
             sessionId,
             model: formatRoute(route),
             workspace,
@@ -649,7 +957,7 @@ export async function apply(ctx) {
           ok: true,
           action: 'add',
           spawned,
-          summary: `Spawned ${spawned.length} worker(s): ${spawned.map((w) => `@${w.name} (${w.model}, ${w.workspace})`).join(', ')}`,
+          summary: `Spawned ${spawned.length} worker(s): ${spawned.map((w) => `@${w.name} (${w.role}, ${w.model}, ${w.workspace})`).join(', ')}`,
         };
       }
 
@@ -700,7 +1008,7 @@ export async function apply(ctx) {
           throw new Error(`Worker "${callerName}" cannot change model for "@${targetName}" (owner: @${member.parent}).`);
         }
         if (targetName !== callerName && member.state === 'working') {
-          throw new Error(`Cannot switch model while "@${targetName}" is working; wait until it is waiting or stopped.`);
+          throw new Error(`Cannot switch model while "@${targetName}" is working; wait until it is waiting, paused, or stopped.`);
         }
 
         const liveTarget = member.sessionId ? ctx.agents.get(member.sessionId) : undefined;
@@ -709,6 +1017,7 @@ export async function apply(ctx) {
         recordEvent(root.session, SWARM_EVENTS.member, {
           name: targetName,
           model: nextRoute,
+          ...(member.state === 'paused' ? { state: 'waiting' } : {}),
           updatedAt: Date.now(),
         });
         recordEvent(root.session, SWARM_EVENTS.post, {
@@ -725,7 +1034,58 @@ export async function apply(ctx) {
           action: 'model',
           target: targetName,
           model: formatRoute(nextRoute),
+          applied: liveTarget ? 'immediate' : 'on-next-wake',
           summary: `Switched @${targetName} to ${formatRoute(nextRoute)}.`,
+        };
+      }
+
+      if (args.action === 'land') {
+        if (!isCoordinator) {
+          throw new Error('Only the coordinator can land worker branches into the root repository.');
+        }
+        const targetName = typeof args.name === 'string' ? args.name.trim().replace(/^@+/, '') : '';
+        if (!targetName) {
+          throw new Error('swarm(action="land") requires a worker `name`.');
+        }
+        const member = state.members[targetName];
+        if (!member) {
+          throw new Error(`Swarm worker "${targetName}" does not exist.`);
+        }
+        if (member.state === 'working') {
+          throw new Error(`Cannot land "@${targetName}" while it is working; wait until it finishes.`);
+        }
+        if (!member.worktreeBranch) {
+          throw new Error(`Worker "@${targetName}" has no worktree branch to land (workspace: ${member.workspace}).`);
+        }
+        const landed = await landWorkerWorktree({
+          repoRoot: member.worktreePath ? worktreeRepos.get(member.worktreePath) : undefined,
+          worktreePath: member.worktreePath,
+          branch: member.worktreeBranch,
+          strategy: args.strategy ?? 'auto',
+        });
+        if (!landed.landed) {
+          throw new Error(landed.error || `Failed to land @${targetName} (${member.worktreeBranch}).`);
+        }
+        recordEvent(root.session, SWARM_EVENTS.post, {
+          id: `post-${randomUUID().slice(0, 8)}`,
+          from: 'coordinator',
+          to: [targetName],
+          body: landed.commits === 0
+            ? `Checked @${targetName} (${landed.branch}): no new commits ahead of HEAD.`
+            : `Landed ${landed.commits} commit(s) from @${targetName} (${landed.branch}, ${landed.strategy}).`,
+          kind: 'status',
+          ts: Date.now(),
+        });
+        return {
+          ok: true,
+          action: 'land',
+          target: targetName,
+          branch: landed.branch,
+          commits: landed.commits,
+          strategy: landed.strategy,
+          summary: landed.commits === 0
+            ? `Worker @${targetName} (${landed.branch}) had no new commits to merge.`
+            : `Landed ${landed.commits} commit(s) from @${targetName} (${landed.branch}).`,
         };
       }
 
@@ -744,6 +1104,7 @@ export async function apply(ctx) {
           root,
           state,
           workerName: targetName,
+          force: args.force === true,
         });
         return {
           ok: true,
@@ -844,12 +1205,21 @@ export async function apply(ctx) {
             { signal: exec.signal },
           );
           delivered.push(target);
-          if (member && member.state !== 'working') {
-            recordEvent(root.session, SWARM_EVENTS.member, {
-              name: target,
-              state: 'working',
-              updatedAt: Date.now(),
-            });
+          if (target === 'coordinator') {
+            clearStallTimer(root.id);
+          } else if (member) {
+            const woken = ctx.agents.get(targetSessionId);
+            if (member.model && woken?.model?.select && !sameSelection(woken.model.current(), member.model)) {
+              woken.model.select(member.model);
+            }
+            if (member.state !== 'working') {
+              clearStallTimer(root.id);
+              recordEvent(root.session, SWARM_EVENTS.member, {
+                name: target,
+                state: 'working',
+                updatedAt: Date.now(),
+              });
+            }
           }
         } catch {
           skipped.push(target);
@@ -876,7 +1246,7 @@ export async function apply(ctx) {
   ctx.effect(() => registerAntigravityCommand(ctx, {
     name: 'swarm',
     description: 'Enable or manage native multi-agent Swarm collaboration',
-    hint: '[on|off|status|title|config|board|kill]',
+    hint: '[on|off|status|title|config|board|land|kill|<task>]',
     handler: async ({ agent, rawInput }) => {
         if (!isRootSession(agent?.session)) {
           return { kind: 'error', text: '/swarm can only be used in the root session.' };
@@ -886,9 +1256,10 @@ export async function apply(ctx) {
         const domain = await ensureDefaultsDomain();
         const saved = readSwarmDefaults(domain);
         const state = readState(agent.session);
+        const hostMax = getHostMaxActiveSubagents();
 
         if (sub === 'status' || sub === 'help') {
-          return { kind: 'success', text: formatSwarmStatus(state, saved) };
+          return { kind: 'success', text: formatSwarmStatus(state, saved, hostMax) };
         }
 
         if (sub === 'on' || sub === 'start') {
@@ -919,16 +1290,18 @@ export async function apply(ctx) {
           return {
             kind: 'success',
             text: [
-              `Swarm enabled${title ? ` (${title})` : ''} | Worktree: ${defaultWorktree ? 'on' : 'off'} | Max workers: ${maxWorkers} | Approval: ${approvalPolicy}`,
+              `Swarm enabled${title ? ` (${title})` : ''} | Worktree: ${defaultWorktree ? 'on' : 'off'} | Max workers: ${Math.min(maxWorkers, hostMax)} | Approval: ${approvalPolicy}`,
               'Tools swarm and swarm_post are now active for this session.',
             ].join('\n'),
           };
         }
 
         if (sub === 'off' || sub === 'stop') {
+          clearStallTimer(agent.id);
           const active = activeMembers(state);
+          const preserved = [];
           for (const member of active) {
-            await killWorker({
+            const killed = await killWorker({
               caller: agent,
               callerName: 'coordinator',
               isRoot: true,
@@ -936,12 +1309,20 @@ export async function apply(ctx) {
               state,
               workerName: member.name,
               reason: 'Swarm disabled via /swarm off.',
-            }).catch(() => {});
+              force: false,
+              allowDirtyPreserve: true,
+            }).catch(() => null);
+            if (killed && !killed.worktreeResult?.removed && member.worktreePath) {
+              preserved.push(`@${member.name}: ${member.worktreePath}`);
+            }
           }
           recordEvent(agent.session, SWARM_EVENTS.config, { enabled: false });
           return {
             kind: 'success',
-            text: `Swarm disabled. Stopped ${active.length} active worker(s).`,
+            text: [
+              `Swarm disabled. Stopped ${active.length} active worker(s).`,
+              ...(preserved.length > 0 ? [`Preserved uncommitted worktree(s): ${preserved.join('; ')}`] : []),
+            ].join('\n'),
           };
         }
 
@@ -970,7 +1351,8 @@ export async function apply(ctx) {
             }
             await writeSwarmDefaults(domain, { maxWorkers: n });
             if (state.enabled) recordEvent(agent.session, SWARM_EVENTS.config, { maxWorkers: n });
-            return { kind: 'success', text: `Swarm max-workers set to ${n}.` };
+            const note = n > hostMax ? ` (effective spawn cap limited by host maxActiveSubagents=${hostMax})` : '';
+            return { kind: 'success', text: `Swarm max-workers set to ${n}${note}.` };
           }
           if (key === 'approval' && ['delegate-root', 'auto-read', 'strict'].includes(val)) {
             await writeSwarmDefaults(domain, { approvalPolicy: val });
@@ -989,24 +1371,82 @@ export async function apply(ctx) {
           return { kind: 'success', text: formatSwarmBoard(state, limit) };
         }
 
+        if (sub === 'land') {
+          const target = tokens[1]?.trim().replace(/^@+/, '');
+          const strategy = (tokens[2] ?? 'auto').toLowerCase();
+          if (!target) {
+            return { kind: 'error', text: 'Usage: /swarm land <worker-name> [auto|ff-only|no-ff]' };
+          }
+          const member = state.members[target];
+          if (!member) {
+            return { kind: 'error', text: `Swarm worker "${target}" does not exist.` };
+          }
+          if (member.state === 'working') {
+            return { kind: 'error', text: `Cannot land "@${target}" while it is still working.` };
+          }
+          if (!member.worktreeBranch) {
+            return { kind: 'error', text: `Worker "@${target}" has no worktree branch to land.` };
+          }
+          const landed = await landWorkerWorktree({
+            repoRoot: member.worktreePath ? worktreeRepos.get(member.worktreePath) : undefined,
+            worktreePath: member.worktreePath,
+            branch: member.worktreeBranch,
+            strategy,
+          });
+          if (!landed.landed) {
+            return { kind: 'error', text: landed.error || `Failed to land "@${target}".` };
+          }
+          recordEvent(agent.session, SWARM_EVENTS.post, {
+            id: `post-${randomUUID().slice(0, 8)}`,
+            from: 'coordinator',
+            to: [target],
+            body: landed.commits === 0
+              ? `Checked @${target} (${landed.branch}): no new commits ahead of HEAD.`
+              : `Landed ${landed.commits} commit(s) from @${target} (${landed.branch}, ${landed.strategy}).`,
+            kind: 'status',
+            ts: Date.now(),
+          });
+          return {
+            kind: 'success',
+            text: landed.commits === 0
+              ? `Worker @${target} (${landed.branch}) has no new commits ahead of HEAD.`
+              : `Landed ${landed.commits} commit(s) from @${target} (${landed.branch}, ${landed.strategy}).`,
+          };
+        }
+
         if (sub === 'kill') {
           const target = tokens[1]?.trim().replace(/^@+/, '');
+          const force = tokens.slice(2).some((tok) => tok.toLowerCase() === 'force' || tok === '--force');
           if (!target) {
-            return { kind: 'error', text: 'Usage: /swarm kill <worker-name|all>' };
+            return { kind: 'error', text: 'Usage: /swarm kill <worker-name|all> [force]' };
           }
           if (target === 'all') {
             const active = activeMembers(state);
+            let killedCount = 0;
+            const failed = [];
             for (const member of active) {
-              await killWorker({
-                caller: agent,
-                callerName: 'coordinator',
-                isRoot: true,
-                root: agent,
-                state,
-                workerName: member.name,
-              });
+              try {
+                await killWorker({
+                  caller: agent,
+                  callerName: 'coordinator',
+                  isRoot: true,
+                  root: agent,
+                  state,
+                  workerName: member.name,
+                  force,
+                });
+                killedCount += 1;
+              } catch (error) {
+                failed.push(`@${member.name}: ${error instanceof Error ? error.message : String(error)}`);
+              }
             }
-            return { kind: 'success', text: `Killed ${active.length} active worker(s).` };
+            if (failed.length > 0) {
+              return {
+                kind: 'error',
+                text: `Killed ${killedCount} worker(s); skipped ${failed.length} dirty/locked worker(s):\n${failed.join('\n')}`,
+              };
+            }
+            return { kind: 'success', text: `Killed ${killedCount} active worker(s).` };
           }
           try {
             await killWorker({
@@ -1016,11 +1456,66 @@ export async function apply(ctx) {
               root: agent,
               state,
               workerName: target,
+              force,
             });
             return { kind: 'success', text: `Killed worker @${target}.` };
           } catch (error) {
             return { kind: 'error', text: error instanceof Error ? error.message : String(error) };
           }
+        }
+
+        if (tokens.length > 0 && !RESERVED_SWARM_SUBCOMMANDS.has(sub) && !sub.startsWith('-')) {
+          const taskGoal = rawInput.trim();
+          const defaultWorktree = state.enabled ? state.defaultWorktree : (saved.defaultWorktree ?? state.defaultWorktree);
+          const maxWorkers = state.enabled ? state.maxWorkers : (saved.maxWorkers ?? state.maxWorkers);
+          const approvalPolicy = state.enabled ? state.approvalPolicy : (saved.approvalPolicy ?? state.approvalPolicy);
+          const title = state.title || clipText(taskGoal, 48);
+
+          recordEvent(agent.session, SWARM_EVENTS.config, {
+            enabled: true,
+            title,
+            defaultWorktree,
+            maxWorkers,
+            approvalPolicy,
+          });
+          recordEvent(agent.session, SWARM_EVENTS.post, {
+            id: `post-${randomUUID().slice(0, 8)}`,
+            from: 'coordinator',
+            to: ['coordinator'],
+            body: `Swarm goal: ${taskGoal}`,
+            kind: 'system',
+            ts: Date.now(),
+          });
+
+          const kickoff = createUserMessage({
+            content: [{
+              type: 'text',
+              text: [
+                `[swarm kickoff] Goal: ${taskGoal}`,
+                'You are @coordinator. Decompose this task cleanly, spawn specialized workers via `swarm(action="add")` (include a read-only `role: "verifier"` worker when verifying edits; use `workspace: "worktree"` for parallel writes on shared files), and coordinate progress via `swarm_post`. End your turn cleanly when waiting on workers.',
+              ].join('\n'),
+            }],
+            source: {
+              kind: 'antigravity-swarm',
+              form: 'notice',
+              summary: `Swarm kickoff: ${clipText(taskGoal, 80)}`,
+            },
+          });
+          if (agent.status === 'idle' && typeof agent.followup === 'function') {
+            agent.followup(kickoff);
+          } else if (typeof agent.steer === 'function') {
+            agent.steer(kickoff);
+          } else if (typeof agent.followup === 'function') {
+            agent.followup(kickoff);
+          }
+
+          return {
+            kind: 'success',
+            text: [
+              `Swarm enabled (${title}) | Goal queued for @coordinator: ${clipText(taskGoal, 100)}`,
+              'Tools swarm and swarm_post are active; coordinator kickoff dispatched.',
+            ].join('\n'),
+          };
         }
 
         return { kind: 'error', text: `Unknown subcommand "${sub}".\n\n${SWARM_COMMAND_USAGE}` };

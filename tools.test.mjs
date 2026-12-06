@@ -67,11 +67,40 @@ function exec(extra = {}) {
   return { callId: 'test-call', rootCallId: 'test-call', signal: new AbortController().signal, ...extra };
 }
 
+function deepFreeze(value) {
+  if (value === null || typeof value !== 'object') return value;
+  for (const prop of Object.values(value)) deepFreeze(prop);
+  return Object.freeze(value);
+}
+
+function assertLosslessJson(value, path = 'meta') {
+  if (value === null || typeof value === 'boolean' || typeof value === 'string') return;
+  if (typeof value === 'number') {
+    assert.ok(Number.isFinite(value), `${path} must be a finite JSON number`);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      assert.notEqual(value[i], undefined, `${path}[${i}] must not be undefined`);
+      assertLosslessJson(value[i], `${path}[${i}]`);
+    }
+    return;
+  }
+  assert.equal(typeof value, 'object', `${path} must be JSON-compatible`);
+  for (const [k, v] of Object.entries(value)) {
+    assert.notEqual(v, undefined, `${path}.${k} must not be undefined`);
+    assertLosslessJson(v, `${path}.${k}`);
+  }
+}
+
 async function call(name, args, execution = exec()) {
   const tool = definitions.get(name);
   const value = await tool.execute(args, execution);
-  assert.deepEqual(validateJsonSchemaValue(tool.output.schema, value, ''), []);
-  return { value, rendered: tool.output.render(args, value), meta: tool.output.presentationMeta?.(args, value) };
+  const detached = deepFreeze(structuredClone(value));
+  assert.deepEqual(validateJsonSchemaValue(tool.output.schema, detached, ''), []);
+  const meta = tool.output.presentationMeta?.(args, detached);
+  if (meta !== undefined) assertLosslessJson(meta);
+  return { value: detached, rendered: tool.output.render(args, detached), meta };
 }
 
 test('registers exactly the requested tools with closed original signatures', async () => {
@@ -80,12 +109,12 @@ test('registers exactly the requested tools with closed original signatures', as
     read_file: ['Path', 'StartLine', 'EndLine', 'ByteOffset'],
     write_file: ['Path', 'Content', 'Overwrite', 'Append', 'ArtifactMetadata'],
     edit_file: ['Path', 'Target', 'Replacement', 'ArtifactMetadata'],
-    run_command: ['CommandLine', 'toolSummary', 'WaitMsBeforeAsync', 'IsDaemon', 'NotificationTimeoutSeconds'],
+    run_command: ['command', 'summary', 'waitMs', 'isDaemon', 'notificationTimeoutSeconds'],
     update_steps: ['steps'],
   });
   assert.ok([...definitions.values()].every((tool) => tool.parameters.additionalProperties === false));
   await assert.rejects(call('read_file', { Path: 'not-needed', StartLine: 1.5 }), { code: 'INVALID_ARGS' });
-  await assert.rejects(call('run_command', { CommandLine: 'exit 0', toolSummary: 'Test exit', WaitMsBeforeAsync: 500, BypassSandbox: true }), { code: 'INVALID_ARGS' });
+  await assert.rejects(call('run_command', { command: 'exit 0', BypassSandbox: true }), { code: 'INVALID_ARGS' });
 });
 
 test('inclusive line ranges stop on EndLine and clip to EOF', async () => {
@@ -151,7 +180,9 @@ test('image route emits a durable attachment block, and unsupported media is exp
     },
   };
   try {
-    assert.equal((await call('read_file', { Path: 'image.png' }, execution)).rendered[1].type, 'image');
+    const imgResult = await call('read_file', { Path: 'image.png' }, execution);
+    assert.equal(imgResult.rendered[1].type, 'image');
+    assert.equal(imgResult.meta.path, join(root, 'image.png'));
     await assert.rejects(call('read_file', { Path: 'document.pdf' }), /cannot pass .pdf/);
   } finally {
     state.llm = state.attachments = undefined;
@@ -192,27 +223,38 @@ test('edit replaces all literal instances, reports count, and honors stale polic
 
 test('an explicitly user-facing artifact is staged only for successful tool results', async () => {
   const events = [];
-  const execution = exec({ agent: { session: { append: (...args) => events.push(args) } } });
+  const execution = exec({ callId: 'artifact-call-1', agent: { session: { append: (...args) => events.push(args) } } });
   const args = { Path: 'artifact.txt', Content: 'draft', ArtifactMetadata: { Summary: 'Review this file', UserFacing: true, RequestFeedback: true } };
   await call('write_file', args, execution);
   assert.equal(events.length, 0);
-  listeners.get('tools/result')(execution, { isError: false });
+  // Simulate DSH passing a detached/distinct exec wrapper sharing callId on tools/result.
+  listeners.get('tools/result')({ callId: 'artifact-call-1' }, { isError: false });
   assert.equal(events[0][0], 'deliverables/presented');
   assert.match(events[0][1].files[0].description, /Review this file.*Feedback/);
 });
 
 test('immediate PowerShell result preserves nonzero exit, output, and removes the temporary job', async () => {
-  const result = await call('run_command', { CommandLine: "[Console]::Out.WriteLine('foreground'); exit 7", toolSummary: 'Check foreground exit', WaitMsBeforeAsync: 5000 });
+  const result = await call('run_command', { command: "[Console]::Out.WriteLine('foreground'); exit 7", summary: 'Check foreground exit', waitMs: 5000 });
   assert.equal(result.value.running, false);
   assert.equal(result.value.exitCode, 7);
   assert.match(result.rendered[0].text, /Command exited with code 7\.\s+Command output:\s+foreground/);
   assert.equal(app.jobs.list().length, 0);
 });
 
+test('run_command accepts minimal { command } with default summary/waitMs and rejects blank command', async () => {
+  const result = await call('run_command', { command: "[Console]::Out.WriteLine('minimal')" });
+  assert.equal(result.value.running, false);
+  assert.equal(result.value.exitCode, 0);
+  assert.match(result.value.output, /minimal/);
+  const pres = definitions.get('run_command').presentCall({ command: "[Console]::Out.WriteLine('minimal')" });
+  assert.equal(pres.description, "[Console]::Out.WriteLine('minimal')");
+  await assert.rejects(call('run_command', { command: '   ' }), /must not be blank/);
+});
+
 test('wait expiry detaches the same command, with later output and exit available in DSH jobs', async () => {
   const { value } = await call('run_command', {
-    CommandLine: "[Console]::Out.WriteLine('first'); [System.Threading.Thread]::Sleep(1700); [Console]::Out.WriteLine('last'); exit 0",
-    toolSummary: 'Check background continuity', WaitMsBeforeAsync: 500,
+    command: "[Console]::Out.WriteLine('first'); [System.Threading.Thread]::Sleep(1700); [Console]::Out.WriteLine('last'); exit 0",
+    summary: 'Check background continuity', waitMs: 500,
   });
   assert.equal(value.running, true);
   assert.match(value.jobId, /^run-command-/);
@@ -226,7 +268,7 @@ test('wait expiry detaches the same command, with later output and exit availabl
 test('caller cancellation stops and removes the in-progress command', async () => {
   const execution = exec({ signal: AbortSignal.timeout(180) });
   await assert.rejects(call('run_command', {
-    CommandLine: '[System.Threading.Thread]::Sleep(6000)', toolSummary: 'Check cancellation', WaitMsBeforeAsync: 5000,
+    command: '[System.Threading.Thread]::Sleep(6000)', summary: 'Check cancellation', waitMs: 5000,
   }, execution), { name: 'AbortError' });
   assert.equal(app.jobs.list().length, 0);
 });

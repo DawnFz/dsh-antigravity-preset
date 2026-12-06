@@ -87,6 +87,23 @@ function createMockLlm(routes = [PLANNER_ROUTE, EXECUTOR_ROUTE, ALT_ROUTE]) {
       }
       return route;
     },
+    resolveModelInfo: async (providerId, modelId) => {
+      const models = providers.get(providerId);
+      if (!models || !models.has(modelId)) {
+        throw new Error(`Unknown model route: ${providerId}/${modelId}`);
+      }
+      if (modelId === 'deepseek-pro') return {};
+      return {
+        reasoning: {
+          defaultEffort: modelId === 'gemini-4-carbon' ? 'high' : 'low',
+          efforts: [
+            { id: 'low', name: 'Low' },
+            { id: 'medium', name: 'Medium' },
+            { id: 'high', name: 'High' },
+          ],
+        },
+      };
+    },
   };
 }
 
@@ -446,8 +463,19 @@ test('4. /orchestrator commands and persistent defaults via storageDomain', asyn
     assert.equal(execHttp.value.result.kind, 'success');
     assert.match(execHttp.value.result.text, /Orchestrator: OFF/);
 
-    // Missing executor on fresh setup fails with model hint
-    const missing = await h1.runCommand(agent, '/orchestrator on');
+    // Zero-config `/orchestrator on` defaults both Planner & Executor to current model without persisting defaults yet
+    const firstOn = await h1.runCommand(agent, '/orchestrator on');
+    assert.equal(firstOn.result.kind, 'success');
+    assert.match(firstOn.result.text, /Planner: workbuddy\/gemini-4-carbon@high/);
+    assert.match(firstOn.result.text, /Executor: workbuddy\/gemini-4-carbon@high/);
+    assert.match(firstOn.result.text, /Click either route in the bar above/);
+    assert.equal(h1.readState(session).enabled, true);
+    assert.deepEqual(readOrchestratorDefaults(h1.app.storageDomain.get(STORAGE_DOMAIN_NAME)), {});
+
+    // When agent has no active model and no saved defaults, `/orchestrator on` still explains available routes
+    const { agent: blankAgent } = await h1.registerAgent('cmd-blank-sess');
+    blankAgent.model.current = () => undefined;
+    const missing = await h1.runCommand(blankAgent, '/orchestrator on');
     assert.equal(missing.result.kind, 'error');
     assert.match(missing.result.text, /Available routes/);
 
@@ -545,7 +573,7 @@ test('5 & 6. read-only hard guard in planning/reviewing and handoff to executor'
     assert.equal((await h.dispatchPreExecute({ name: 'write_file', arguments: { Path: 'a.js' }, agent })).kind, 'deny');
     assert.equal((await h.dispatchPreExecute({ name: 'edit_file', arguments: { Path: 'a.js' }, agent })).kind, 'deny');
     assert.equal((await h.dispatchPreExecute({ name: 'read_file', arguments: { Path: 'a.js' }, agent })).kind, 'allow');
-    assert.equal((await h.dispatchPreExecute({ name: 'run_command', arguments: { CommandLine: 'git status' }, agent })).kind, 'allow');
+    assert.equal((await h.dispatchPreExecute({ name: 'run_command', arguments: { command: 'git status' }, agent })).kind, 'allow');
 
     // Handoff transitions to executing and selects executor model without drifting system prompt
     const handoff = await h.callOrchestratorTool(
@@ -609,7 +637,7 @@ test('8. automatic friction hand-back in tools/post-execute (consecutive failure
     assert.equal(fail1.additionalContexts, undefined);
 
     const fail2 = await h.dispatchPostExecute(
-      { name: 'run_command', arguments: { CommandLine: 'npm test' }, agent },
+      { name: 'run_command', arguments: { command: 'npm test' }, agent },
       { isError: false, value: { exitCode: 1 }, content: [{ type: 'text', text: 'Command exited with code 1.' }] },
     );
     assert.equal(fail2.kind, 'accept');
@@ -639,7 +667,7 @@ test('8. automatic friction hand-back in tools/post-execute (consecutive failure
       assert.equal(ed.additionalContexts, undefined);
     }
     const afterHot = await h.dispatchPostExecute(
-      { name: 'run_command', arguments: { CommandLine: 'npm test' }, agent },
+      { name: 'run_command', arguments: { command: 'npm test' }, agent },
       { isError: false, value: { exitCode: 2 }, content: [{ type: 'text', text: 'Command exited with code 2.' }] },
     );
     assert.equal(afterHot.additionalContexts.length, 1);
@@ -1059,6 +1087,12 @@ test('14. client.js registers all 8 tool rows plus OrchestratorDock and Orchestr
     assert.match(outputText, /\/orchestrator/);
     assert.match(outputText, /Orchestrator: OFF/);
 
+    const orchLocaleEntry = registeredLocales.find((entry) => entry.ns === 'antigravity-orchestrator');
+    assert.equal(orchLocaleEntry?.dict?.zh?.planning, '规划中');
+    assert.equal(orchLocaleEntry?.dict?.zh?.reviewing, '审查中');
+    assert.equal(orchLocaleEntry?.dict?.en?.planning, 'Planning');
+    assert.equal(orchLocaleEntry?.dict?.en?.reviewing, 'Reviewing');
+
     const activeRender = dockSlot.component({
       sessionId: 'sess-dock-active',
       useSession: () => false,
@@ -1073,9 +1107,9 @@ test('14. client.js registers all 8 tool rows plus OrchestratorDock and Orchestr
     });
     const activeText = collectText(activeRender);
     assert.match(activeText, /planning/);
-    assert.match(activeText, /workbuddy\/gemini-4-carbon@high/);
-    assert.match(activeText, /workbuddy\/deepseek-v4\.1-flash@low/);
-    assert.match(activeText, /2/);
+    assert.match(activeText, /workbuddy.*gemini-4-carbon.*High/);
+    assert.match(activeText, /workbuddy.*deepseek-v4\.1-flash.*Low/);
+    assert.doesNotMatch(activeText, /handoffs/);
 
     const findElements = (node, type, out = []) => {
       if (!node || typeof node !== 'object') return out;
@@ -1087,7 +1121,29 @@ test('14. client.js registers all 8 tool rows plus OrchestratorDock and Orchestr
       findElements(node.children ?? node.props?.children, type, out);
       return out;
     };
+    const collectVisibleText = (node) => {
+      if (node == null || typeof node === 'boolean') return '';
+      if (typeof node === 'string' || typeof node === 'number') return String(node);
+      if (Array.isArray(node)) return node.map(collectVisibleText).join(' ');
+      if (node.props?.className === 'antigravity-orch-sr') return '';
+      return collectVisibleText(node.children ?? node.props?.children);
+    };
+
+    const activeSpans = findElements(activeRender, 'span');
+    assert.equal(activeSpans.some((s) => s.props?.className === 'antigravity-orch-count'), false);
+    const activeBar = findElements(activeRender, 'div').find((d) => d.props?.className === 'antigravity-orch-bar');
+    assert.match(activeBar?.props?.title ?? '', /handoffs: 2/);
+
     const buttons = findElements(activeRender, 'button');
+    const phaseButton = buttons.find((b) => b.props?.title === 'toExecuting');
+    assert.ok(phaseButton);
+    assert.equal(phaseButton.props.className, 'antigravity-orch-icon-btn');
+    assert.equal(phaseButton.props['aria-label'], 'toExecuting');
+    assert.equal(collectVisibleText(phaseButton).trim(), '');
+    assert.ok(findElements(phaseButton, 'span').some(
+      (s) => s.props?.className === 'antigravity-orch-sr' && collectText(s) === 'toExecuting',
+    ));
+
     const offButton = buttons.find((b) => collectText(b).trim() === 'turnOff');
     assert.ok(offButton && typeof offButton.props?.onClick === 'function');
     await offButton.props.onClick();
@@ -1106,9 +1162,17 @@ test('14. client.js registers all 8 tool rows plus OrchestratorDock and Orchestr
       t: (k) => k,
     });
     const runningButtons = findElements(runningRender, 'button');
-    const runningPhaseBtn = runningButtons.find((b) => collectText(b).trim() === 'toPlanning');
-    const runningOffBtn = runningButtons.find((b) => collectText(b).trim() === 'turnOff');
-    assert.ok(runningPhaseBtn && runningOffBtn, 'Phase switch and close buttons stay visible while running');
+    const runningPlannerBtn = runningButtons.find((b) => b.props?.['data-role'] === 'planner');
+    const runningExecutorBtn = runningButtons.find((b) => b.props?.['data-role'] === 'executor');
+    const runningPhaseBtn = runningButtons.find((b) => b.props?.title === 'toPlanning');
+    const runningOffBtn = runningButtons.find((b) => b.props?.title === 'turnOff');
+    assert.ok(
+      runningPlannerBtn && runningExecutorBtn && runningPhaseBtn && runningOffBtn,
+      'Route triggers, icon-only phase switch, and close buttons stay visible while running',
+    );
+    assert.equal(runningPhaseBtn.props.className, 'antigravity-orch-icon-btn');
+    assert.equal(runningPlannerBtn.props.disabled, true);
+    assert.equal(runningExecutorBtn.props.disabled, true);
     assert.equal(runningPhaseBtn.props.disabled, true);
     assert.equal(runningOffBtn.props.disabled, true);
     await runningPhaseBtn.props.onClick?.();
@@ -1276,6 +1340,373 @@ test('16. AntigravityCompactionEngine applies Orchestrator soft threshold with f
     await assert.doesNotReject(() => engine.compactPressure(caseE.agent, header, signal, true));
 
     await engineFiber.dispose();
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('17. read-only guard blocks shell/side-effect/subagent mutations and fast_track skips auto-review', async () => {
+  const h = await createOrchestratorHarness();
+  try {
+    const { session, agent } = await h.registerAgent('ro-guard-sess');
+    await h.runCommand(agent, '/orchestrator on workbuddy/gemini-4-carbon@high workbuddy/deepseek-v4.1-flash@low');
+
+    // Read-only commands and quoted comparisons remain allowed in planning phase
+    for (const safeCmd of [
+      'git status && git diff --stat',
+      'npm test',
+      'node --test tools.test.mjs 2>&1',
+      'node -e "if (2 > 1) console.log(\'ok\')"',
+      'Select-String -Path tools.js -Pattern "a > b"',
+      'rg -n "writeFileSync(" tools.js',
+    ]) {
+      const res = await h.dispatchPreExecute({ name: 'run_command', arguments: { command: safeCmd }, agent });
+      assert.equal(res.kind, 'allow', `Expected safe command to be allowed: ${safeCmd}`);
+    }
+
+    // Heuristic mutating shell commands and side-effect tools are blocked in planning
+    for (const unsafeCmd of [
+      'rm -rf tmp-dir',
+      'echo hello > out.txt',
+      'git commit -m "wip"',
+      'Set-Content a.txt "hi"',
+      'npm install left-pad',
+      'node -e "require(\'fs\').writeFileSync(\'x.txt\', \'1\')"',
+      'powershell -Command "Remove-Item a.txt"',
+    ]) {
+      const res = await h.dispatchPreExecute({ name: 'run_command', arguments: { command: unsafeCmd }, agent });
+      assert.equal(res.kind, 'deny', `Expected mutating command to be denied: ${unsafeCmd}`);
+    }
+
+    for (const sideTool of [
+      { name: 'schedule_create', arguments: {} },
+      { name: 'update_goal', arguments: {} },
+      { name: 'plugin_install', arguments: {} },
+      { name: 'swarm', arguments: { action: 'add', name: 'w1', brief: 'do stuff' } },
+    ]) {
+      assert.equal((await h.dispatchPreExecute({ ...sideTool, agent })).kind, 'deny', `${sideTool.name} should be denied in planning`);
+    }
+    assert.equal((await h.dispatchPreExecute({ name: 'swarm', arguments: { action: 'status' }, agent })).kind, 'allow');
+
+    // Child subagent inherits read-only guard while root is planning/reviewing
+    const { agent: childAgent } = await h.registerAgent('ro-guard-child', PLANNER_ROUTE, {
+      meta: { origin: 'subagent', parentSession: session.id, delegationDepth: 1 },
+    });
+    assert.equal((await h.dispatchPreExecute({ name: 'write_file', arguments: { Path: 'a.txt' }, agent: childAgent })).kind, 'deny');
+    assert.equal((await h.dispatchPreExecute({ name: 'run_command', arguments: { command: 'rm -rf x' }, agent: childAgent })).kind, 'deny');
+    assert.equal((await h.dispatchPreExecute({ name: 'read_file', arguments: { Path: 'a.txt' }, agent: childAgent })).kind, 'allow');
+
+    // fast_track: true skips redundant auto-review even after file modifications
+    session.append('turn/start', { turn: 1 });
+    await h.callOrchestratorTool('orchestrator_handoff_to_executor', { plan: 'Fix typo in README', fast_track: true }, agent);
+    assert.equal(h.readState(session).fastTrackThisTurn, true);
+    assert.equal((await h.dispatchPreExecute({ name: 'run_command', arguments: { command: 'echo ok > fast.txt' }, agent })).kind, 'allow');
+    assert.equal((await h.dispatchPreExecute({ name: 'write_file', arguments: { Path: 'a.txt' }, agent: childAgent })).kind, 'allow');
+
+    await h.dispatchPostExecute(
+      { name: 'edit_file', arguments: { Path: 'README.md' }, agent },
+      { isError: false, value: { path: 'README.md', replacements: 1 }, content: [{ type: 'text', text: 'ok' }] },
+    );
+    await h.dispatchTurnStopping(agent, 1);
+    assert.equal(agent._steered.length, 0, 'fast_track: true must skip post-edit auto-review');
+    assert.equal(h.readState(session).phase, 'planning');
+    assert.equal(h.readState(session).fastTrackThisTurn, false);
+    assert.deepEqual(agent.model.current(), PLANNER_ROUTE);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('18. compaction.js gracefully falls back with warning if base methods are missing', async () => {
+  const warnings = [];
+  class MinimalBaseEngine {
+    constructor(ctx) {
+      this.ctx = ctx;
+    }
+    nativeOnly() {
+      return 'native-ok';
+    }
+  }
+  const Derived = createAntigravityCompactionEngineClass(MinimalBaseEngine, {
+    warn: (msg) => warnings.push(msg),
+  });
+  assert.equal(warnings.length, 2);
+  assert.match(warnings[0], /compactPressure/);
+  assert.match(warnings[1], /summarize/);
+  const instance = new Derived({});
+  assert.equal(instance.nativeOnly(), 'native-ok');
+});
+
+test('19. host /api/dsh-antigravity/models route and OrchestratorDock model/reasoning picker', async () => {
+  const h = await createOrchestratorHarness({ withHostIndex: true });
+  try {
+    const modelsRoute = h.fetchRoutes.get('/api/dsh-antigravity/models');
+    assert.ok(modelsRoute, 'index.js should register /api/dsh-antigravity/models');
+    const httpRes = await (await modelsRoute.fetch({
+      json: async () => ({}),
+      signal: new AbortController().signal,
+    })).json();
+    assert.equal(httpRes.ok, true);
+    assert.ok(Array.isArray(httpRes.value.groups) && httpRes.value.groups.length >= 2);
+    const workbuddy = httpRes.value.groups.find((g) => g.id === 'workbuddy');
+    const flash = workbuddy?.models?.find((m) => m.id === 'deepseek-v4.1-flash');
+    assert.equal(flash?.reasoning?.defaultEffort, 'low');
+    assert.deepEqual(flash?.reasoning?.efforts?.map((e) => e.id), ['low', 'medium', 'high']);
+
+    const clientSource = await readFile(join(packageDir, 'client.js'), 'utf8');
+    const prevWindow = globalThis.window;
+    let loadedEntry = null;
+    globalThis.window = {
+      __ModuleLoader__: {
+        load(entry) {
+          loadedEntry = entry;
+        },
+      },
+    };
+
+    try {
+      new Function(clientSource)();
+
+      // Stateful mock React to drive dropdown open -> model pick -> reasoning effort pick
+      let stateSlots = [];
+      let stateCursor = 0;
+      let refSlots = [];
+      let refCursor = 0;
+      const mockReact = {
+        createElement: (type, props, ...children) => ({
+          type,
+          props: props ?? null,
+          children: children.flat(),
+        }),
+        useState: (init) => {
+          const idx = stateCursor++;
+          if (!(idx in stateSlots)) {
+            stateSlots[idx] = typeof init === 'function' ? init() : init;
+          }
+          const setter = (val) => {
+            stateSlots[idx] = typeof val === 'function' ? val(stateSlots[idx]) : val;
+          };
+          return [stateSlots[idx], setter];
+        },
+        useEffect: () => {},
+        useRef: (init) => {
+          const idx = refCursor++;
+          if (!(idx in refSlots)) refSlots[idx] = { current: init };
+          return refSlots[idx];
+        },
+      };
+
+      const plugin = loadedEntry.factory((id) => {
+        if (id === 'react') return mockReact;
+        throw new Error(`Unexpected require: ${id}`);
+      });
+
+      const registeredSlots = [];
+      const executedRemote = [];
+      const catalogGroups = httpRes.value.groups;
+      let catalogCalls = 0;
+
+      const mockCtx = {
+        locale: {
+          register: () => () => {},
+          bind: () => (k) => k,
+        },
+        uiConversation: { events: { register: () => () => {} } },
+        slots: {
+          register: (meta, component) => ({ meta, component }),
+          inject(_slotName, factory) {
+            const res = factory();
+            if (res && typeof res[Symbol.iterator] === 'function' && typeof res !== 'string') {
+              for (const item of res) registeredSlots.push(item);
+            } else if (res) {
+              registeredSlots.push(res);
+            }
+            return () => {};
+          },
+        },
+        effect: (fn) => fn() || (() => {}),
+        on: () => () => {},
+        inject(deps, fn) {
+          if (Array.isArray(deps) && deps.includes('remote.commands')) {
+            fn({
+              remote: {
+                commands: {
+                  execute: async (sid, line) => {
+                    executedRemote.push([sid, line]);
+                    return { ok: true, value: { result: { kind: 'success' } } };
+                  },
+                },
+              },
+              effect: () => () => {},
+            });
+          }
+          if (Array.isArray(deps) && deps.includes('remote.session')) {
+            fn({
+              remote: {
+                session: {
+                  modelCatalog: async () => {
+                    catalogCalls += 1;
+                    return { ok: true, value: { groups: catalogGroups } };
+                  },
+                },
+              },
+              effect: () => () => {},
+            });
+          }
+        },
+      };
+
+      plugin.apply(mockCtx);
+      const dockSlot = registeredSlots.find(
+        (s) => s.meta?.name === 'conversation.input.dock' && s.meta?.id === 'antigravity-orchestrator',
+      );
+      assert.ok(dockSlot);
+
+      const findElements = (node, type, out = []) => {
+        if (!node || typeof node !== 'object') return out;
+        if (Array.isArray(node)) {
+          for (const child of node) findElements(child, type, out);
+          return out;
+        }
+        if (node.type === type) out.push(node);
+        findElements(node.children ?? node.props?.children, type, out);
+        return out;
+      };
+      const collectText = (node) => {
+        if (node == null || typeof node === 'boolean') return '';
+        if (typeof node === 'string' || typeof node === 'number') return String(node);
+        if (Array.isArray(node)) return node.map(collectText).join(' ');
+        return collectText(node.children ?? node.props?.children);
+      };
+
+      const renderDock = (running) => {
+        stateCursor = 0;
+        refCursor = 0;
+        return dockSlot.component({
+          sessionId: 'dock-picker-sess',
+          useSession: () => running,
+          useProjection: () => ({
+            enabled: true,
+            phase: 'planning',
+            planner: PLANNER_ROUTE,
+            executor: PLANNER_ROUTE,
+            handoffCount: 0,
+          }),
+          t: (k) => k,
+        });
+      };
+
+      // 1. Verify pill structure and non-greying disabled CSS
+      const idleTree = renderDock(false);
+      const styleText = collectText(findElements(idleTree, 'style')[0]);
+      assert.match(styleText, /\.antigravity-orch-routes\s*\{[^}]*justify-content:center;/);
+      assert.match(styleText, /\.antigravity-orch-route-btn:disabled\s*\{\s*opacity:1;\s*cursor:not-allowed;\s*color:var\(--dsw-alias-label-secondary\)/);
+      assert.match(styleText, /\.antigravity-orch-route-btn\[data-active="true"\]:disabled\s*\{\s*opacity:1;\s*cursor:not-allowed;\s*color:var\(--dsw-alias-label-primary\)/);
+      const idleSpans = findElements(idleTree, 'span');
+      assert.ok(idleSpans.some((s) => s.props?.className === 'antigravity-orch-provider-tag' && collectText(s) === 'workbuddy'));
+      assert.ok(idleSpans.some((s) => s.props?.className === 'antigravity-orch-model-name' && collectText(s) === 'gemini-4-carbon'));
+      assert.ok(idleSpans.some((s) => s.props?.className === 'antigravity-orch-effort-tag' && collectText(s) === 'High'));
+
+      // 2. Click Executor route pill -> opens model card WITHOUT initial effort submenu -> direct click selects default effort
+      const idleButtons = findElements(idleTree, 'button');
+      const executorTrigger = idleButtons.find((b) => b.props?.['data-role'] === 'executor');
+      assert.ok(executorTrigger && !executorTrigger.props.disabled);
+      assert.match(executorTrigger.props.title, /workbuddy\/gemini-4-carbon@high/);
+      executorTrigger.props.onClick({});
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(catalogCalls, 1);
+
+      const openExecutorTree = renderDock(false);
+      assert.equal(
+        findElements(openExecutorTree, 'div').find((d) => d.props?.className === 'antigravity-orch-subpopover'),
+        undefined,
+        'Opening route pill must not pre-open reasoning effort subpopover',
+      );
+      const flashBtn = findElements(openExecutorTree, 'button')
+        .find((b) => b.props?.['data-model'] === 'deepseek-v4.1-flash');
+      assert.ok(flashBtn, 'Model picker should list deepseek-v4.1-flash');
+      flashBtn.props.onClick();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.deepEqual(executedRemote, [
+        ['dock-picker-sess', '/orchestrator set executor workbuddy/deepseek-v4.1-flash@low'],
+      ]);
+      const closedAfterDirect = renderDock(false);
+      assert.equal(
+        findElements(closedAfterDirect, 'div').find((d) => d.props?.className === 'antigravity-orch-menu-shell'),
+        undefined,
+      );
+
+      // 3. Re-open Executor picker, hover deepseek-v4.1-flash -> effort subpopover aligns vertically with hovered row, then click high
+      const reopenedExecTrigger = findElements(closedAfterDirect, 'button').find((b) => b.props?.['data-role'] === 'executor');
+      reopenedExecTrigger.props.onClick({});
+      await new Promise((r) => setTimeout(r, 15));
+      const reopenedTree = renderDock(false);
+      const mainPopoverEl = findElements(reopenedTree, 'div').find((d) => d.props?.className === 'antigravity-orch-popover');
+      assert.ok(mainPopoverEl?.props?.ref);
+      mainPopoverEl.props.ref.current = { getBoundingClientRect: () => ({ top: 200 }) };
+      const flashHoverBtn = findElements(reopenedTree, 'button')
+        .find((b) => b.props?.['data-model'] === 'deepseek-v4.1-flash');
+      flashHoverBtn.props.onMouseEnter({ currentTarget: { getBoundingClientRect: () => ({ top: 295 }) } });
+
+      const withEffortsTree = renderDock(false);
+      const submenu = findElements(withEffortsTree, 'div').find((d) => d.props?.className === 'antigravity-orch-subpopover');
+      assert.ok(submenu, 'Hovering a reasoning model should open the sibling reasoning effort flyout card');
+      assert.equal(submenu.props?.style?.top, '90px');
+      const highEffortBtn = findElements(submenu, 'button')
+        .find((b) => b.props?.['data-effort'] === 'high');
+      assert.ok(highEffortBtn, 'Flyout submenu should render reasoning effort items');
+      highEffortBtn.props.onClick();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.deepEqual(executedRemote.at(-1), [
+        'dock-picker-sess',
+        '/orchestrator set executor workbuddy/deepseek-v4.1-flash@high',
+      ]);
+
+      // 4. Hovering a reasoning model and leaving menu shell clears the effort subpopover
+      const triggerBeforeLeave = findElements(renderDock(false), 'button').find((b) => b.props?.['data-role'] === 'executor');
+      triggerBeforeLeave.props.onClick({});
+      await new Promise((r) => setTimeout(r, 15));
+      const hoverStartTree = renderDock(false);
+      const popForLeave = findElements(hoverStartTree, 'div').find((d) => d.props?.className === 'antigravity-orch-popover');
+      popForLeave.props.ref.current = { getBoundingClientRect: () => ({ top: 200 }) };
+      findElements(hoverStartTree, 'button')
+        .find((b) => b.props?.['data-model'] === 'deepseek-v4.1-flash')
+        .props.onMouseEnter({ currentTarget: { getBoundingClientRect: () => ({ top: 295 }) } });
+      const hoveredTree = renderDock(false);
+      assert.ok(findElements(hoveredTree, 'div').find((d) => d.props?.className === 'antigravity-orch-subpopover'));
+      const shellEl = findElements(hoveredTree, 'div').find((d) => d.props?.className === 'antigravity-orch-menu-shell');
+      shellEl.props.onMouseLeave();
+      const leftTree = renderDock(false);
+      assert.equal(
+        findElements(leftTree, 'div').find((d) => d.props?.className === 'antigravity-orch-subpopover'),
+        undefined,
+      );
+
+      // 5. Open Planner route button -> click model without reasoning (deepseek-pro) -> dispatches directly
+      const plannerTrigger = findElements(leftTree, 'button').find((b) => b.props?.['data-role'] === 'planner');
+      plannerTrigger.props.onClick({});
+      await new Promise((r) => setTimeout(r, 15));
+      const openPlannerTree = renderDock(false);
+      const proBtn = findElements(openPlannerTree, 'button').find((b) => b.props?.['data-model'] === 'deepseek-pro');
+      assert.ok(proBtn, 'Model picker should list deepseek-pro');
+      proBtn.props.onClick();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.deepEqual(executedRemote.at(-1), [
+        'dock-picker-sess',
+        '/orchestrator set planner deepseek-official/deepseek-pro',
+      ]);
+
+      // 6. While running, route triggers stay visible & click-disabled
+      const runningTree = renderDock(true);
+      const runningBtns = findElements(runningTree, 'button');
+      const runPlanner = runningBtns.find((b) => b.props?.['data-role'] === 'planner');
+      const runExecutor = runningBtns.find((b) => b.props?.['data-role'] === 'executor');
+      assert.equal(runPlanner?.props?.disabled, true);
+      assert.equal(runExecutor?.props?.disabled, true);
+    } finally {
+      if (prevWindow === undefined) delete globalThis.window;
+      else globalThis.window = prevWindow;
+    }
   } finally {
     await h.cleanup();
   }

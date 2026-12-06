@@ -51,9 +51,13 @@ const {
 const {
   createWorkerWorktree,
   findGitRepoRoot,
+  getWorktreeDirtyFiles,
+  landWorkerWorktree,
   removeWorkerWorktree,
   validateWorkerName,
 } = worktreeMod;
+
+const SECOND_WORKER_ROUTE = { provider: 'workbuddy', model: 'gemini-4-flash', reasoningEffort: 'low' };
 
 const tempRoot = await mkdtemp(join(tmpdir(), 'ag-swarm-test-'));
 after(async () => {
@@ -63,7 +67,7 @@ after(async () => {
 const COORDINATOR_ROUTE = { provider: 'workbuddy', model: 'gemini-4-carbon', reasoningEffort: 'high' };
 const WORKER_ROUTE = { provider: 'workbuddy', model: 'deepseek-v4.1-flash', reasoningEffort: 'low' };
 
-function createMockLlm(routes = [COORDINATOR_ROUTE, WORKER_ROUTE]) {
+function createMockLlm(routes = [COORDINATOR_ROUTE, WORKER_ROUTE, SECOND_WORKER_ROUTE]) {
   const providers = new Map();
   for (const r of routes) {
     if (!providers.has(r.provider)) providers.set(r.provider, new Set());
@@ -82,12 +86,16 @@ function createMockLlm(routes = [COORDINATOR_ROUTE, WORKER_ROUTE]) {
   };
 }
 
-function createFakeAgent(session, initialRoute = COORDINATOR_ROUTE) {
+function createFakeAgent(session, initialRoute = COORDINATOR_ROUTE, { status = 'busy' } = {}) {
   let current = { ...initialRoute };
   const selectedHistory = [];
+  const steered = [];
+  const followedUp = [];
+  const cancelled = [];
   return {
     id: session.id,
     session,
+    status,
     model: {
       current: () => ({ ...current }),
       select: (next) => {
@@ -99,11 +107,26 @@ function createFakeAgent(session, initialRoute = COORDINATOR_ROUTE) {
         selectedHistory.push(current);
       },
     },
+    steer: (msg) => steered.push(msg),
+    followup: (msg) => followedUp.push(msg),
+    cancel: (reason, opts) => cancelled.push({ reason, opts }),
     _selectedHistory: selectedHistory,
+    _steered: steered,
+    _followedUp: followedUp,
+    _cancelled: cancelled,
   };
 }
 
-async function createSwarmHarness({ withHostIndex = false, storageDir, persistenceDir, workingDir, rootApprovalOutcome = 'allowed-once' } = {}) {
+async function createSwarmHarness({
+  withHostIndex = false,
+  storageDir,
+  persistenceDir,
+  workingDir,
+  rootApprovalOutcome = 'allowed-once',
+  maxActiveSubagents = 8,
+  failOnSpawnName,
+  stallWatchdogMs,
+} = {}) {
   const app = new Context();
   app.baseUrl = pathToFileURL(join(process.env.DSH_INSTALL_DIR, 'package.json')).href;
   const fibers = [];
@@ -134,7 +157,10 @@ async function createSwarmHarness({ withHostIndex = false, storageDir, persisten
   const turnBoundary = { openTurnStartSeq: 1, lastTurn: 1 };
   const rootMap = new Map();
   const nameMap = new Map();
+  const initialDescriptorRoutes = new Map();
+  const childSessions = new Map();
   const activations = [];
+  const disposedActivations = [];
   const sentMessages = [];
   const interrupted = [];
   const rootApprovals = [];
@@ -158,10 +184,19 @@ async function createSwarmHarness({ withHostIndex = false, storageDir, persisten
     },
   });
   app.provide('subagents', {
+    config: {
+      maxActiveSubagents: { get: () => maxActiveSubagents },
+    },
     getProvider: (name) => (name === 'spawn' || name === 'fork' ? { name } : undefined),
     rootOf: (agent) => rootMap.get(agent.id) ?? agent,
-    namesOf: (agent) => ({ name: nameMap.get(agent.id) ?? 'lead' }),
+    namesOf: (agent) => ({
+      self: nameMap.get(agent.id) ?? 'lead',
+      parent: 'lead',
+    }),
     startActivation: async (spec) => {
+      if (failOnSpawnName && spec.name === failOnSpawnName) {
+        throw new Error(`Injected spawn failure for "${spec.name}"`);
+      }
       childSeq += 1;
       const childId = `worker-${spec.name}-${childSeq}`;
       const parentRoot = rootMap.get(spec.parent.id) ?? spec.parent;
@@ -169,15 +204,36 @@ async function createSwarmHarness({ withHostIndex = false, storageDir, persisten
         cwd: spec.cwd ?? workingDir,
         meta: { origin: 'subagent', parentSession: spec.parent.id, delegationDepth: 1 },
       });
-      const childAgent = createFakeAgent(childSession, spec.agentOptions ?? spec.parent.model.current());
+      const initialRoute = spec.agentOptions ?? spec.parent.model.current();
+      const childAgent = createFakeAgent(childSession, initialRoute);
       liveAgents.set(childSession.id, childAgent);
+      childSessions.set(childSession.id, childSession);
+      initialDescriptorRoutes.set(childSession.id, initialRoute);
       rootMap.set(childSession.id, parentRoot);
       nameMap.set(childSession.id, spec.name);
-      const record = { id: childSession.id, childId: childSession.id, name: spec.name, spec };
+      const resultDeferred = Promise.withResolvers();
+      const record = {
+        id: childSession.id,
+        childId: childSession.id,
+        name: spec.name,
+        spec,
+        result: resultDeferred.promise,
+        _resolveResult: resultDeferred.resolve,
+        dispose: async () => {
+          disposedActivations.push(childSession.id);
+          liveAgents.delete(childSession.id);
+          resultDeferred.resolve({ status: 'disposed' });
+        },
+      };
       activations.push(record);
       return record;
     },
     sendMessage: async (sender, targetId, content) => {
+      if (!liveAgents.has(targetId) && childSessions.has(targetId)) {
+        // Simulate DSH restoreTarget reloading the child's original creation descriptor route.
+        const restoredAgent = createFakeAgent(childSessions.get(targetId), initialDescriptorRoutes.get(targetId));
+        liveAgents.set(targetId, restoredAgent);
+      }
       sentMessages.push({ senderId: sender.id, targetId, content });
       return `msg-${sentMessages.length}`;
     },
@@ -189,13 +245,13 @@ async function createSwarmHarness({ withHostIndex = false, storageDir, persisten
   if (withHostIndex) {
     await mount(hostIndexMod);
   }
-  const swarmFiber = await mount(swarmMod);
+  const swarmFiber = await mount(swarmMod, stallWatchdogMs ? { stallWatchdogMs } : undefined);
   const projectionHandle = await app.sessionProjections.register(createSwarmProjection(zod));
   const readState = (session) => projectionHandle.stateOf(session);
 
-  const registerCoordinator = async (id = 'coord-sess', initialRoute = COORDINATOR_ROUTE) => {
+  const registerCoordinator = async (id = 'coord-sess', initialRoute = COORDINATOR_ROUTE, opts = {}) => {
     const session = await app.sessions.create(SessionId(id), workingDir ? { cwd: workingDir } : {});
-    const agent = createFakeAgent(session, initialRoute);
+    const agent = createFakeAgent(session, initialRoute, opts);
     liveAgents.set(session.id, agent);
     rootMap.set(session.id, agent);
     return { session, agent };
@@ -216,6 +272,41 @@ async function createSwarmHarness({ withHostIndex = false, storageDir, persisten
     return value;
   };
 
+  const dispatchPreExecute = (exec) => app.waterfall(
+    scopeTarget(app.tools, exec.agent),
+    'tools/pre-execute',
+    exec,
+    () => Promise.resolve({ kind: 'allow' }),
+  );
+
+  const dispatchPreStep = (agent, messages = [], modelSelection = agent.model.current()) => app.waterfall(
+    scopeTarget(agent, agent),
+    'agent/pre-step',
+    {
+      agent,
+      messages,
+      turn: 1,
+      step: 1,
+      signal: new AbortController().signal,
+      modelSelection,
+    },
+    () => Promise.resolve({ kind: 'enter', messages }),
+  );
+
+  const dispatchRequestError = (agent, failure) => app.waterfall(
+    scopeTarget(agent, agent),
+    'agent/request-error',
+    {
+      agent,
+      turn: 1,
+      step: 1,
+      provider: agent.model.current().provider,
+      failure,
+      signal: new AbortController().signal,
+    },
+    () => Promise.resolve(undefined),
+  );
+
   const cleanup = async () => {
     await projectionHandle.dispose();
     for (const fiber of fibers.reverse()) {
@@ -229,6 +320,7 @@ async function createSwarmHarness({ withHostIndex = false, storageDir, persisten
     liveAgents,
     turnBoundary,
     activations,
+    disposedActivations,
     sentMessages,
     interrupted,
     rootApprovals,
@@ -236,6 +328,9 @@ async function createSwarmHarness({ withHostIndex = false, storageDir, persisten
     registerCoordinator,
     runCommand,
     callSwarmTool,
+    dispatchPreExecute,
+    dispatchPreStep,
+    dispatchRequestError,
     cleanup,
   };
 }
@@ -530,8 +625,11 @@ test('6. swarm_post @mention, @all, and @coordinator wake delivery skips sender 
 test('7. swarm-worktree.js isolates opt-in .agents/worktrees/<worker> in git repos and rejects unsafe paths', async () => {
   assert.equal(validateWorkerName('worker-1'), 'worker-1');
   assert.throws(() => validateWorkerName('coordinator'), /reserved/);
+  assert.throws(() => validateWorkerName('lead'), /reserved/);
   assert.throws(() => validateWorkerName('all'), /reserved/);
   assert.throws(() => validateWorkerName('BadName'), /Invalid worker name/);
+  assert.throws(() => validateWorkerName('1worker'), /Invalid worker name/);
+  assert.throws(() => validateWorkerName('bad_name'), /Invalid worker name/);
 
   const nonGitDir = join(tempRoot, 'non-git');
   await rm(nonGitDir, { recursive: true, force: true });
@@ -1045,7 +1143,13 @@ test('10. client.js Phase 3 Swarm UI registers tools, SwarmDock, sidebar tab, an
     assert.match(multiBoardText, /First line preview/);
     assert.doesNotMatch(multiBoardText, /COLLAPSED_HIDDEN_BODY_LINE/);
     const msgCards = findElements(multiBoard, 'div').filter((el) => el.props?.className === 'antigravity-swarm-msg-card');
-    assert.deepEqual(msgCards.map((c) => c.props['data-align']), ['center', 'left', 'left', 'right']);
+    assert.deepEqual(msgCards.map((c) => c.props['data-align']), ['right', 'left', 'left', 'center']);
+    const msgSeqs = findElements(multiBoard, 'span')
+      .filter((el) => el.props?.className === 'antigravity-swarm-seq')
+      .map((el) => collectText(el).trim());
+    assert.deepEqual(msgSeqs, ['#4', '#3', '#2', '#1']);
+    const boardSortBtn = findElements(multiBoard, 'button').find((b) => b.props?.className === 'antigravity-swarm-sort-btn');
+    assert.equal(boardSortBtn?.props?.['data-sort'], 'desc');
     const msgTriggers = findElements(multiBoard, 'button').filter((b) => b.props?.className === 'antigravity-swarm-msg-trigger');
     assert.equal(msgTriggers.length, 4);
     assert.equal(msgTriggers.every((b) => b.props['aria-expanded'] === 'false'), true);
@@ -1068,6 +1172,7 @@ test('10. client.js Phase 3 Swarm UI registers tools, SwarmDock, sidebar tab, an
       ['@helper-1', '@worker-third', '@worker-new', '@worker-old', '@coordinator'],
       'Members should order newest worker at top and coordinator at bottom',
     );
+    assert.equal(findElements(multiMembers, 'button').some((b) => b.props?.className === 'antigravity-swarm-sort-btn'), false);
     const liveBtns = findElements(multiMembers, 'button').filter((b) => b.props?.className === 'antigravity-swarm-live-btn');
     assert.equal(liveBtns.length, 1, 'Only members with live post/status/approval should show collapsed live disclosure');
     assert.equal(liveBtns[0].props['aria-expanded'], 'false');
@@ -1110,22 +1215,35 @@ test('10. client.js Phase 3 Swarm UI registers tools, SwarmDock, sidebar tab, an
     assert.equal(halos.length, 4, 'Breathing halos should render for 3 working + 1 waiting nodes (none for killed)');
     assert.equal(halos.filter((c) => c.props['data-state'] === 'killed').length, 0);
 
+    const stageDiv = findElements(multiGraph, 'div').find((d) => d.props?.className === 'antigravity-swarm-graph-stage');
+    assert.equal(stageDiv?.props?.['data-layout'], 'radial', 'Default Swarm graph layout should be radial (Scheme D)');
+    const layoutBtns = findElements(multiGraph, 'button').filter((b) => b.props?.className === 'antigravity-swarm-layout-btn');
+    assert.deepEqual(
+      layoutBtns.map((b) => b.props['data-layout']),
+      ['radial', 'spine', 'horizontal', 'indented'],
+      'Layout switcher should place default radial first followed by spine, horizontal, indented',
+    );
+    const activeLayoutBtn = layoutBtns.find((b) => b.props['data-active'] === 'true');
+    assert.equal(activeLayoutBtn?.props?.['data-layout'], 'radial');
+    assert.equal(activeLayoutBtn?.props?.['aria-pressed'], 'true');
+
     const nodeRects = findElements(mainSvg, 'rect').filter((r) => r.props?.width === 148 && r.props?.height === 50);
     assert.equal(nodeRects.length, 5, 'coordinator + 4 workers should render as 148x50 nodes');
-    const byY = new Map();
+    const [, , vbW, vbH] = String(mainSvg.props.viewBox).split(/\s+/).map(Number);
     for (const r of nodeRects) {
-      const y = r.props.y;
-      if (!byY.has(y)) byY.set(y, []);
-      byY.get(y).push(r.props.x);
+      assert.ok(r.props.x >= 0 && r.props.x + 148 <= vbW, `Node ${r.props.x} must stay within viewBox width ${vbW}`);
+      assert.ok(r.props.y >= 0 && r.props.y + 50 <= vbH, `Node ${r.props.y} must stay within viewBox height ${vbH}`);
     }
-    for (const [y, xs] of byY.entries()) {
-      xs.sort((a, b) => a - b);
-      for (let i = 1; i < xs.length; i++) {
-        assert.ok(xs[i] - xs[i - 1] >= 148, `Nodes at y=${y} must not overlap horizontally`);
+    for (let i = 0; i < nodeRects.length; i += 1) {
+      for (let j = i + 1; j < nodeRects.length; j += 1) {
+        const a = nodeRects[i].props;
+        const b = nodeRects[j].props;
+        const overlaps = Math.abs(a.x - b.x) < 148 && Math.abs(a.y - b.y) < 50;
+        assert.equal(overlaps, false, `Nodes (${a.x},${a.y}) and (${b.x},${b.y}) must not overlap in 2D`);
       }
     }
     const graphToolBtns = findElements(multiGraph, 'button').filter((b) => b.props?.className === 'antigravity-swarm-graph-btn');
-    assert.deepEqual(graphToolBtns.map((b) => b.props['aria-label']), ['zoomOut', 'resetView', 'zoomIn']);
+    assert.deepEqual(graphToolBtns.map((b) => b.props['aria-label']), ['zoomOut', 'resetView', 'zoomIn', 'fitView']);
 
     // Custom slash menu category, icons, capitalized labels, and claim dispatch
     assert.equal(registeredSources.length, 1);
@@ -1233,5 +1351,629 @@ test('11. antigravity:swarm system prompt stays byte-identical across coordinato
     }
   } finally {
     await h.cleanup();
+  }
+});
+
+test('12. Swarm disposes activations on kill/off, caps at host maxActiveSubagents, and rolls back failed batches', async () => {
+  const h = await createSwarmHarness({ maxActiveSubagents: 3, failOnSpawnName: 'batch-2' });
+  try {
+    const { session, agent: coord } = await h.registerCoordinator('swarm-cap-sess');
+    await h.runCommand(coord, '/swarm on');
+
+    // Partial failure on target 2 rolls back batch-1 activation cleanly
+    await assert.rejects(
+      () => h.callSwarmTool('swarm', { action: 'add', name: 'batch', brief: 'Batch work', n: 2 }, coord),
+      /Injected spawn failure/,
+    );
+    assert.equal(Object.keys(h.readState(session).members).length, 0);
+    assert.equal(h.disposedActivations.length, 1);
+
+    // Respect host maxActiveSubagents cap (3) even when requesting 4
+    await assert.rejects(
+      () => h.callSwarmTool('swarm', { action: 'add', name: 'too-many', brief: 'Work', n: 4 }, coord),
+      /hostMaxActiveSubagents=3/,
+    );
+
+    await h.callSwarmTool('swarm', { action: 'add', name: 'w1', brief: 'Slice 1' }, coord);
+    const w1Id = h.readState(session).members.w1.sessionId;
+    await h.callSwarmTool('swarm', { action: 'kill', name: 'w1' }, coord);
+    assert.ok(h.disposedActivations.includes(w1Id), 'kill must dispose resident activation');
+
+    await h.callSwarmTool('swarm', { action: 'add', name: 'w2', brief: 'Slice 2' }, coord);
+    const w2Id = h.readState(session).members.w2.sessionId;
+    await h.runCommand(coord, '/swarm off');
+    assert.ok(h.disposedActivations.includes(w2Id), '/swarm off must dispose remaining active workers');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('13. swarm(action="model") syncs onto cold-restored workers via swarm_post and agent/pre-step', async () => {
+  const h = await createSwarmHarness();
+  try {
+    const { session, agent: coord } = await h.registerCoordinator('swarm-model-restore');
+    await h.runCommand(coord, '/swarm on');
+    await h.callSwarmTool('swarm', {
+      action: 'add',
+      name: 'coder',
+      brief: 'Implement fix',
+      model: 'workbuddy/deepseek-v4.1-flash@low',
+    }, coord);
+    const coderId = h.readState(session).members.coder.sessionId;
+    const initialCoder = h.liveAgents.get(coderId);
+    initialCoder.session.append('turn/end', { turn: 1 });
+    await Promise.resolve();
+
+    // Simulate natural activation settlement removing child from liveAgents while waiting
+    h.liveAgents.delete(coderId);
+
+    const switched = await h.callSwarmTool('swarm', {
+      action: 'model',
+      name: 'coder',
+      model: 'workbuddy/gemini-4-flash@low',
+    }, coord);
+    assert.equal(switched.applied, 'on-next-wake');
+
+    // Waking via swarm_post restores target and syncs updated model onto the restored agent
+    await h.callSwarmTool('swarm_post', { message: '@coder Continue with new model' }, coord);
+    const restoredCoder = h.liveAgents.get(coderId);
+    assert.ok(restoredCoder);
+    assert.deepEqual(restoredCoder.model.current(), SECOND_WORKER_ROUTE);
+
+    // Even if an agent enters pre-step with stale selection, agent/pre-step enforces projection route
+    restoredCoder.model.select(WORKER_ROUTE);
+    await h.dispatchPreStep(restoredCoder, [], WORKER_ROUTE);
+    assert.deepEqual(restoredCoder.model.current(), SECOND_WORKER_ROUTE);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('14. Swarm blocks generic subagent and send_message bypasses only while Swarm is ON', async () => {
+  const h = await createSwarmHarness();
+  try {
+    const { agent: coord } = await h.registerCoordinator('swarm-channel-sess');
+    assert.equal((await h.dispatchPreExecute({ name: 'subagent', arguments: {}, agent: coord })).kind, 'allow');
+    assert.equal((await h.dispatchPreExecute({ name: 'send_message', arguments: {}, agent: coord })).kind, 'allow');
+
+    await h.runCommand(coord, '/swarm on');
+    assert.equal((await h.dispatchPreExecute({ name: 'subagent', arguments: {}, agent: coord })).kind, 'deny');
+    assert.equal((await h.dispatchPreExecute({ name: 'subagent_fork', arguments: {}, agent: coord })).kind, 'deny');
+    assert.equal((await h.dispatchPreExecute({ name: 'send_message', arguments: {}, agent: coord })).kind, 'deny');
+
+    await h.runCommand(coord, '/swarm off');
+    assert.equal((await h.dispatchPreExecute({ name: 'subagent', arguments: {}, agent: coord })).kind, 'allow');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('15. verifier and monitor roles enforce read-only tools while keeping antigravity:swarm prefix byte-identical', async () => {
+  const h = await createSwarmHarness();
+  try {
+    const { session, agent: coord } = await h.registerCoordinator('swarm-roles-sess');
+    await h.runCommand(coord, '/swarm on');
+    await h.callSwarmTool('swarm', {
+      action: 'add',
+      name: 'qa',
+      role: 'verifier',
+      brief: 'Verify checkout edge cases',
+    }, coord);
+    const qaAgent = h.liveAgents.get(h.readState(session).members.qa.sessionId);
+    assert.equal(h.readState(session).members.qa.role, 'verifier');
+
+    // Verifier is read-only for edit/write and mutating shell commands
+    assert.equal((await h.dispatchPreExecute({ name: 'edit_file', arguments: { Path: 'a.js' }, agent: qaAgent })).kind, 'deny');
+    assert.equal((await h.dispatchPreExecute({ name: 'run_command', arguments: { command: 'rm -rf tmp' }, agent: qaAgent })).kind, 'deny');
+    assert.equal((await h.dispatchPreExecute({ name: 'read_file', arguments: { Path: 'a.js' }, agent: qaAgent })).kind, 'allow');
+    assert.equal((await h.dispatchPreExecute({ name: 'run_command', arguments: { command: 'npm test' }, agent: qaAgent })).kind, 'allow');
+
+    const renderPromptText = async (target) => {
+      const toolSet = await h.app.tools.resolve({
+        agent: target,
+        modelSelection: target.model.current(),
+        signal: new AbortController().signal,
+      });
+      try {
+        const asm = await h.app.systemPrompt.assemble({
+          agent: target,
+          scope: target,
+          modelSelection: target.model.current(),
+          toolSet,
+        });
+        return renderPrompt(asm);
+      } finally {
+        toolSet.dispose();
+      }
+    };
+    assert.equal(await renderPromptText(qaAgent), await renderPromptText(coord));
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('16. safe worktree removal protects dirty changes and swarm(action="land") merges or aborts conflicts cleanly', async () => {
+  const repoDir = join(tempRoot, 'swarm-land-repo');
+  await rm(repoDir, { recursive: true, force: true });
+  await execFileAsync('node', ['-e', `require('fs').mkdirSync(${JSON.stringify(repoDir)}, { recursive: true })`]);
+  await execFileAsync('git', ['init'], { cwd: repoDir, windowsHide: true });
+  await writeFile(join(repoDir, '.gitignore'), '.agents/\n', 'utf8');
+  await writeFile(join(repoDir, 'app.txt'), 'v1\n', 'utf8');
+  await execFileAsync('git', ['add', '.gitignore', 'app.txt'], { cwd: repoDir, windowsHide: true });
+  await execFileAsync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'init'], {
+    cwd: repoDir,
+    windowsHide: true,
+  });
+
+  const h = await createSwarmHarness({ workingDir: repoDir });
+  try {
+    const { session, agent: coord } = await h.registerCoordinator('swarm-land-sess');
+    await h.runCommand(coord, '/swarm on');
+
+    // (a) Spawn worktree worker, make dirty change -> default kill (force=false) refuses; commit + land + kill succeeds
+    await h.callSwarmTool('swarm', {
+      action: 'add',
+      name: 'feat',
+      workspace: 'worktree',
+      brief: 'Add feature file',
+    }, coord);
+    const featMember = h.readState(session).members.feat;
+    const featAgent = h.liveAgents.get(featMember.sessionId);
+    featAgent.session.append('turn/end', { turn: 1 });
+    await Promise.resolve();
+
+    await writeFile(join(featMember.worktreePath, 'feature.txt'), 'uncommitted draft\n', 'utf8');
+    const dirtyCheck = await getWorktreeDirtyFiles(featMember.worktreePath);
+    assert.equal(dirtyCheck.length, 1);
+
+    await assert.rejects(
+      () => h.callSwarmTool('swarm', { action: 'kill', name: 'feat' }, coord),
+      /uncommitted file/,
+    );
+    assert.equal(h.readState(session).members.feat.state, 'waiting');
+
+    // Commit in worker worktree -> land into root -> kill succeeds cleanly
+    await execFileAsync('git', ['add', 'feature.txt'], { cwd: featMember.worktreePath, windowsHide: true });
+    await execFileAsync('git', ['-c', 'user.name=Feat', '-c', 'user.email=feat@example.com', 'commit', '-m', 'add feature'], {
+      cwd: featMember.worktreePath,
+      windowsHide: true,
+    });
+
+    const landed = await h.callSwarmTool('swarm', { action: 'land', name: 'feat' }, coord);
+    assert.equal(landed.ok, true);
+    assert.equal(landed.commits, 1);
+    assert.equal((await readFile(join(repoDir, 'feature.txt'), 'utf8')).replace(/\r\n/g, '\n'), 'uncommitted draft\n');
+
+    await h.callSwarmTool('swarm', { action: 'kill', name: 'feat' }, coord);
+    assert.equal(h.readState(session).members.feat.state, 'killed');
+
+    // (b) Conflicting branch aborts merge cleanly without leaving root repo dirty, and /swarm off preserves dirty worktree
+    await h.callSwarmTool('swarm', { action: 'add', name: 'conflict', workspace: 'worktree', brief: 'Edit app.txt' }, coord);
+    const conflictMember = h.readState(session).members.conflict;
+    h.liveAgents.get(conflictMember.sessionId).session.append('turn/end', { turn: 1 });
+    await Promise.resolve();
+
+    await writeFile(join(repoDir, 'app.txt'), 'root-v2\n', 'utf8');
+    await execFileAsync('git', ['add', 'app.txt'], { cwd: repoDir, windowsHide: true });
+    await execFileAsync('git', ['-c', 'user.name=Root', '-c', 'user.email=root@example.com', 'commit', '-m', 'root edit'], {
+      cwd: repoDir,
+      windowsHide: true,
+    });
+
+    await writeFile(join(conflictMember.worktreePath, 'app.txt'), 'worker-v2\n', 'utf8');
+    await execFileAsync('git', ['add', 'app.txt'], { cwd: conflictMember.worktreePath, windowsHide: true });
+    await execFileAsync('git', ['-c', 'user.name=Worker', '-c', 'user.email=w@example.com', 'commit', '-m', 'worker edit'], {
+      cwd: conflictMember.worktreePath,
+      windowsHide: true,
+    });
+
+    const conflictLand = await landWorkerWorktree({
+      repoRoot: repoDir,
+      worktreePath: conflictMember.worktreePath,
+      branch: conflictMember.worktreeBranch,
+    });
+    assert.equal(conflictLand.landed, false);
+    assert.equal(conflictLand.conflict, true);
+    assert.equal((await readFile(join(repoDir, 'app.txt'), 'utf8')).replace(/\r\n/g, '\n'), 'root-v2\n');
+
+    // Dirty worktree is preserved by /swarm off instead of discarded
+    await writeFile(join(conflictMember.worktreePath, 'unsaved.txt'), 'keep me\n', 'utf8');
+    const offRes = await h.runCommand(coord, '/swarm off');
+    assert.match(offRes.result.text, /Preserved uncommitted worktree/);
+    assert.equal(await readFile(join(conflictMember.worktreePath, 'unsaved.txt'), 'utf8'), 'keep me\n');
+    const forced = await removeWorkerWorktree({
+      repoRoot: repoDir,
+      worktreePath: conflictMember.worktreePath,
+      branch: conflictMember.worktreeBranch,
+      force: true,
+    });
+    assert.equal(forced.removed, true);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('17. quota / 429 request-error pauses worker across turn/end and swarm(action="model") unpauses it', async () => {
+  const h = await createSwarmHarness();
+  try {
+    const { session, agent: coord } = await h.registerCoordinator('swarm-quota-sess');
+    await h.runCommand(coord, '/swarm on');
+    await h.callSwarmTool('swarm', { action: 'add', name: 'builder', brief: 'Build module' }, coord);
+    const builderAgent = h.liveAgents.get(h.readState(session).members.builder.sessionId);
+
+    await h.dispatchRequestError(builderAgent, { status: 429, code: 'rate_limit_exceeded', message: 'Quota exhausted' });
+    assert.equal(h.readState(session).members.builder.state, 'paused');
+    assert.ok(h.readState(session).posts.some((p) => p.from === 'builder' && p.to.includes('coordinator') && /paused/.test(p.body)));
+
+    // Natural turn/end after failed turn keeps 'paused' rather than reverting to 'waiting'
+    builderAgent.session.append('turn/end', { turn: 1 });
+    await Promise.resolve();
+    assert.equal(h.readState(session).members.builder.state, 'paused');
+
+    await h.callSwarmTool('swarm', {
+      action: 'model',
+      name: 'builder',
+      model: 'workbuddy/gemini-4-flash@low',
+    }, coord);
+    assert.equal(h.readState(session).members.builder.state, 'waiting');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('18. one-shot /swarm <task> kicks off coordinator and stall watchdog alerts idle monitor', async () => {
+  const h = await createSwarmHarness({ stallWatchdogMs: 30 });
+  try {
+    const { session, agent: coord } = await h.registerCoordinator('swarm-oneshot-sess', COORDINATOR_ROUTE, { status: 'idle' });
+    const kickoffRes = await h.runCommand(coord, '/swarm Audit all error handlers and add regression tests');
+    assert.equal(kickoffRes.result.kind, 'success');
+    assert.equal(h.readState(session).enabled, true);
+    assert.match(h.readState(session).title, /Audit all error handlers/);
+    assert.equal(coord._followedUp.length, 1);
+    assert.match(coord._followedUp[0].content[0].text, /\[swarm kickoff\]/);
+
+    await h.callSwarmTool('swarm', { action: 'add', name: 'watcher', role: 'monitor', brief: 'Watch progress' }, coord);
+    const watcherAgent = h.liveAgents.get(h.readState(session).members.watcher.sessionId);
+    watcherAgent.session.append('turn/end', { turn: 1 });
+    await Promise.resolve();
+
+    await new Promise((r) => setTimeout(r, 80));
+    assert.ok(h.readState(session).posts.some((p) => /Swarm idle alert/.test(p.body)));
+    assert.ok(h.sentMessages.some((m) => m.targetId === watcherAgent.id && /swarm stall check/.test(m.content[0].text)));
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('19. client.js Swarm Members panel renders paused status and verifier role pills', async () => {
+  const clientSource = await readFile(join(packageDir, 'client.js'), 'utf8');
+  const prevWindow = globalThis.window;
+  let loadedEntry = null;
+  globalThis.window = {
+    __ModuleLoader__: { load(entry) { loadedEntry = entry; } },
+  };
+  try {
+    new Function(clientSource)();
+    const mockReact = {
+      createElement: (type, props, ...children) => ({ type, props: props ?? null, children: children.flat() }),
+      useState: (init) => [typeof init === 'function' ? init() : (init === 'board' ? 'members' : init), () => {}],
+      useEffect: () => {},
+      useRef: (init) => ({ current: init }),
+    };
+    const plugin = loadedEntry.factory(() => mockReact);
+    const registeredSlots = [];
+    plugin.apply({
+      locale: { register: () => () => {}, bind: () => (k) => k },
+      uiConversation: { events: { register: () => () => {} } },
+      slots: {
+        register: (meta, component) => ({ meta, component }),
+        inject(_name, factory) {
+          const res = factory();
+          if (res?.[Symbol.iterator]) for (const item of res) registeredSlots.push(item);
+          else if (res) registeredSlots.push(res);
+        },
+      },
+      effect: () => () => {},
+      on: () => () => {},
+      inject(deps, fn) {
+        if (Array.isArray(deps) && deps.includes('sidebarRight') && deps.includes('sidebarRightTabs')) {
+          fn({
+            sidebarRight: { openTabIn: () => {}, isExpanded: () => false, toggleExpanded: () => {} },
+            sidebarRightTabs: { register: () => () => {} },
+            effect: (cb) => { cb(); return () => {}; },
+          });
+        }
+      },
+    });
+    const sidebarBody = registeredSlots.find((s) => s.meta?.name === 'sidebar.right.pane.tab');
+    const collectText = (node) => {
+      if (node == null || typeof node === 'boolean') return '';
+      if (typeof node === 'string' || typeof node === 'number') return String(node);
+      if (Array.isArray(node)) return node.map(collectText).join(' ');
+      if (typeof node.type === 'function') return collectText(node.type({ ...(node.props ?? {}), children: node.children }));
+      return collectText(node.children ?? node.props?.children);
+    };
+    const rendered = sidebarBody.component({
+      sessionId: 'ui-role-sess',
+      useProjection: (key) => (key === 'antigravitySwarm' ? {
+        enabled: true,
+        title: 'UI Test',
+        defaultWorktree: false,
+        maxWorkers: 8,
+        approvalPolicy: 'delegate-root',
+        members: {
+          qa: {
+            name: 'qa',
+            sessionId: 'c1',
+            parent: 'coordinator',
+            role: 'verifier',
+            model: WORKER_ROUTE,
+            workspace: 'inherit',
+            worktreePath: null,
+            worktreeBranch: null,
+            state: 'paused',
+            brief: 'Verify changes',
+            updatedAt: 1000,
+          },
+        },
+        posts: [],
+        totalPosts: 0,
+        approvals: [],
+      } : null),
+      t: (k) => k,
+    });
+    const text = collectText(rendered);
+    assert.match(text, /statePaused/);
+    assert.match(text, /roleVerifier/);
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  }
+});
+
+test('20. client.js SwarmGraphCanvas defaults to radial with readable focus camera and switches cleanly across A/B/C/D', async () => {
+  const clientSource = await readFile(join(packageDir, 'client.js'), 'utf8');
+  const prevWindow = globalThis.window;
+  let loadedEntry = null;
+  const store = new Map();
+  globalThis.window = {
+    __ModuleLoader__: {
+      load(entry) {
+        loadedEntry = entry;
+      },
+    },
+    localStorage: {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, String(v)),
+    },
+  };
+
+  try {
+    new Function(clientSource)();
+    let stateSlots = [];
+    let stateCursor = 0;
+    let refSlots = [];
+    let refCursor = 0;
+    const mockReact = {
+      createElement: (type, props, ...children) => ({
+        type,
+        props: props ?? null,
+        children: children.flat(),
+      }),
+      useState: (init) => {
+        const idx = stateCursor++;
+        if (!(idx in stateSlots)) {
+          stateSlots[idx] = typeof init === 'function' ? init() : init;
+        }
+        const setter = (val) => {
+          stateSlots[idx] = typeof val === 'function' ? val(stateSlots[idx]) : val;
+        };
+        return [stateSlots[idx], setter];
+      },
+      useEffect: () => {},
+      useRef: (init) => {
+        const idx = refCursor++;
+        if (!(idx in refSlots)) refSlots[idx] = { current: init };
+        return refSlots[idx];
+      },
+    };
+
+    const plugin = loadedEntry.factory((id) => {
+      if (id === 'react') return mockReact;
+      throw new Error(`Unexpected require: ${id}`);
+    });
+    const registeredSlots = [];
+    plugin.apply({
+      locale: { register: () => () => {}, bind: () => (k) => k },
+      uiConversation: { events: { register: () => () => {} } },
+      slots: {
+        register: (meta, component) => ({ meta, component }),
+        inject(_name, factory) {
+          const res = factory();
+          if (res?.[Symbol.iterator]) for (const item of res) registeredSlots.push(item);
+          else if (res) registeredSlots.push(res);
+        },
+      },
+      effect: () => () => {},
+      on: () => () => {},
+      inject(deps, fn) {
+        if (Array.isArray(deps) && deps.includes('sidebarRight') && deps.includes('sidebarRightTabs')) {
+          fn({
+            sidebarRight: { openTabIn: () => {}, isExpanded: () => false, toggleExpanded: () => {} },
+            sidebarRightTabs: { register: () => () => {} },
+            effect: (cb) => { cb(); return () => {}; },
+          });
+        }
+      },
+    });
+    const sidebarBody = registeredSlots.find((s) => s.meta?.name === 'sidebar.right.pane.tab');
+    assert.ok(sidebarBody);
+
+    const expandTree = (node) => {
+      if (node == null || typeof node !== 'object') return node;
+      if (Array.isArray(node)) return node.map(expandTree);
+      if (typeof node.type === 'function') {
+        return expandTree(node.type({ ...(node.props ?? {}), children: node.children }));
+      }
+      const nextChildren = Array.isArray(node.children)
+        ? node.children.map(expandTree)
+        : expandTree(node.children);
+      return { ...node, children: nextChildren };
+    };
+
+    const findElements = (node, type, out = []) => {
+      if (!node || typeof node !== 'object') return out;
+      if (Array.isArray(node)) {
+        for (const child of node) findElements(child, type, out);
+        return out;
+      }
+      if (node.type === type) out.push(node);
+      findElements(node.children ?? node.props?.children, type, out);
+      return out;
+    };
+
+    const largeSwarm = {
+      enabled: true,
+      title: 'Large Multi-Level Swarm',
+      defaultWorktree: false,
+      maxWorkers: 12,
+      approvalPolicy: 'delegate-root',
+      members: {
+        architect: { name: 'architect', sessionId: 's1', parent: 'coordinator', model: WORKER_ROUTE, workspace: 'inherit', state: 'working' },
+        'api-core': { name: 'api-core', sessionId: 's2', parent: 'coordinator', model: WORKER_ROUTE, workspace: 'inherit', state: 'working' },
+        'api-tests': { name: 'api-tests', sessionId: 's3', parent: 'api-core', model: WORKER_ROUTE, workspace: 'inherit', state: 'working' },
+        'api-docs': { name: 'api-docs', sessionId: 's4', parent: 'api-core', model: WORKER_ROUTE, workspace: 'inherit', state: 'waiting' },
+        'db-mig': { name: 'db-mig', sessionId: 's5', parent: 'coordinator', model: WORKER_ROUTE, workspace: 'inherit', state: 'waiting' },
+        'ui-shell': { name: 'ui-shell', sessionId: 's6', parent: 'coordinator', model: WORKER_ROUTE, workspace: 'inherit', state: 'working' },
+        'ui-graph': { name: 'ui-graph', sessionId: 's7', parent: 'ui-shell', model: WORKER_ROUTE, workspace: 'inherit', state: 'working' },
+        'auth-fix': { name: 'auth-fix', sessionId: 's8', parent: 'coordinator', model: WORKER_ROUTE, workspace: 'inherit', state: 'waiting' },
+        verifier: { name: 'verifier', sessionId: 's9', parent: 'coordinator', role: 'verifier', model: WORKER_ROUTE, workspace: 'inherit', state: 'waiting' },
+        monitor: { name: 'monitor', sessionId: 's10', parent: 'coordinator', role: 'monitor', model: WORKER_ROUTE, workspace: 'inherit', state: 'killed' },
+      },
+      posts: [
+        { id: 'p1', from: 'coordinator', to: ['architect', 'api-core', 'db-mig', 'ui-shell', 'auth-fix', 'verifier', 'monitor'], body: 'Go', kind: 'brief', ts: 1000 },
+        { id: 'p2', from: 'architect', to: ['coordinator', 'api-core'], body: 'Design ready', kind: 'post', ts: 1100 },
+        { id: 'p3', from: 'api-core', to: ['coordinator', 'api-tests', 'api-docs'], body: 'Delegate api', kind: 'brief', ts: 1200 },
+        { id: 'p4', from: 'api-tests', to: ['api-core', 'verifier'], body: 'Tests pass', kind: 'post', ts: 1300 },
+        { id: 'p5', from: 'ui-shell', to: ['coordinator', 'ui-graph'], body: 'Delegate ui', kind: 'brief', ts: 1400 },
+        { id: 'p6', from: 'ui-graph', to: ['ui-shell'], body: 'Done', kind: 'post', ts: 1500 },
+      ],
+      totalPosts: 6,
+      approvals: [],
+    };
+
+    const renderPanel = () => {
+      stateCursor = 0;
+      refCursor = 0;
+      return expandTree(sidebarBody.component({
+        sessionId: 'large-graph-sess',
+        useProjection: (key) => (key === 'antigravitySwarm' ? largeSwarm : null),
+        t: (k) => k,
+      }));
+    };
+
+    // Verify Board sort toggle (desc newest-first by default -> asc oldest-first -> desc), then switch to Graph tab
+    const initialPanel = renderPanel();
+    const getSeqOrder = (tree) => findElements(tree, 'span')
+      .filter((s) => s.props?.className === 'antigravity-swarm-seq')
+      .map((s) => s.children.join('').trim());
+    assert.deepEqual(getSeqOrder(initialPanel), ['#6', '#5', '#4', '#3', '#2', '#1']);
+    const initialSortBtn = findElements(initialPanel, 'button').find((b) => b.props?.className === 'antigravity-swarm-sort-btn');
+    assert.equal(initialSortBtn?.props?.['data-sort'], 'desc');
+    initialSortBtn.props.onClick();
+
+    const ascBoard = renderPanel();
+    assert.deepEqual(getSeqOrder(ascBoard), ['#1', '#2', '#3', '#4', '#5', '#6']);
+    assert.equal(store.get('dsh-antigravity:swarm-board-sort'), 'asc');
+    const ascSortBtn = findElements(ascBoard, 'button').find((b) => b.props?.className === 'antigravity-swarm-sort-btn');
+    assert.equal(ascSortBtn?.props?.['data-sort'], 'asc');
+    ascSortBtn.props.onClick();
+
+    const descBoard = renderPanel();
+    assert.deepEqual(getSeqOrder(descBoard), ['#6', '#5', '#4', '#3', '#2', '#1']);
+    assert.equal(store.get('dsh-antigravity:swarm-board-sort'), 'desc');
+
+    const graphTabBtn = findElements(descBoard, 'button').find((b) => b.props?.role === 'tab' && b.children.includes('graph'));
+    assert.ok(graphTabBtn);
+    graphTabBtn.props.onClick();
+
+    const inspectGraphTree = (tree, expectedMode) => {
+      const stage = findElements(tree, 'div').find((d) => d.props?.className === 'antigravity-swarm-graph-stage');
+      assert.equal(stage?.props?.['data-layout'], expectedMode);
+      const svg = findElements(tree, 'svg').find((s) => s.props?.role === 'img');
+      assert.ok(svg);
+      const [, , vbW, vbH] = String(svg.props.viewBox).split(/\s+/).map(Number);
+      assert.ok(Number.isFinite(vbW) && vbW > 0 && Number.isFinite(vbH) && vbH > 0);
+      const rects = findElements(svg, 'rect').filter((r) => r.props?.width === 148 && r.props?.height === 50);
+      assert.equal(rects.length, 11, `${expectedMode}: all 11 nodes should render`);
+      for (const r of rects) {
+        assert.ok(r.props.x >= 0 && r.props.x + 148 <= vbW, `${expectedMode}: node stays inside viewBox width`);
+        assert.ok(r.props.y >= 0 && r.props.y + 50 <= vbH, `${expectedMode}: node stays inside viewBox height`);
+      }
+      for (let i = 0; i < rects.length; i += 1) {
+        for (let j = i + 1; j < rects.length; j += 1) {
+          const a = rects[i].props;
+          const b = rects[j].props;
+          const overlaps = Math.abs(a.x - b.x) < 148 && Math.abs(a.y - b.y) < 50;
+          assert.equal(overlaps, false, `${expectedMode}: nodes must not overlap`);
+        }
+      }
+      const paths = findElements(svg, 'path');
+      assert.ok(paths.length > 0);
+      for (const p of paths) {
+        assert.ok(typeof p.props?.d === 'string' && p.props.d.length > 0 && !/NaN|undefined/.test(p.props.d));
+      }
+      const biFlows = findElements(svg, 'g')
+        .filter((g) => g.props?.['data-comm-mode'] === 'bidirectional')
+        .flatMap((g) => findElements(g, 'path').filter((p) => p.props?.className === 'antigravity-swarm-flow-dots'));
+      assert.ok(biFlows.some((p) => p.props.stroke === '#8b5cf6'));
+      assert.ok(biFlows.some((p) => p.props.stroke === '#10b981'));
+
+      const rootG = findElements(svg, 'g')[0];
+      const match = /^translate\(([^ ]+) ([^)]+)\) scale\(([^)]+)\)$/.exec(String(rootG?.props?.transform || ''));
+      assert.ok(match, `${expectedMode}: valid camera transform`);
+      return { svg, vbW, vbH, tx: Number(match[1]), ty: Number(match[2]), scale: Number(match[3]) };
+    };
+
+    // 1. Default radial (D) on large 10-worker graph enlarges camera above 1 so cards keep readable scale centered on @coordinator
+    const radialTree = renderPanel();
+    const radialInfo = inspectGraphTree(radialTree, 'radial');
+    const radialFit = Math.min(360 / radialInfo.vbW, 480 / radialInfo.vbH);
+    assert.ok(radialInfo.scale > 1, 'Radial smart focus camera must keep cards readable on 10-worker graphs');
+    assert.ok(148 * radialInfo.scale * radialFit >= 110, 'Default radial card width must remain >= 110px in 360px sidebar');
+
+    // 2. Click Fit All -> zooms cleanly to scale=1 translate(0 0), then Focus Coordinator restores scale > 1
+    const fitBtn = findElements(radialTree, 'button').find((b) => b.props?.['aria-label'] === 'fitView');
+    assert.ok(fitBtn);
+    fitBtn.props.onClick();
+    const fittedTree = renderPanel();
+    const fittedInfo = inspectGraphTree(fittedTree, 'radial');
+    assert.equal(fittedInfo.scale, 1);
+    assert.equal(fittedInfo.tx, 0);
+    assert.equal(fittedInfo.ty, 0);
+
+    const focusBtn = findElements(fittedTree, 'button').find((b) => b.props?.['aria-label'] === 'resetView');
+    assert.ok(focusBtn);
+    focusBtn.props.onClick();
+    const refocusedInfo = inspectGraphTree(renderPanel(), 'radial');
+    assert.ok(refocusedInfo.scale > 1);
+
+    // 3. Switch cleanly through Spine (A), Horizontal (B), Indented (C), and back to Radial (D)
+    for (const nextMode of ['spine', 'horizontal', 'indented', 'radial']) {
+      const currentTree = renderPanel();
+      const layoutBtn = findElements(currentTree, 'button').find(
+        (b) => b.props?.className === 'antigravity-swarm-layout-btn' && b.props?.['data-layout'] === nextMode,
+      );
+      assert.ok(layoutBtn, `Layout button for ${nextMode} must exist`);
+      layoutBtn.props.onClick();
+      const nextTree = renderPanel();
+      const info = inspectGraphTree(nextTree, nextMode);
+      assert.equal(store.get('dsh-antigravity:swarm-graph-layout'), nextMode);
+      const fit = Math.min(360 / info.vbW, 480 / info.vbH);
+      assert.ok(148 * info.scale * fit >= 110, `${nextMode}: readable default focus card width >= 110px`);
+    }
+  } finally {
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
   }
 });

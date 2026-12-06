@@ -152,28 +152,45 @@ export function replaceTrailingCompactionInstruction(messages, instruction = ANT
  * overrides `compactPressure()` to apply Orchestrator's configurable soft
  * auto-compaction threshold when active.
  */
-export function createAntigravityCompactionEngineClass(BasicCompactionEngine) {
+export function createAntigravityCompactionEngineClass(BasicCompactionEngine, logger) {
   if (typeof BasicCompactionEngine !== 'function') {
     throw new TypeError('compaction-antigravity: expected BasicCompactionEngine constructor');
   }
 
-  return class AntigravityCompactionEngine extends BasicCompactionEngine {
-    async compactPressure(agent, header, signal, requireBelowThreshold) {
+  const baseProto = BasicCompactionEngine.prototype ?? {};
+  const baseCompactPressure = typeof baseProto.compactPressure === 'function' ? baseProto.compactPressure : null;
+  const baseSummarize = typeof baseProto.summarize === 'function' ? baseProto.summarize : null;
+  if (!baseCompactPressure) {
+    logger?.warn?.('compaction-antigravity: BasicCompactionEngine.prototype.compactPressure not found; using native pressure handling.');
+  }
+  if (!baseSummarize) {
+    logger?.warn?.('compaction-antigravity: BasicCompactionEngine.prototype.summarize not found; using native summarization.');
+  }
+
+  class AntigravityCompactionEngine extends BasicCompactionEngine {}
+
+  if (baseCompactPressure) {
+    AntigravityCompactionEngine.prototype.compactPressure = async function compactPressure(
+      agent,
+      header,
+      signal,
+      requireBelowThreshold,
+    ) {
       if (agent?.session?.header?.origin === 'subagent') {
-        return super.compactPressure(agent, header, signal, requireBelowThreshold);
+        return baseCompactPressure.call(this, agent, header, signal, requireBelowThreshold);
       }
 
       const orchState = readOrchestratorStateFromSession(agent?.session);
       const softThreshold = orchState?.enabled === true ? orchState.compactThresholdTokens : null;
       const target = header?.config;
       if (typeof softThreshold !== 'number' || softThreshold <= 0 || !target?.provider || !target?.model) {
-        return super.compactPressure(agent, header, signal, requireBelowThreshold);
+        return baseCompactPressure.call(this, agent, header, signal, requireBelowThreshold);
       }
 
       const info = await this.ctx.llm.resolveModelInfo(target.provider, target.model, signal);
       const contextWindow = info?.context?.contextWindow;
       if (!Number.isInteger(contextWindow) || contextWindow <= 0) {
-        return super.compactPressure(agent, header, signal, requireBelowThreshold);
+        return baseCompactPressure.call(this, agent, header, signal, requireBelowThreshold);
       }
 
       const baseConfig = this.config;
@@ -182,7 +199,7 @@ export function createAntigravityCompactionEngineClass(BasicCompactionEngine) {
         : undefined;
       const baseRatio = baseOverride?.thresholdRatio ?? baseConfig.thresholdRatio ?? 0.8;
       if (softThreshold >= Math.floor(contextWindow * baseRatio)) {
-        return super.compactPressure(agent, header, signal, requireBelowThreshold);
+        return baseCompactPressure.call(this, agent, header, signal, requireBelowThreshold);
       }
 
       const softRatio = Math.max(0.01, Math.min(baseRatio, (softThreshold + 0.1) / contextWindow));
@@ -218,16 +235,18 @@ export function createAntigravityCompactionEngineClass(BasicCompactionEngine) {
       });
 
       try {
-        return await super.compactPressure.call(self, agent, header, signal, requireBelowThreshold);
+        return await baseCompactPressure.call(self, agent, header, signal, requireBelowThreshold);
       } catch (error) {
         if (requireBelowThreshold && !signal?.aborted) {
-          return super.compactPressure(agent, header, signal, true);
+          return baseCompactPressure.call(this, agent, header, signal, true);
         }
         throw error;
       }
-    }
+    };
+  }
 
-    async summarize(input, agent, signal) {
+  if (baseSummarize) {
+    AntigravityCompactionEngine.prototype.summarize = async function summarize(input, agent, signal) {
       const origLlm = this.ctx.llm;
       const proxyLlm = Object.create(origLlm, {
         stream: {
@@ -256,13 +275,15 @@ export function createAntigravityCompactionEngineClass(BasicCompactionEngine) {
           configurable: true,
         },
       });
-      const result = await super.summarize.call(self, input, agent, signal);
+      const result = await baseSummarize.call(self, input, agent, signal);
       return {
         ...result,
         summary: extractSummaryBlocks(result.summary),
       };
-    }
-  };
+    };
+  }
+
+  return AntigravityCompactionEngine;
 }
 
 /**
@@ -324,7 +345,7 @@ function pickEngine(mod) {
  */
 export async function apply(ctx, config = {}) {
   const BasicCompactionEngine = await loadBasicCompactionEngine(ctx);
-  const AntigravityCompactionEngine = createAntigravityCompactionEngineClass(BasicCompactionEngine);
+  const AntigravityCompactionEngine = createAntigravityCompactionEngineClass(BasicCompactionEngine, ctx.logger);
   const child = ctx.plugin(AntigravityCompactionEngine, config);
   if (typeof child?.await === 'function') {
     await child.await();

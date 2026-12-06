@@ -2,7 +2,34 @@
 
 > Language: [简体中文](./README.md) · [English](./README.en.md)
 
-**Google Antigravity Agent Mode Plugin** for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) (`v0.8.4`).
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="https://raw.githubusercontent.com/DawnFz/dsh-antigravity-preset/main/assets/screenshot-1-orchestrator.png" alt="Dual-model Orchestrator cascading model and reasoning-effort picker" width="100%" />
+      <br />
+      <sub><b>Dual-Model Orchestrator</b> · Cascading Model &amp; Effort Picker</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="https://raw.githubusercontent.com/DawnFz/dsh-antigravity-preset/main/assets/screenshot-2-swarm-graph.png" alt="Swarm Graph default radial focus view and four-layout switcher" width="100%" />
+      <br />
+      <sub><b>Swarm Graph</b> · Radial Focus Default &amp; 4 Layout Modes</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="https://raw.githubusercontent.com/DawnFz/dsh-antigravity-preset/main/assets/screenshot-3-swarm-board.png" alt="Swarm Message Board newest-first default and sort toggle" width="100%" />
+      <br />
+      <sub><b>Swarm Message Board</b> · Newest-First Default &amp; Sort Toggle</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="https://raw.githubusercontent.com/DawnFz/dsh-antigravity-preset/main/assets/screenshot-4-swarm-members.png" alt="Swarm Members roster and independent Antigravity slash menu section" width="100%" />
+      <br />
+      <sub><b>Members Roster &amp; / Menu</b> · Dedicated Antigravity Section</sub>
+    </td>
+  </tr>
+</table>
+
+**Google Antigravity Agent Mode Plugin** for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) (`v0.8.5`).
 
 Integrates Antigravity's native behavioral directives, low-level file/shell/checklist tools, and 9-section continuation compaction into DSH, alongside opt-in **dual-model Orchestrator** (`Planner <-> Executor <-> Reviewer`) and **native no-sidecar Swarm** multi-agent coordination — while fully honoring DSH sandboxing, approvals, job lifecycles, and V4 JSONL session persistence.
 
@@ -11,8 +38,8 @@ Integrates Antigravity's native behavioral directives, low-level file/shell/chec
 ## Highlights
 
 - **Antigravity Directives & Core Toolset**: Economical code reading, single-turn parallel calls, restrained planning, and strict final-answer accuracy backed by `read_file`, `write_file`, `edit_file`, `run_command`, `update_steps`, and `update_focus`.
-- **Dual-Model Orchestrator (`/orchestrator`)**: Enforces read-only planning & post-mutation review on the Planner model while delegating code edits & command execution to the Executor model, with automatic friction hand-back, static system prefix + append-only `<orchestrator_state>` runtime context for KV-cache stability, configurable `300k` soft auto-compaction with verbatim `activePlan` recovery, and persisted route defaults.
-- **Native No-Sidecar Swarm (`/swarm`)**: Coordinates multiple worker subagents directly over DSH's built-in `ctx.subagents` and session projections with a static role-neutral system section to prevent cross-agent prefix-cache thrashing, complete with `@mention` / `@all` / `@coordinator` board wakeups, opt-in `.agents/worktrees/<worker>` git worktree isolation, and configurable approval policies.
+- **Dual-Model Orchestrator (`/orchestrator`)**: Enforces read-only planning & post-mutation review on the Planner model across both the root session and delegated subagents (blocking file writes, side-effect tools, and heuristic mutating shell commands), while delegating edits to the Executor model (`fast_track: true` skips post-edit auto-review). Uses a static system prefix + append-only `<orchestrator_state>` runtime context for KV-cache stability, automatic friction hand-back (`HOT_FILE_EDIT_THRESHOLD = 4` combined with ongoing failures), configurable `300k` soft auto-compaction with verbatim `activePlan` recovery, and persisted route defaults.
+- **Native No-Sidecar Swarm (`/swarm`)**: Coordinates multiple worker subagents directly over DSH's built-in `ctx.subagents` and session projections with a static role-neutral system section to prevent cross-agent prefix-cache thrashing. Supports one-shot `/swarm <task>` kickoff, scoped `worker` / read-only `verifier` / read-only `monitor` roles, exclusive board channel enforcement, cold-restored worker model switching, `@mention` / `@all` / `@coordinator` board wakeups, non-destructive `.agents/worktrees/<worker>` isolation with `land` merging, HTTP 429/quota `paused` state tracking, and configurable approval policies.
 - **Dedicated `/` Menu Category & Native UI**: Isolates `Orchestrator` and `Swarm` under an independent `Antigravity` section in the `/` slash menu (with custom icons, capitalized labels, and bilingual descriptions), dock status bars above the composer (keeping action buttons visible yet disabled while a turn is running), and a right-sidebar `Swarm` panel featuring collapsible asymmetric board cards, reverse-chronological flat member rows, and an interactive pan/zoom graph with uniform flowing-dot channels and breathing status dots.
 - **Zero Overhead When Off**: When neither `/orchestrator on` nor `/swarm on` is active, zero extra tools, zero prompt tokens, and zero lifecycle overhead are added.
 - **9-Section Compaction & Workflow Skill**: Custom `compaction-antigravity` engine (`Files Already Read` + `Code Map` preservation + Orchestrator soft-threshold trigger) and the DSH-adapted `workflow-orchestration` skill.
@@ -64,12 +91,12 @@ flowchart LR
 | `read_file` | Core (`tools.js`) | Bounded line ranges via `StartLine` / `EndLine` (800 lines or 46,080 source bytes max per page, resumable via `ByteOffset`) and PNG / JPEG / GIF / WebP image routing |
 | `write_file` | Core (`tools.js`) | Auto-creates parent directories, protects existing files unless `Overwrite: true` or `Append: true` |
 | `edit_file` | Core (`tools.js`) | Literal match-all replacement with count reporting (empty replacement deletes target text) |
-| `run_command` | Core (`tools.js`) | Fresh shell per invocation (PowerShell backend on Windows), detaching to DSH background jobs after `WaitMsBeforeAsync` |
+| `run_command` | Core (`tools.js`) | Fresh shell per invocation (PowerShell backend on Windows), requiring only `command` (optional `summary`, `waitMs` default `10000`, `isDaemon`, `notificationTimeoutSeconds`) and detaching to DSH background jobs |
 | `update_steps` | Core (`tools.js`) | Up to 12 imperative steps with 5 states rendered as a persistent checklist card |
 | `update_focus` | Focus (`focus.js`) | Concise live phase status line backed by V4 ignorable session records |
-| `orchestrator_handoff_to_executor` | Orchestrator | Transfers a verified plan and `replan_triggers` from Planner to Executor |
+| `orchestrator_handoff_to_executor` | Orchestrator | Transfers a verified plan, `replan_triggers`, or `fast_track` from Planner to Executor |
 | `orchestrator_request_replan` | Orchestrator | Hands control back from Executor to Planner with diagnostic `reason` |
-| `swarm` | Swarm | Spawns workers (`add`, `n`, `tasks`), lists routes/status, sets title, and enforces scoped `kill` |
+| `swarm` | Swarm | Spawns workers (`add`, `n`, `tasks`, `role`), lists routes/status, switches models (including waiting/paused cold restores), `land`s branches, and safely `kill`s finished workers |
 | `swarm_post` | Swarm | Posts messages to the Swarm board and wakes `@worker` / `@all` / `@coordinator` recipients |
 
 ### Independent `/` Slash Category
@@ -83,7 +110,7 @@ Typing `/` presents a dedicated **`Antigravity`** group above/outside generic ho
 
 ## Dual-Model Orchestrator (`/orchestrator`)
 
-Enable via `/orchestrator on <planner> <executor>` (or `/orchestrator on <executor>` to keep the current model as Planner). When active, the system prompt section (`antigravity:orchestrator`) remains 100% static across phases while phase/route updates append at the tail via `ctx.systemPrompt.context` (`<orchestrator_state>`), protecting KV prefix cache across `planning <-> executing <-> reviewing` transitions.
+Enable via `/orchestrator on [<planner>] <executor>` (on a fresh setup with no saved defaults, bare `/orchestrator on` activates immediately using your current session model and opens the dock bar so you can pick Planner and Executor routes directly from modern `[Provider] [Model Effort]` pill triggers). When active, the system prompt section (`antigravity:orchestrator`) remains 100% static across phases while phase/route updates append at the tail via `ctx.systemPrompt.context` (`<orchestrator_state>`), protecting KV prefix cache across `planning <-> executing <-> reviewing` transitions. Clicking either route pill in `OrchestratorDock` opens a cascading drop-up model & reasoning-effort menu; while a turn is running, clicking is disabled (`not-allowed`) without greying out model names.
 
 ### Command Reference & Usage
 
@@ -91,7 +118,7 @@ Enable via `/orchestrator on <planner> <executor>` (or `/orchestrator on <execut
 | --- | --- | --- |
 | `/orchestrator status` | `/orchestrator status` | Show current phase (`off`/`planning`/`executing`/`reviewing`), Planner/Executor routes, auto-review, friction threshold, auto-compact threshold, and session handoffs |
 | `/orchestrator models` | `/orchestrator models` | List available `provider/model` routes from `ctx.llm` along with copy-ready enable examples |
-| `/orchestrator on [<planner>] <executor>` | `/orchestrator on workbuddy/gemini-4-carbon@high workbuddy/deepseek-v4.1-flash@low`<br>`/orchestrator on workbuddy/deepseek-v4.1-flash@low`<br>`/orchestrator on` | Enable dual-model Orchestrator: bind both models explicitly, keep current model as Planner with 1 arg, or auto-load persisted defaults with 0 args |
+| `/orchestrator on [<planner>] <executor>` | `/orchestrator on`<br>`/orchestrator on workbuddy/gemini-4-carbon@high workbuddy/deepseek-v4.1-flash@low`<br>`/orchestrator on workbuddy/deepseek-v4.1-flash@low` | Enable dual-model Orchestrator: zero-arg `/orchestrator on` initializes with saved defaults (or current model on first run) and reveals the interactive dock; explicit routes persist defaults immediately |
 | `/orchestrator off` | `/orchestrator off` | Disable Orchestrator for the current session and lift read-only guards while staying on the current model |
 | `/orchestrator set planner\|executor <route>` | `/orchestrator set planner deepseek-official/deepseek-reasoner` | Update and persist default Planner or Executor route into `storageDomain` (hot-switches immediately if currently in that role) |
 | `/orchestrator config auto-review on\|off` | `/orchestrator config auto-review off` | Toggle automatic read-only `reviewing` pass after Executor modifies files (persisted, default `on`) |
@@ -111,13 +138,15 @@ Enable via `/swarm on [title]` for zero-sidecar multi-agent collaboration. The s
 | --- | --- | --- |
 | `/swarm status` | `/swarm status` | Inspect active state, display title, `worktree`/`max-workers`/`approval` settings, active worker count, and member roster |
 | `/swarm on [title]` | `/swarm on Telemetry Fix`<br>`/swarm on` | Enable native Swarm in the current root session (with optional panel title) and admit `swarm` + `swarm_post` tools |
-| `/swarm off` | `/swarm off` | Interrupt and mark all active workers `killed`, remove created `.agents/worktrees/<worker>` worktrees, and disable Swarm |
+| `/swarm <task>` | `/swarm Audit error paths and add regression tests` | Enable Swarm, post the task goal to the board, and dispatch an immediate coordinator kickoff |
+| `/swarm off` | `/swarm off` | Interrupt and dispose all active workers, clean clean worktrees (preserving any dirty worktrees safely), and disable Swarm |
 | `/swarm title <title>` | `/swarm title Auth Refactor` | Update the Swarm display title shown in the dock and sidebar header |
-| `/swarm config worktree on\|off` | `/swarm config worktree on` | Toggle default workspace isolation for newly spawned workers (`off` shares root dir `inherit`; `on` creates `.agents/worktrees/<worker>` `share`), persisted |
-| `/swarm config max-workers <1-16>` | `/swarm config max-workers 6` | Configure concurrent non-`killed` worker cap (`1`–`16`, default `8`), persisted across sessions |
+| `/swarm config worktree on\|off` | `/swarm config worktree on` | Toggle default workspace isolation for newly spawned workers (`off` shares root dir `inherit`; `on` creates `.agents/worktrees/<worker>` `worktree`), persisted |
+| `/swarm config max-workers <1-16>` | `/swarm config max-workers 6` | Configure concurrent non-`killed` worker cap (`1`–`16`, default `8`, clamped at spawn time by host `maxActiveSubagents`), persisted across sessions |
 | `/swarm config approval delegate-root\|auto-read\|strict` | `/swarm config approval auto-read` | Configure how worker approval requests are handled (`delegate-root` forwards to root approval; `auto-read` auto-allows read-only checks; `strict` tightens approval gating), persisted |
 | `/swarm board [limit]` | `/swarm board 20`<br>`/swarm board` | View the most recent `N` board posts (`1`–`50`, default `12`) from the bounded projection (retains last `120` posts / `40` approvals) |
-| `/swarm kill <name\|all>` | `/swarm kill worker-1`<br>`/swarm kill all` | Stop a named worker (or all active workers) and clean up its worktree without closing the root session |
+| `/swarm land <name> [auto\|ff-only\|no-ff]` | `/swarm land feat` | Verify cleanliness and merge a worker's committed worktree branch into the root repository (aborting cleanly on conflict) |
+| `/swarm kill <name\|all> [force]` | `/swarm kill worker-1`<br>`/swarm kill worker-1 force` | Dispose activation and stop a named worker (or all); defaults to `force=false` to protect uncommitted worktree changes |
 
 Right-sidebar **`Swarm`** panel features:
 - **Board**: Asymmetric responsive cards (left-aligned purple for Coordinator, right-aligned green for workers, centered dashed banners for system/status) with `#seq` badges and kind pills, collapsed by default with click-to-expand and top `Expand all` / `Collapse all`.
@@ -140,18 +169,18 @@ Right-sidebar **`Swarm`** panel features:
 
 ## Testing
 
-All **41 automated unit tests** run against the bundled DSH Node/Electron host modules (`tools.test.mjs`: 15, `orchestrator.test.mjs`: 15, `swarm.test.mjs`: 11):
+All **54 automated unit tests** live in the GitHub source repository (omitted from the slim npm runtime tarball) and run against the bundled DSH Node/Electron host modules (`tools.test.mjs`: 16, `orchestrator.test.mjs`: 18, `swarm.test.mjs`: 20):
 
 ```powershell
 # 1. Syntax & manifest check
 Get-ChildItem *.js | ForEach-Object { node --check $_.FullName }
 node -e "JSON.parse(require('fs').readFileSync('package.json', 'utf8'))"
 
-# 2. Run all 41 tests on Windows using DSH's Electron Node runtime
+# 2. Run all 54 tests on Windows using DSH's Electron Node runtime (pipe to Out-String)
 $env:ELECTRON_RUN_AS_NODE = "1"
-$env:DSH_INSTALL_DIR = "D:\DeepSeek Harness\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh"
+$env:DSH_INSTALL_DIR = "<DSH_INSTALL_ROOT>\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh"
 $env:AG_PRESET_TEST_DIR = (Get-Location).Path
-& "D:\DeepSeek Harness\DeepSeek Harness.exe" --test tools.test.mjs orchestrator.test.mjs swarm.test.mjs | Out-String
+& "<DSH_INSTALL_ROOT>\DeepSeek Harness.exe" --test tools.test.mjs orchestrator.test.mjs swarm.test.mjs | Out-String
 ```
 
 ---

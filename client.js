@@ -2,6 +2,21 @@ window.__ModuleLoader__.load({
   id: 'dsh-antigravity-preset',
   factory(require) {
     const { createElement: h, useState, useEffect, useRef } = require('react');
+    let cachedCreatePortal;
+    function getCreatePortal() {
+      if (cachedCreatePortal !== undefined) return cachedCreatePortal;
+      if (typeof document === 'undefined') {
+        cachedCreatePortal = null;
+        return null;
+      }
+      try {
+        const reactDom = require('react-dom');
+        cachedCreatePortal = typeof reactDom?.createPortal === 'function' ? reactDom.createPortal : null;
+      } catch {
+        cachedCreatePortal = null;
+      }
+      return cachedCreatePortal;
+    }
     const kind = 'antigravity-steps';
     const slot = 'conversation.chat.node';
     const toolSlot = 'tool.call.toolview';
@@ -164,12 +179,12 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       const command = toolName === 'run_command';
       const file = toolName === 'read_file' || toolName === 'write_file' || toolName === 'edit_file';
       const path = file ? completeText(args, 'Path') : '';
-      const commandSummary = command ? completeText(args, 'toolSummary') : '';
+      const commandSummary = command ? (completeText(args, 'summary') || completeText(args, 'toolSummary')) : '';
       const argSummary = (key) => firstLine(completeText(args, key) || (phase === 'preparing' ? '' : args.textPrefix(key, 200) ?? ''));
       const swarmAction = toolName === 'swarm' ? argSummary('action') : '';
       const swarmTarget = toolName === 'swarm' ? (argSummary('name') || argSummary('title')) : '';
       const base = command
-        ? firstLine(commandSummary || (phase === 'preparing' ? '' : args.textPrefix('CommandLine', 400) ?? ''))
+        ? firstLine(commandSummary || (phase === 'preparing' ? '' : (args.textPrefix('command', 400) || args.textPrefix('CommandLine', 400) || '')))
         : file ? path
         : toolName === 'update_focus' ? argSummary('focus')
         : toolName === 'orchestrator_handoff_to_executor' ? argSummary('plan')
@@ -216,7 +231,7 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
         h('div', { className: 'antigravity-tool-heading' }, title), h('pre', null, text));
       let body = null;
       if (open) {
-        const command = toolName === 'run_command' ? completeText(block.args, 'CommandLine') : '';
+        const command = toolName === 'run_command' ? (completeText(block.args, 'command') || completeText(block.args, 'CommandLine')) : '';
         const output = phase === 'result' ? block.content.map(item =>
           item.type === 'text' ? item.text : JSON.stringify(item, null, 2)).join('\n')
           || (block.error ? `${block.error.name}: ${block.error.code}` : '') : '';
@@ -283,9 +298,11 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
     const orchLocale = 'antigravity-orchestrator';
     const orchEn = {
       title: 'Orchestrator',
-      planning: 'Planning · Read-only',
+      planning: 'Planning',
       executing: 'Executing',
-      reviewing: 'Reviewing · Read-only',
+      reviewing: 'Reviewing',
+      planningHint: 'Planning · Read-only',
+      reviewingHint: 'Reviewing · Read-only',
       planner: 'Planner',
       executor: 'Executor',
       autoReview: 'Auto-review',
@@ -297,15 +314,28 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       ok: 'OK',
       error: 'Error',
       running: 'Running…',
+      pickPlanner: 'Planner model',
+      pickExecutor: 'Executor model',
+      searchModels: 'Search models…',
+      loadingModels: 'Loading models…',
+      noModels: 'No matching models',
+      modelsError: 'Failed to load models',
+      effortLabel: 'Reasoning',
+      effortDefault: 'Default',
+      refreshModels: 'Refresh',
+      pickerHint: 'Click to change model and reasoning effort',
+      lockedWhileRunning: 'Model switching is locked while running',
       cmdSection: 'Antigravity',
       cmdLabel: 'Orchestrator',
       cmdDesc: 'Configure or toggle dual-model Orchestrator (Planner + Executor)',
     };
     const orchZh = {
       title: 'Orchestrator',
-      planning: '规划中 · 只读',
+      planning: '规划中',
       executing: '执行中',
-      reviewing: '审查中 · 只读',
+      reviewing: '审查中',
+      planningHint: '规划中 · 只读',
+      reviewingHint: '审查中 · 只读',
       planner: '规划',
       executor: '执行',
       autoReview: '自动审查',
@@ -317,6 +347,17 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       ok: '完成',
       error: '错误',
       running: '执行中…',
+      pickPlanner: '选择规划模型',
+      pickExecutor: '选择执行模型',
+      searchModels: '搜索模型…',
+      loadingModels: '正在加载模型…',
+      noModels: '未找到匹配模型',
+      modelsError: '模型列表加载失败',
+      effortLabel: '推理强度',
+      effortDefault: '默认',
+      refreshModels: '刷新',
+      pickerHint: '点击切换模型与推理强度',
+      lockedWhileRunning: '运行期间暂不可切换模型',
       cmdSection: 'Antigravity',
       cmdLabel: 'Orchestrator',
       cmdDesc: '配置或切换双模型编排（规划模型 + 执行模型）',
@@ -333,9 +374,48 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
 .antigravity-orch-dot { width:6px; height:6px; border-radius:50%; flex:none; background:#3b82f6; }
 .antigravity-orch-bar[data-phase="executing"] .antigravity-orch-dot { background:#10b981; }
 .antigravity-orch-bar[data-phase="reviewing"] .antigravity-orch-dot { background:#f59e0b; }
-.antigravity-orch-routes { display:flex; align-items:center; gap:6px; min-width:0; overflow:hidden; font-size:12.5px; line-height:20px; color:var(--dsw-alias-label-tertiary); }
+.antigravity-orch-routes { display:flex; align-items:center; justify-content:center; gap:6px; min-width:0; flex:1 1 auto; overflow:hidden; font-size:12.5px; line-height:20px; }
 .antigravity-orch-route { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--dsw-alias-label-tertiary); }
 .antigravity-orch-route[data-active="true"] { color:var(--dsw-alias-label-primary); font-weight:500; }
+.antigravity-orch-route-btn { display:inline-flex; align-items:center; gap:5px; min-width:0; max-width:340px; flex:0 1 auto; overflow:hidden; border:1px solid transparent; border-radius:999px; background:rgba(127,127,127,.06); font:inherit; font-size:12px; line-height:18px; height:26px; padding:0 8px 0 4px; color:var(--dsw-alias-label-secondary); cursor:pointer; transition:background .12s ease, border-color .12s ease, color .12s ease; }
+.antigravity-orch-route-btn[data-active="true"] { background:var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.11)); border-color:var(--dsw-alias-border-l1); color:var(--dsw-alias-label-primary); font-weight:500; }
+.antigravity-orch-route-btn:hover:not(:disabled), .antigravity-orch-route-btn[aria-expanded="true"] { background:var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.14)); border-color:var(--dsw-alias-border-l1); }
+.antigravity-orch-route-btn:disabled { opacity:1; cursor:not-allowed; color:var(--dsw-alias-label-secondary); }
+.antigravity-orch-route-btn[data-active="true"]:disabled { opacity:1; cursor:not-allowed; color:var(--dsw-alias-label-primary); }
+.antigravity-orch-provider-tag { flex:0 1 auto; max-width:112px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:10.5px; font-weight:500; line-height:16px; padding:1px 6px; border-radius:999px; background:var(--dsw-alias-bg-base, rgba(255,255,255,.78)); border:1px solid var(--dsw-alias-border-l1); color:var(--dsw-alias-label-secondary); }
+.antigravity-orch-route-btn[data-active="true"] .antigravity-orch-provider-tag { color:var(--dsw-alias-label-primary); }
+.antigravity-orch-model-wrap { display:inline-flex; align-items:baseline; gap:4px; min-width:0; flex:0 1 auto; overflow:hidden; }
+.antigravity-orch-model-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.antigravity-orch-effort-tag { flex:none; font-size:11.5px; font-weight:400; color:var(--dsw-alias-label-tertiary); white-space:nowrap; }
+.antigravity-orch-route-caret { flex:none; opacity:.65; transition:transform .14s ease; }
+.antigravity-orch-route-btn[aria-expanded="true"] .antigravity-orch-route-caret { transform:rotate(180deg); }
+.antigravity-orch-menu-shell { position:fixed; z-index:10050; pointer-events:none; }
+.antigravity-orch-popover { pointer-events:auto; width:272px; max-width:calc(100vw - 24px); display:flex; flex-direction:column; border-radius:12px; border:1px solid var(--dsw-alias-border-l1); background:var(--dsw-specific-menu, var(--dsw-alias-bg-layer-1, #ffffff)); backdrop-filter:var(--dsw-menu-backdrop-filter); box-shadow:var(--dsw-elevation-panel, 0 8px 28px rgba(0,0,0,.14), 0 0 0 1px var(--dsw-alias-border-l1)); color:var(--dsw-alias-label-primary); font-size:13px; overflow:hidden; }
+.antigravity-orch-subpopover { position:absolute; top:0; left:calc(100% + 6px); pointer-events:auto; min-width:148px; max-width:210px; display:flex; flex-direction:column; gap:1px; padding:5px; border-radius:12px; border:1px solid var(--dsw-alias-border-l1); background:var(--dsw-specific-menu, var(--dsw-alias-bg-layer-1, #ffffff)); backdrop-filter:var(--dsw-menu-backdrop-filter); box-shadow:var(--dsw-elevation-panel, 0 8px 28px rgba(0,0,0,.14), 0 0 0 1px var(--dsw-alias-border-l1)); color:var(--dsw-alias-label-primary); font-size:13px; }
+.antigravity-orch-subpopover::before { content:""; position:absolute; top:-4px; bottom:-4px; left:-10px; width:12px; }
+.antigravity-orch-menu-shell[data-flip="left"] .antigravity-orch-subpopover { left:auto; right:calc(100% + 6px); }
+.antigravity-orch-menu-shell[data-flip="left"] .antigravity-orch-subpopover::before { right:-10px; left:auto; }
+.antigravity-orch-picker-head { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 10px 6px; border-bottom:1px solid var(--dsw-alias-border-l1); font-weight:600; font-size:12px; }
+.antigravity-orch-picker-refresh { border:none; border-radius:6px; background:transparent; color:var(--dsw-alias-label-secondary); font:inherit; font-size:11.5px; font-weight:500; padding:2px 7px; cursor:pointer; }
+.antigravity-orch-picker-refresh:hover:not(:disabled) { background:var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.10)); color:var(--dsw-alias-label-primary); }
+.antigravity-orch-picker-refresh:disabled { opacity:.5; cursor:wait; }
+.antigravity-orch-picker-search-wrap { padding:6px 8px 2px; }
+.antigravity-orch-picker-search { box-sizing:border-box; width:100%; height:28px; padding:0 8px; border-radius:8px; border:1px solid var(--dsw-alias-border-l1); background:var(--dsw-alias-bg-base, transparent); color:var(--dsw-alias-label-primary); font:inherit; font-size:12px; outline:none; }
+.antigravity-orch-picker-search:focus { border-color:#3b82f6; }
+.antigravity-orch-picker-list { max-height:248px; overflow-y:auto; padding:5px; display:flex; flex-direction:column; gap:1px; }
+.antigravity-orch-picker-group { padding:5px 8px 2px; font-size:11px; font-weight:600; color:var(--dsw-alias-label-tertiary); letter-spacing:.01em; }
+.antigravity-orch-picker-item { width:100%; border:none; border-radius:8px; background:transparent; color:var(--dsw-alias-label-primary); font:inherit; font-size:13px; padding:6px 9px; text-align:left; cursor:pointer; display:flex; align-items:center; justify-content:space-between; gap:8px; min-width:0; }
+.antigravity-orch-picker-item:hover, .antigravity-orch-picker-item[data-submenu-open="true"] { background:var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.10)); color:var(--dsw-alias-label-primary); }
+.antigravity-orch-picker-item[data-current="true"] { font-weight:500; }
+.antigravity-orch-picker-item[data-current="true"]:not(:hover):not([data-submenu-open="true"]) { background:rgba(127,127,127,.06); }
+.antigravity-orch-picker-item-main { display:inline-flex; align-items:baseline; gap:5px; min-width:0; flex:1; overflow:hidden; }
+.antigravity-orch-picker-item-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.antigravity-orch-picker-item-effort { flex:none; font-size:12px; color:var(--dsw-alias-label-tertiary); font-weight:400; }
+.antigravity-orch-picker-item-arrow { flex:none; color:var(--dsw-alias-label-tertiary); display:inline-flex; align-items:center; }
+.antigravity-orch-picker-empty { padding:16px 10px; text-align:center; font-size:12px; color:var(--dsw-alias-label-secondary); }
+.antigravity-orch-effort-item { width:100%; border:none; border-radius:8px; background:transparent; color:var(--dsw-alias-label-secondary); font:inherit; font-size:13px; line-height:20px; padding:6px 10px; text-align:left; cursor:pointer; display:flex; align-items:center; justify-content:space-between; gap:12px; white-space:nowrap; }
+.antigravity-orch-effort-item:hover { background:var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.10)); color:var(--dsw-alias-label-primary); }
+.antigravity-orch-effort-item[data-active="true"] { color:var(--dsw-alias-label-primary); font-weight:500; }
 .antigravity-orch-arrow { flex:none; color:var(--dsw-alias-label-caption, var(--dsw-alias-label-tertiary)); font-size:11px; }
 .antigravity-orch-count { flex:none; padding:1px 6px; border-radius:999px; background:var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.08)); color:var(--dsw-alias-label-secondary); font-size:11.5px; font-variant-numeric:tabular-nums; }
 .antigravity-orch-actions { display:flex; align-items:center; gap:2px; flex:none; }
@@ -370,9 +450,12 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
 .antigravity-swarm-title { font-size:14px; font-weight:600; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .antigravity-swarm-stats { display:flex; flex-wrap:wrap; align-items:center; gap:6px; font-size:11.5px; color:var(--dsw-alias-label-secondary); }
 .antigravity-swarm-chip { padding:1px 7px; border-radius:999px; background:var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.08)); font-variant-numeric:tabular-nums; }
-.antigravity-swarm-tabs { display:flex; gap:4px; padding:8px 14px; border-bottom:1px solid var(--dsw-alias-border-l1); flex:none; }
+.antigravity-swarm-tabs { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 14px; border-bottom:1px solid var(--dsw-alias-border-l1); flex:none; }
+.antigravity-swarm-tabs-left { display:flex; align-items:center; gap:4px; }
 .antigravity-swarm-tab { border:none; border-radius:999px; background:transparent; color:var(--dsw-alias-label-secondary); font:inherit; font-size:12px; font-weight:500; padding:4px 10px; cursor:pointer; }
 .antigravity-swarm-tab[data-active="true"] { background:var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.12)); color:var(--dsw-alias-label-primary); }
+.antigravity-swarm-sort-btn { display:inline-flex; align-items:center; gap:4px; border:1px solid var(--dsw-alias-border-l1); border-radius:999px; background:transparent; color:var(--dsw-alias-label-secondary); font:inherit; font-size:11.5px; font-weight:500; line-height:16px; padding:3px 8px; cursor:pointer; white-space:nowrap; transition:background .12s ease, color .12s ease, border-color .12s ease; }
+.antigravity-swarm-sort-btn:hover { background:var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.10)); color:var(--dsw-alias-label-primary); }
 .antigravity-swarm-body { flex:1; min-height:0; overflow:auto; padding:10px 12px; display:flex; flex-direction:column; gap:8px; }
 .antigravity-swarm-toolbar { display:flex; align-items:center; justify-content:space-between; gap:8px; font-size:11.5px; color:var(--dsw-alias-label-secondary); padding:0 2px 2px; flex:none; }
 .antigravity-swarm-link-btn { border:none; background:transparent; color:var(--dsw-alias-label-secondary); font:inherit; font-size:11.5px; padding:2px 6px; border-radius:6px; cursor:pointer; }
@@ -421,6 +504,7 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
 .antigravity-swarm-state-dot { width:7px; height:7px; border-radius:50%; flex:none; background:#6b7280; }
 .antigravity-swarm-state-dot[data-state="working"] { background:#10b981; animation:antigravity-swarm-breathe-working 1.8s ease-in-out infinite; }
 .antigravity-swarm-state-dot[data-state="waiting"] { background:#3b82f6; animation:antigravity-swarm-breathe-waiting 2.4s ease-in-out infinite; }
+.antigravity-swarm-state-dot[data-state="paused"] { background:#f59e0b; }
 .antigravity-swarm-state-dot[data-state="killed"] { background:#9ca3af; }
 @keyframes antigravity-swarm-breathe-working {
   0%, 100% { box-shadow:0 0 0 0 rgba(16,185,129,.42); opacity:1; transform:scale(1); }
@@ -458,6 +542,10 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
 }
 .antigravity-swarm-graph-stage { position:relative; flex:1; min-height:360px; border:1px solid var(--dsw-alias-border-l1); border-radius:10px; overflow:hidden; background-color:var(--dsw-alias-bg-layer-1, transparent); background-image:radial-gradient(rgba(127,127,127,.22) 1px, transparent 1px); background-size:16px 16px; cursor:grab; user-select:none; touch-action:none; }
 .antigravity-swarm-graph-stage[data-dragging="true"] { cursor:grabbing; }
+.antigravity-swarm-graph-layouts { position:absolute; top:8px; left:8px; display:inline-flex; align-items:center; gap:2px; padding:3px; border-radius:8px; border:1px solid var(--dsw-alias-border-l1); background:var(--dsw-alias-bg-base, rgba(255,255,255,.9)); backdrop-filter:blur(6px); z-index:2; }
+.antigravity-swarm-layout-btn { border:none; border-radius:5px; background:transparent; color:var(--dsw-alias-label-secondary); font:inherit; font-size:11px; font-weight:500; height:24px; padding:0 7px; cursor:pointer; display:inline-flex; align-items:center; justify-content:center; white-space:nowrap; transition:background .12s ease, color .12s ease; }
+.antigravity-swarm-layout-btn:hover { background:var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.12)); color:var(--dsw-alias-label-primary); }
+.antigravity-swarm-layout-btn[data-active="true"] { background:rgba(139,92,246,.14); color:#7c3aed; font-weight:600; }
 .antigravity-swarm-graph-tools { position:absolute; top:8px; right:8px; display:inline-flex; align-items:center; gap:2px; padding:3px; border-radius:8px; border:1px solid var(--dsw-alias-border-l1); background:var(--dsw-alias-bg-base, rgba(255,255,255,.9)); backdrop-filter:blur(6px); z-index:2; }
 .antigravity-swarm-graph-btn { border:none; border-radius:5px; background:transparent; color:var(--dsw-alias-label-primary); font:inherit; font-size:11.5px; font-weight:500; min-width:24px; height:24px; padding:0 6px; cursor:pointer; display:inline-flex; align-items:center; justify-content:center; font-variant-numeric:tabular-nums; }
 .antigravity-swarm-graph-btn:hover { background:var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.12)); }
@@ -496,6 +584,10 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       orchestratorLabel: 'Orchestrator',
       expandAll: 'Expand all',
       collapseAll: 'Collapse all',
+      sortNewest: 'Newest',
+      sortOldest: 'Oldest',
+      sortToOldestTip: 'Newest first — click to sort oldest first',
+      sortToNewestTip: 'Oldest first — click to sort newest first',
       latestInput: 'Latest update',
       noLiveInput: 'No live updates yet',
       kindSystem: 'System',
@@ -505,12 +597,25 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       kindApproval: 'Approval',
       stateWorking: 'working',
       stateWaiting: 'waiting',
+      statePaused: 'paused',
       stateStopped: 'stopped',
       stateKilled: 'killed',
+      roleVerifier: 'verifier',
+      roleMonitor: 'monitor',
       rootRole: 'root',
       zoomIn: 'Zoom in',
       zoomOut: 'Zoom out',
-      resetView: 'Reset view',
+      resetView: 'Focus coordinator',
+      fitView: 'Fit entire graph',
+      layoutGroup: 'Graph layout',
+      layoutSpine: 'Spine',
+      layoutSpineTip: '2-Column Spine Tree',
+      layoutHorizontal: 'Tree',
+      layoutHorizontalTip: 'Left-to-Right Tree',
+      layoutIndented: 'Outline',
+      layoutIndentedTip: 'Indented Tree + Arc Rail',
+      layoutRadial: 'Radial',
+      layoutRadialTip: 'Hub-and-Spoke Radial Ellipse',
       mentionEdge: 'mentions',
       oneWayEdge: 'One-way',
       twoWayEdge: 'Two-way',
@@ -546,6 +651,10 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       orchestratorLabel: '编排阶段',
       expandAll: '全部展开',
       collapseAll: '全部折叠',
+      sortNewest: '从新到旧',
+      sortOldest: '从旧到新',
+      sortToOldestTip: '当前从新到旧，点击切换为从旧到新',
+      sortToNewestTip: '当前从旧到新，点击切换为从新到旧',
       latestInput: '最新动态',
       noLiveInput: '暂无动态输入',
       kindSystem: '系统',
@@ -555,12 +664,25 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       kindApproval: '审批',
       stateWorking: '执行中',
       stateWaiting: '等待中',
+      statePaused: '限流暂停',
       stateStopped: '已停止',
       stateKilled: '已终止',
+      roleVerifier: '验证者',
+      roleMonitor: '监控者',
       rootRole: '根协调者',
       zoomIn: '放大',
       zoomOut: '缩小',
-      resetView: '重置视图',
+      resetView: '聚焦协调者',
+      fitView: '适应全图',
+      layoutGroup: '关系图布局',
+      layoutSpine: '双列',
+      layoutSpineTip: '双列总线树',
+      layoutHorizontal: '横树',
+      layoutHorizontalTip: '左→右层级树',
+      layoutIndented: '大纲',
+      layoutIndentedTip: '缩进树 + 通信轨',
+      layoutRadial: '星网',
+      layoutRadialTip: '中心星网椭圆',
       mentionEdge: '提及通信',
       oneWayEdge: '单向通信',
       twoWayEdge: '双向通信',
@@ -691,61 +813,469 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
         : `${route.provider}/${route.model}`;
     }
 
-    function createOrchestratorDock(getRemoteRunner) {
+    function findCatalogModel(groups, provider, modelId) {
+      if (!Array.isArray(groups) || !provider || !modelId) return null;
+      for (const group of groups) {
+        if (group?.id !== provider) continue;
+        for (const model of group.models ?? []) {
+          if (model?.id === modelId) return { group, model };
+        }
+      }
+      return null;
+    }
+
+    function formatEffortLabel(effortId, catalogModel) {
+      if (!effortId) return '';
+      const matched = catalogModel?.reasoning?.efforts?.find?.((e) => e?.id === effortId);
+      if (matched?.name) return matched.name;
+      return String(effortId)
+        .replace(/[_-]+/g, ' ')
+        .replace(/\b[a-z]/g, (c) => c.toUpperCase());
+    }
+
+    function resolveRouteDisplay(route, groups) {
+      if (!route || !route.provider || !route.model) {
+        return { providerLabel: '', modelLabel: '(unset)', effortLabel: '', canonical: '(unset)', catalogModel: null };
+      }
+      const entry = findCatalogModel(groups, route.provider, route.model);
+      const providerLabel = entry?.group?.name || route.provider;
+      const modelLabel = entry?.model?.name || route.model;
+      const effectiveEffort = route.reasoningEffort ?? entry?.model?.reasoning?.defaultEffort ?? '';
+      const effortLabel = formatEffortLabel(effectiveEffort, entry?.model);
+      return {
+        providerLabel,
+        modelLabel,
+        effortLabel,
+        canonical: formatShortRoute(route),
+        catalogModel: entry?.model ?? null,
+      };
+    }
+
+    function createOrchestratorDock(getRemoteRunner, fetchModelCatalog) {
       return function OrchestratorDock({ sessionId, useSession, useProjection, t }) {
         const state = typeof useProjection === 'function' ? useProjection('antigravityOrchestrator') : null;
         const running = typeof useSession === 'function' ? Boolean(useSession((s) => s?.running)) : false;
         const { output, busy, setBusy } = useCommandFeedback(orchOutputStore, sessionId, running);
 
+        const [openRole, setOpenRole] = useState(null);
+        const [anchorRect, setAnchorRect] = useState(null);
+        const [query, setQuery] = useState('');
+        const [hoveredModel, setHoveredModel] = useState(null);
+        const [catalogState, setCatalogState] = useState({ status: 'idle', groups: [], error: '' });
+        const plannerBtnRef = useRef(null);
+        const executorBtnRef = useRef(null);
+        const popoverRef = useRef(null);
+        const mainPopoverRef = useRef(null);
+        const pickerListRef = useRef(null);
+        const hoveredRowRef = useRef(null);
+
+        const actionDisabled = busy || running;
         const enabled = Boolean(state && state.enabled);
+
+        const closePicker = () => {
+          setOpenRole(null);
+          setHoveredModel(null);
+          hoveredRowRef.current = null;
+        };
+
+        useEffect(() => {
+          if (actionDisabled) closePicker();
+        }, [actionDisabled]);
+
+        useEffect(() => {
+          if (!enabled || catalogState.status !== 'idle' || typeof fetchModelCatalog !== 'function') return undefined;
+          let cancelled = false;
+          fetchModelCatalog(false).then((res) => {
+            if (cancelled) return;
+            if (res?.ok && Array.isArray(res.groups)) {
+              setCatalogState({ status: 'ready', groups: res.groups, error: '' });
+            }
+          }).catch(() => {});
+          return () => { cancelled = true; };
+        }, [enabled]);
+
+        useEffect(() => {
+          if (!openRole || typeof window === 'undefined' || typeof document === 'undefined') return undefined;
+          const onMouseDown = (event) => {
+            const target = event?.target;
+            if (!target) return;
+            if (popoverRef.current?.contains?.(target)) return;
+            if (plannerBtnRef.current?.contains?.(target) || executorBtnRef.current?.contains?.(target)) return;
+            closePicker();
+          };
+          const onKeyDown = (event) => {
+            if (event?.key === 'Escape') closePicker();
+          };
+          const onResize = () => closePicker();
+          document.addEventListener('mousedown', onMouseDown);
+          document.addEventListener('keydown', onKeyDown);
+          window.addEventListener('resize', onResize);
+          return () => {
+            document.removeEventListener('mousedown', onMouseDown);
+            document.removeEventListener('keydown', onKeyDown);
+            window.removeEventListener('resize', onResize);
+          };
+        }, [openRole]);
+
         if (!enabled && !output) return null;
 
         const runRemoteCommand = typeof getRemoteRunner === 'function' ? getRemoteRunner() : null;
-        const actionDisabled = busy || running;
         const runQuick = (line, clearOnSuccess = false) => {
           if (actionDisabled) return undefined;
           return executeDockCommand(getRemoteRunner, orchOutputStore, sessionId, line, clearOnSuccess, setBusy);
         };
 
+        const loadCatalog = async (force = false) => {
+          if (typeof fetchModelCatalog !== 'function') {
+            setCatalogState({ status: 'error', groups: [], error: t('modelsError') });
+            return;
+          }
+          setCatalogState((prev) => ({
+            status: 'loading',
+            groups: Array.isArray(prev?.groups) ? prev.groups : [],
+            error: '',
+          }));
+          try {
+            const res = await fetchModelCatalog(force);
+            if (res?.ok && Array.isArray(res.groups)) {
+              setCatalogState({ status: 'ready', groups: res.groups, error: '' });
+            } else {
+              setCatalogState((prev) => ({
+                status: 'error',
+                groups: Array.isArray(prev?.groups) ? prev.groups : [],
+                error: res?.error || t('modelsError'),
+              }));
+            }
+          } catch (error) {
+            setCatalogState((prev) => ({
+              status: 'error',
+              groups: Array.isArray(prev?.groups) ? prev.groups : [],
+              error: error instanceof Error ? error.message : String(error),
+            }));
+          }
+        };
+
+        const computeSubmenuTop = (rowEl, effortCount, hasDefaultOption) => {
+          const rowRect = rowEl?.getBoundingClientRect?.();
+          const popRect = mainPopoverRef.current?.getBoundingClientRect?.();
+          if (!rowRect || !popRect || typeof rowRect.top !== 'number' || typeof popRect.top !== 'number') {
+            return 0;
+          }
+          const winH = typeof window !== 'undefined' && typeof window.innerHeight === 'number' ? window.innerHeight : 768;
+          const itemCount = effortCount + (hasDefaultOption ? 1 : 0);
+          const estSubH = Math.min(260, Math.max(44, itemCount * 33 + 12));
+          const idealViewportTop = rowRect.top - 5;
+          const maxViewportTop = Math.max(8, winH - estSubH - 8);
+          const clampedViewportTop = Math.max(8, Math.min(idealViewportTop, maxViewportTop));
+          return Math.round(clampedViewportTop - popRect.top);
+        };
+
+        const openPicker = (role, event) => {
+          if (actionDisabled || !runRemoteCommand || !sessionId) return;
+          if (openRole === role) {
+            closePicker();
+            return;
+          }
+          const btnEl = role === 'planner' ? plannerBtnRef.current : executorBtnRef.current;
+          const rect = btnEl?.getBoundingClientRect?.() ?? event?.currentTarget?.getBoundingClientRect?.() ?? null;
+          setAnchorRect(rect ? { left: rect.left, top: rect.top, width: rect.width } : null);
+          setQuery('');
+          hoveredRowRef.current = null;
+          setHoveredModel(null);
+          setOpenRole(role);
+          void loadCatalog(false);
+        };
+
+        const selectRoute = (role, provider, model, reasoningEffort) => {
+          const spec = reasoningEffort ? `${provider}/${model}@${reasoningEffort}` : `${provider}/${model}`;
+          closePicker();
+          void runQuick(`/orchestrator set ${role} ${spec}`, true);
+        };
+
         const phase = state?.phase || 'planning';
         const phaseLabel = phase === 'executing' ? t('executing') : phase === 'reviewing' ? t('reviewing') : t('planning');
-        const plannerRoute = formatShortRoute(state?.planner);
-        const executorRoute = formatShortRoute(state?.executor);
-        const routeSummary = `${plannerRoute} → ${executorRoute}`;
+        const phaseHint = phase === 'executing' ? t('executing') : phase === 'reviewing' ? t('reviewingHint') : t('planningHint');
+        const handoffCount = state?.handoffCount ?? 0;
+        const barTooltip = handoffCount > 0
+          ? `${t('title')} · ${phaseHint} · ${t('handoffs')}: ${handoffCount}`
+          : `${t('title')} · ${phaseHint}`;
+        const switchPhaseLabel = phase === 'executing' ? t('toPlanning') : t('toExecuting');
+        const plannerDisplay = resolveRouteDisplay(state?.planner, catalogState.groups);
+        const executorDisplay = resolveRouteDisplay(state?.executor, catalogState.groups);
+        const routeSummary = `${plannerDisplay.canonical} → ${executorDisplay.canonical}`;
         const closeGlyph = renderCloseGlyph();
         const swapGlyph = h('svg', {
-          width: 13, height: 13, viewBox: '0 0 16 16', fill: 'none',
+          width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none',
           stroke: 'currentColor', strokeWidth: 1.3, strokeLinecap: 'round', strokeLinejoin: 'round',
           'aria-hidden': true, focusable: 'false',
         }, h('path', { d: 'M3 5.5h9.5 L10 3 M13 10.5H3.5 L6 13' }));
+        const routeCaretGlyph = h('svg', {
+          className: 'antigravity-orch-route-caret',
+          width: 10, height: 10, viewBox: '0 0 16 16', fill: 'none',
+          stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round',
+          'aria-hidden': true, focusable: 'false',
+        }, h('path', { d: 'M4.5 6.5 8 10l3.5-3.5' }));
+        const submenuArrowGlyph = h('svg', {
+          width: 12, height: 12, viewBox: '0 0 16 16', fill: 'none',
+          stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round',
+          'aria-hidden': true, focusable: 'false',
+        }, h('path', { d: 'M6 4l4 4-4 4' }));
+        const checkGlyph = h('svg', {
+          width: 13, height: 13, viewBox: '0 0 16 16', fill: 'none',
+          stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round',
+          'aria-hidden': true, focusable: 'false',
+        }, h('path', { d: 'M3.5 8.5 6.5 11.5 12.5 4.5' }));
+
+        const renderRouteTrigger = (role, display, active, routeRef) => {
+          const roleLabel = role === 'planner' ? t('planner') : t('executor');
+          const tooltip = actionDisabled
+            ? `${roleLabel}: ${display.canonical} · ${t('lockedWhileRunning')}`
+            : `${roleLabel}: ${display.canonical} · ${t('pickerHint')}`;
+          return h('button', {
+            ref: routeRef,
+            type: 'button',
+            className: 'antigravity-orch-route-btn',
+            'data-role': role,
+            'data-active': active ? 'true' : undefined,
+            disabled: actionDisabled || !runRemoteCommand || !sessionId,
+            'aria-haspopup': 'listbox',
+            'aria-expanded': openRole === role ? 'true' : 'false',
+            title: tooltip,
+            onClick: (event) => openPicker(role, event),
+          },
+          display.providerLabel && h('span', { className: 'antigravity-orch-provider-tag' }, display.providerLabel),
+          h('span', { className: 'antigravity-orch-model-wrap' },
+            h('span', { className: 'antigravity-orch-model-name' }, display.modelLabel),
+            display.effortLabel && h('span', { className: 'antigravity-orch-effort-tag' }, display.effortLabel)),
+          routeCaretGlyph);
+        };
+
+        let popoverElement = null;
+        if (enabled && openRole) {
+          const roleRoute = openRole === 'planner' ? state?.planner : state?.executor;
+          const groups = Array.isArray(catalogState.groups) ? catalogState.groups : [];
+          const totalModels = groups.reduce((acc, g) => acc + (Array.isArray(g?.models) ? g.models.length : 0), 0);
+          const needle = query.trim().toLowerCase();
+          const filteredGroups = groups
+            .map((group) => {
+              const gName = String(group?.name || group?.id || '');
+              const gId = String(group?.id || '');
+              const models = (group?.models ?? []).filter((model) => {
+                if (!needle) return true;
+                const hay = `${gId} ${gName} ${model?.id || ''} ${model?.name || ''}`.toLowerCase();
+                return hay.includes(needle);
+              });
+              return { ...group, models };
+            })
+            .filter((group) => group.models.length > 0);
+
+          const hoveredEntry = hoveredModel
+            ? findCatalogModel(groups, hoveredModel.provider, hoveredModel.model)
+            : null;
+          const hoveredProvider = hoveredEntry?.group?.id ?? hoveredModel?.provider ?? null;
+          const hoveredModelId = hoveredEntry?.model?.id ?? hoveredModel?.model ?? null;
+          const hoveredModelObj = hoveredEntry?.model ?? null;
+          const efforts = hoveredModelObj?.reasoning?.efforts ?? [];
+          const defaultEffort = hoveredModelObj?.reasoning?.defaultEffort;
+          const matchesRoleModel = Boolean(
+            roleRoute?.provider && roleRoute?.model
+            && hoveredProvider === roleRoute.provider
+            && hoveredModelId === roleRoute.model,
+          );
+          const activeEffortId = matchesRoleModel
+            ? (roleRoute?.reasoningEffort ?? defaultEffort ?? null)
+            : (defaultEffort ?? null);
+
+          const winW = typeof window !== 'undefined' && typeof window.innerWidth === 'number' ? window.innerWidth : 1024;
+          const winH = typeof window !== 'undefined' && typeof window.innerHeight === 'number' ? window.innerHeight : 768;
+          const popLeft = anchorRect
+            ? Math.max(12, Math.min(anchorRect.left, winW - 284))
+            : 12;
+          const popBottom = anchorRect ? Math.max(12, winH - anchorRect.top + 6) : 56;
+          const popMaxHeight = anchorRect ? Math.max(180, anchorRect.top - 16) : 380;
+          const flipLeft = Boolean(anchorRect && (popLeft + 272 + 168 > winW - 12));
+          const shellStyle = flipLeft
+            ? { right: `${Math.max(12, Math.round(winW - (anchorRect.left + anchorRect.width)))}px`, bottom: `${Math.round(popBottom)}px` }
+            : { left: `${Math.round(popLeft)}px`, bottom: `${Math.round(popBottom)}px` };
+
+          const clearHovered = () => {
+            hoveredRowRef.current = null;
+            setHoveredModel(null);
+          };
+
+          const handleListScroll = () => {
+            if (!hoveredModel || !hoveredRowRef.current) return;
+            const listRect = pickerListRef.current?.getBoundingClientRect?.();
+            const rowRect = hoveredRowRef.current?.getBoundingClientRect?.();
+            if (listRect && rowRect && (rowRect.bottom <= listRect.top || rowRect.top >= listRect.bottom)) {
+              clearHovered();
+              return;
+            }
+            const nextTop = computeSubmenuTop(hoveredRowRef.current, efforts.length, defaultEffort === undefined);
+            if (nextTop !== hoveredModel.top) {
+              setHoveredModel((prev) => (prev ? { ...prev, top: nextTop } : prev));
+            }
+          };
+
+          const popoverNode = h('div', {
+            ref: popoverRef,
+            className: 'antigravity-orch-menu-shell',
+            'data-role': openRole,
+            'data-flip': flipLeft ? 'left' : undefined,
+            style: shellStyle,
+            onMouseLeave: clearHovered,
+          },
+          h('style', null, orchStyles),
+          h('div', {
+            ref: mainPopoverRef,
+            className: 'antigravity-orch-popover',
+            role: 'dialog',
+            'aria-label': openRole === 'planner' ? t('pickPlanner') : t('pickExecutor'),
+            style: { maxHeight: `${Math.round(popMaxHeight)}px` },
+          },
+          h('div', {
+            className: 'antigravity-orch-picker-head',
+            onMouseEnter: clearHovered,
+          },
+          h('span', null, openRole === 'planner' ? t('pickPlanner') : t('pickExecutor')),
+          h('button', {
+            type: 'button',
+            className: 'antigravity-orch-picker-refresh',
+            disabled: catalogState.status === 'loading',
+            onClick: () => void loadCatalog(true),
+          }, t('refreshModels'))),
+          (totalModels > 6 || query !== '') && h('div', {
+            className: 'antigravity-orch-picker-search-wrap',
+            onMouseEnter: clearHovered,
+          },
+          h('input', {
+            type: 'search',
+            className: 'antigravity-orch-picker-search',
+            placeholder: t('searchModels'),
+            value: query,
+            onChange: (event) => {
+              clearHovered();
+              setQuery(event?.target?.value ?? '');
+            },
+          })),
+          h('div', {
+            ref: pickerListRef,
+            className: 'antigravity-orch-picker-list',
+            role: 'listbox',
+            onScroll: handleListScroll,
+          },
+          catalogState.status === 'loading' && groups.length === 0
+            ? h('div', { className: 'antigravity-orch-picker-empty' }, t('loadingModels'))
+            : catalogState.status === 'error' && groups.length === 0
+              ? h('div', { className: 'antigravity-orch-picker-empty' }, catalogState.error || t('modelsError'))
+              : filteredGroups.length === 0
+                ? h('div', { className: 'antigravity-orch-picker-empty' }, t('noModels'))
+                : filteredGroups.map((group) => h('div', { key: group.id },
+                  h('div', { className: 'antigravity-orch-picker-group' }, group.name || group.id),
+                  group.models.map((model) => {
+                    const isCurrent = roleRoute?.provider === group.id && roleRoute?.model === model.id;
+                    const hasEfforts = Array.isArray(model.reasoning?.efforts) && model.reasoning.efforts.length > 0;
+                    const isSubmenuOpen = Boolean(hoveredModel && hoveredModel.provider === group.id && hoveredModel.model === model.id && hasEfforts);
+                    const rowEffortLabel = isCurrent
+                      ? formatEffortLabel(roleRoute?.reasoningEffort ?? model.reasoning?.defaultEffort, model)
+                      : formatEffortLabel(model.reasoning?.defaultEffort, model);
+                    return h('button', {
+                      key: `${group.id}/${model.id}`,
+                      type: 'button',
+                      role: 'option',
+                      className: 'antigravity-orch-picker-item',
+                      'aria-selected': isCurrent ? 'true' : 'false',
+                      'data-current': isCurrent ? 'true' : undefined,
+                      'data-submenu-open': isSubmenuOpen ? 'true' : undefined,
+                      'data-provider': group.id,
+                      'data-model': model.id,
+                      onMouseEnter: (event) => {
+                        if (hasEfforts) {
+                          hoveredRowRef.current = event?.currentTarget ?? null;
+                          const top = computeSubmenuTop(
+                            event?.currentTarget,
+                            model.reasoning.efforts.length,
+                            model.reasoning?.defaultEffort === undefined,
+                          );
+                          setHoveredModel({ provider: group.id, model: model.id, top });
+                        } else {
+                          clearHovered();
+                        }
+                      },
+                      onClick: () => {
+                        const directEffort = isCurrent
+                          ? (roleRoute?.reasoningEffort ?? model.reasoning?.defaultEffort ?? undefined)
+                          : (model.reasoning?.defaultEffort ?? undefined);
+                        selectRoute(openRole, group.id, model.id, directEffort);
+                      },
+                    },
+                    h('span', { className: 'antigravity-orch-picker-item-main', title: `${group.id}/${model.id}` },
+                      h('span', { className: 'antigravity-orch-picker-item-name' }, model.name || model.id),
+                      rowEffortLabel && h('span', { className: 'antigravity-orch-picker-item-effort' }, rowEffortLabel)),
+                    hasEfforts
+                      ? h('span', { className: 'antigravity-orch-picker-item-arrow' }, submenuArrowGlyph)
+                      : (isCurrent ? h('span', { className: 'antigravity-orch-picker-item-arrow' }, checkGlyph) : null));
+                  }))))),
+          hoveredModel && efforts.length > 0 && hoveredProvider && hoveredModelId && h('div', {
+            className: 'antigravity-orch-subpopover',
+            role: 'menu',
+            'aria-label': t('effortLabel'),
+            style: { top: `${hoveredModel.top ?? 0}px` },
+          },
+          defaultEffort === undefined && h('button', {
+            key: '__default__',
+            type: 'button',
+            role: 'menuitemradio',
+            className: 'antigravity-orch-effort-item',
+            'data-active': activeEffortId === null ? 'true' : undefined,
+            onClick: () => selectRoute(openRole, hoveredProvider, hoveredModelId, undefined),
+          },
+          h('span', null, t('effortDefault')),
+          activeEffortId === null && checkGlyph),
+          efforts.map((effort) => h('button', {
+            key: effort.id,
+            type: 'button',
+            role: 'menuitemradio',
+            className: 'antigravity-orch-effort-item',
+            'data-effort': effort.id,
+            'data-active': activeEffortId === effort.id ? 'true' : undefined,
+            onClick: () => selectRoute(openRole, hoveredProvider, hoveredModelId, effort.id),
+          },
+          h('span', null, effort.name || effort.id),
+          activeEffortId === effort.id && checkGlyph))));
+
+          const createPortalFn = getCreatePortal();
+          popoverElement = createPortalFn && typeof document !== 'undefined' && document.body
+            ? createPortalFn(popoverNode, document.body)
+            : popoverNode;
+        }
 
         return h('div', { className: 'antigravity-orch-dock' },
           h('style', null, orchStyles),
-          enabled && h('div', { className: 'antigravity-orch-bar', 'data-phase': phase, title: `${t('title')} · ${phaseLabel}` },
+          enabled && h('div', { className: 'antigravity-orch-bar', 'data-phase': phase, title: barTooltip },
             h('div', { className: 'antigravity-orch-meta' },
-              h('span', { className: 'antigravity-orch-phase' },
+              h('span', { className: 'antigravity-orch-phase', title: phaseHint },
                 h('span', { className: 'antigravity-orch-dot', 'aria-hidden': true }),
                 h('span', null, phaseLabel)),
               h('div', { className: 'antigravity-orch-routes', title: routeSummary },
-                h('span', { className: 'antigravity-orch-route', 'data-active': phase !== 'executing' ? 'true' : undefined }, plannerRoute),
+                renderRouteTrigger('planner', plannerDisplay, phase !== 'executing', plannerBtnRef),
                 h('span', { className: 'antigravity-orch-arrow', 'aria-hidden': true }, '→'),
-                h('span', { className: 'antigravity-orch-route', 'data-active': phase === 'executing' ? 'true' : undefined }, executorRoute)),
-              (state?.handoffCount ?? 0) > 0 && h('span', { className: 'antigravity-orch-count' }, `${t('handoffs')}: ${state.handoffCount}`)),
+                renderRouteTrigger('executor', executorDisplay, phase === 'executing', executorBtnRef))),
             runRemoteCommand && sessionId && h('div', { className: 'antigravity-orch-actions' },
-              phase === 'executing'
-                ? h('button', {
-                  type: 'button', className: 'antigravity-orch-btn', disabled: actionDisabled,
-                  onClick: () => runQuick('/orchestrator phase planning'),
-                }, swapGlyph, t('toPlanning'))
-                : h('button', {
-                  type: 'button', className: 'antigravity-orch-btn', disabled: actionDisabled,
-                  onClick: () => runQuick('/orchestrator phase executing'),
-                }, swapGlyph, t('toExecuting')),
+              h('button', {
+                type: 'button',
+                className: 'antigravity-orch-icon-btn',
+                disabled: actionDisabled,
+                title: switchPhaseLabel,
+                'aria-label': switchPhaseLabel,
+                onClick: () => runQuick(phase === 'executing' ? '/orchestrator phase planning' : '/orchestrator phase executing'),
+              }, swapGlyph, h('span', { className: 'antigravity-orch-sr' }, switchPhaseLabel)),
               h('button', {
                 type: 'button', className: 'antigravity-orch-icon-btn', disabled: actionDisabled,
                 title: t('turnOff'), 'aria-label': t('turnOff'),
                 onClick: () => runQuick('/orchestrator off', true),
               }, closeGlyph, h('span', { className: 'antigravity-orch-sr' }, t('turnOff'))))),
+          popoverElement,
           renderCommandOutputBox({
             commandName: 'orchestrator',
             output,
@@ -842,6 +1372,7 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       switch (state) {
         case 'working': return t('stateWorking');
         case 'waiting': return t('stateWaiting');
+        case 'paused': return t('statePaused');
         case 'stopped': return t('stateStopped');
         case 'killed': return t('stateKilled');
         default: return String(state || 'waiting');
@@ -861,7 +1392,81 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       };
     }
 
-    function computeSwarmGraphLayout(swarm, t) {
+    const SWARM_GRAPH_LAYOUTS = ['radial', 'spine', 'horizontal', 'indented'];
+    const DEFAULT_SWARM_GRAPH_LAYOUT = 'radial';
+    const SWARM_LAYOUT_STORAGE_KEY = 'dsh-antigravity:swarm-graph-layout';
+    const SWARM_BOARD_SORT_STORAGE_KEY = 'dsh-antigravity:swarm-board-sort';
+    const SWARM_MIN_READABLE_SCALE = 0.76;
+
+    function readSavedBoardSort() {
+      try {
+        const saved = typeof window !== 'undefined' && window?.localStorage?.getItem?.(SWARM_BOARD_SORT_STORAGE_KEY);
+        return saved === 'asc' || saved === 'desc' ? saved : 'desc';
+      } catch {
+        return 'desc';
+      }
+    }
+
+    function saveBoardSort(order) {
+      if (order !== 'asc' && order !== 'desc') return;
+      try {
+        if (typeof window !== 'undefined' && window?.localStorage?.setItem) {
+          window.localStorage.setItem(SWARM_BOARD_SORT_STORAGE_KEY, order);
+        }
+      } catch {
+        /* ignore storage errors */
+      }
+    }
+
+    function readSavedSwarmLayout() {
+      try {
+        const saved = typeof window !== 'undefined' && window?.localStorage?.getItem?.(SWARM_LAYOUT_STORAGE_KEY);
+        return SWARM_GRAPH_LAYOUTS.includes(saved) ? saved : DEFAULT_SWARM_GRAPH_LAYOUT;
+      } catch {
+        return DEFAULT_SWARM_GRAPH_LAYOUT;
+      }
+    }
+
+    function saveSwarmLayout(mode) {
+      if (!SWARM_GRAPH_LAYOUTS.includes(mode)) return;
+      try {
+        if (typeof window !== 'undefined' && window?.localStorage?.setItem) {
+          window.localStorage.setItem(SWARM_LAYOUT_STORAGE_KEY, mode);
+        }
+      } catch {
+        /* ignore storage errors */
+      }
+    }
+
+    function buildQuadPaths(p0, ctrl, p2, bidirectional, halfGap = 2.8) {
+      const dx = p2.x - p0.x;
+      const dy = p2.y - p0.y;
+      const dist = Math.hypot(dx, dy) || 1;
+      const nx = -dy / dist;
+      const ny = dx / dist;
+      const quadStr = (sign, reverseDir) => {
+        const ox = sign * halfGap * nx;
+        const oy = sign * halfGap * ny;
+        const sx = p0.x + ox;
+        const sy = p0.y + oy;
+        const cx = ctrl.x + ox;
+        const cy = ctrl.y + oy;
+        const ex = p2.x + ox;
+        const ey = p2.y + oy;
+        return reverseDir
+          ? `M ${ex} ${ey} Q ${cx} ${cy} ${sx} ${sy}`
+          : `M ${sx} ${sy} Q ${cx} ${cy} ${ex} ${ey}`;
+      };
+      if (!bidirectional) {
+        return { forwardD: quadStr(0, false), reverseD: null };
+      }
+      return {
+        forwardD: quadStr(-1, false),
+        reverseD: quadStr(1, true),
+      };
+    }
+
+    function buildSwarmGraphTopology(swarm, t) {
       const members = Object.values(swarm?.members ?? {});
       const posts = Array.isArray(swarm?.posts) ? swarm.posts : [];
       const memberMap = new Map(members.map((m) => [m.name, m]));
@@ -914,73 +1519,31 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
         span.set(nodeId, total);
         return total;
       };
-      const rootUnits = calcSpan('coordinator');
-
-      const nodeW = 148;
-      const nodeH = 50;
-      const pitchX = 184;
-      const pitchY = 112;
-      const padX = 48;
-      const padY = 44;
+      calcSpan('coordinator');
 
       let maxDepth = 0;
       for (const d of depthOf.values()) {
         if (d > maxDepth) maxDepth = d;
       }
 
-      const positions = new Map();
-      const placeNode = (nodeId, leftUnit) => {
-        const mySpan = span.get(nodeId) || 1;
-        const depth = depthOf.get(nodeId) || 0;
-        const cx = padX + (leftUnit + mySpan / 2) * pitchX;
-        const cy = padY + depth * pitchY;
-        const member = memberMap.get(nodeId);
-        positions.set(nodeId, nodeId === 'coordinator'
-          ? {
-            name: 'coordinator',
-            x: cx,
-            y: cy,
-            label: `@${t('coordinator')}`,
-            sub: swarm?.title || 'coordinator',
-            state: 'working',
-            isRoot: true,
-          }
-          : {
-            name: nodeId,
-            x: cx,
-            y: cy,
-            label: `@${nodeId}`,
-            sub: formatShortRoute(member?.model) || member?.workspace || '',
-            state: member?.state || 'waiting',
-            isRoot: false,
-          });
-        let cursor = leftUnit;
-        for (const kid of treeChildren.get(nodeId) ?? []) {
-          placeNode(kid, cursor);
-          cursor += span.get(kid) || 1;
-        }
-      };
-      placeNode('coordinator', 0);
-
       const makePairKey = (a, b) => (a < b ? `${a}|${b}` : `${b}|${a}`);
-      const hierarchyEdges = [];
+      const hierarchyPairs = [];
       const hierarchyPairSet = new Map();
       for (const [parentId, kids] of treeChildren.entries()) {
-        const from = positions.get(parentId);
-        if (!from) continue;
         for (const kidId of kids) {
-          const to = positions.get(kidId);
-          if (!to) continue;
           const pairKey = makePairKey(parentId, kidId);
-          hierarchyEdges.push({ key: `h:${parentId}:${kidId}`, pairKey, from, to });
-          hierarchyPairSet.set(pairKey, { parentId, kidId });
+          const item = { key: `h:${parentId}:${kidId}`, pairKey, parentId, childId: kidId };
+          hierarchyPairs.push(item);
+          hierarchyPairSet.set(pairKey, item);
         }
       }
 
       const rawPairs = new Map();
+      const validIds = new Set(['coordinator', ...memberMap.keys()]);
       for (const p of posts) {
+        if (!validIds.has(p.from)) continue;
         for (const target of p.to ?? []) {
-          if (!positions.has(p.from) || !positions.has(target) || p.from === target) continue;
+          if (!validIds.has(target) || p.from === target) continue;
           const a = p.from < target ? p.from : target;
           const b = p.from < target ? target : p.from;
           const pairKey = `${a}|${b}`;
@@ -995,171 +1558,558 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       }
 
       const commPairKeys = new Set(rawPairs.keys());
-      const commChannels = [];
+      const commSpecs = [];
       for (const [pairKey, entry] of rawPairs.entries()) {
-        const isBidirectional = entry.abCount > 0 && entry.baCount > 0;
-        let primaryName;
-        let secondaryName;
-        if (!isBidirectional) {
-          primaryName = entry.abCount > 0 ? entry.a : entry.b;
-          secondaryName = entry.abCount > 0 ? entry.b : entry.a;
+        const bidirectional = entry.abCount > 0 && entry.baCount > 0;
+        let fromId;
+        let toId;
+        if (!bidirectional) {
+          fromId = entry.abCount > 0 ? entry.a : entry.b;
+          toId = entry.abCount > 0 ? entry.b : entry.a;
         } else if (entry.a === 'coordinator') {
-          primaryName = 'coordinator';
-          secondaryName = entry.b;
+          fromId = 'coordinator';
+          toId = entry.b;
         } else if (entry.b === 'coordinator') {
-          primaryName = 'coordinator';
-          secondaryName = entry.a;
+          fromId = 'coordinator';
+          toId = entry.a;
         } else {
           const da = depthOf.get(entry.a) || 0;
           const db = depthOf.get(entry.b) || 0;
           if (da !== db) {
-            primaryName = da < db ? entry.a : entry.b;
-            secondaryName = da < db ? entry.b : entry.a;
+            fromId = da < db ? entry.a : entry.b;
+            toId = da < db ? entry.b : entry.a;
           } else {
-            primaryName = entry.firstSender;
-            secondaryName = entry.firstSender === entry.a ? entry.b : entry.a;
+            fromId = entry.firstSender;
+            toId = entry.firstSender === entry.a ? entry.b : entry.a;
           }
         }
         const hierInfo = hierarchyPairSet.get(pairKey);
-        commChannels.push({
+        commSpecs.push({
           key: pairKey,
-          bidirectional: isBidirectional,
-          from: positions.get(primaryName),
-          to: positions.get(secondaryName),
+          bidirectional,
+          fromId,
+          toId,
           isHierarchy: Boolean(hierInfo),
-          hierParent: hierInfo ? positions.get(hierInfo.parentId) : null,
-          hierChild: hierInfo ? positions.get(hierInfo.kidId) : null,
+          hierParentId: hierInfo?.parentId ?? null,
+          hierChildId: hierInfo?.childId ?? null,
         });
       }
 
-      const width = Math.max(420, padX * 2 + rootUnits * pitchX);
-      const height = Math.max(250, padY * 2 + maxDepth * pitchY);
+      const makeNode = (nodeId, x, y) => {
+        const member = memberMap.get(nodeId);
+        return nodeId === 'coordinator'
+          ? {
+            name: 'coordinator',
+            x,
+            y,
+            label: `@${t('coordinator')}`,
+            sub: swarm?.title || 'coordinator',
+            state: 'working',
+            isRoot: true,
+          }
+          : {
+            name: nodeId,
+            x,
+            y,
+            label: `@${nodeId}`,
+            sub: formatShortRoute(member?.model) || member?.workspace || '',
+            state: member?.state || 'waiting',
+            isRoot: false,
+          };
+      };
+
       return {
-        width,
-        height,
-        nodeW,
-        nodeH,
-        pitchX,
-        positions,
-        hierarchyEdges,
+        members,
+        memberMap,
+        treeChildren,
+        depthOf,
+        span,
+        maxDepth,
+        hierarchyPairs,
         commPairKeys,
-        commChannels,
+        commSpecs,
+        makeNode,
       };
     }
 
-    function buildChannelPaths(ch, nodeW, nodeH, pitchX) {
-      const halfGap = 2.8;
+    function computeRadialGraphLayout(topo) {
+      const nodeW = 148;
+      const nodeH = 50;
+      const { members, treeChildren, depthOf, span, maxDepth, hierarchyPairs, commPairKeys, commSpecs, makeNode } = topo;
+      const positions = new Map();
+      const topKids = treeChildren.get('coordinator') ?? [];
 
-      if (ch.isHierarchy && ch.hierParent && ch.hierChild) {
-        const px = ch.hierParent.x;
-        const py = ch.hierParent.y + nodeH / 2;
-        const cx = ch.hierChild.x;
-        const cy = ch.hierChild.y - nodeH / 2;
-        const midY = (py + cy) / 2;
-        const dx = cx - px;
-        const dirSign = dx >= 0 ? -1 : 1;
-        const cubicStr = (sign, reverseDir) => {
-          const ox = sign * halfGap;
-          const oy = sign * dirSign * (Math.abs(dx) > 4 ? halfGap : 0);
-          const p0x = px + ox;
-          const p0y = py;
-          const c1x = px + ox;
-          const c1y = midY + oy;
-          const c2x = cx + ox;
-          const c2y = midY + oy;
-          const p3x = cx + ox;
-          const p3y = cy;
-          return reverseDir
-            ? `M ${p3x} ${p3y} C ${c2x} ${c2y}, ${c1x} ${c1y}, ${p0x} ${p0y}`
-            : `M ${p0x} ${p0y} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${p3x} ${p3y}`;
-        };
-        const forwardDown = ch.from === ch.hierParent;
-        if (!ch.bidirectional) {
-          return { forwardD: cubicStr(0, !forwardDown), reverseD: null };
-        }
-        return {
-          forwardD: cubicStr(1, !forwardDown),
-          reverseD: cubicStr(-1, forwardDown),
-        };
+      if (members.length === 0) {
+        positions.set('coordinator', makeNode('coordinator', 210, 150));
+        return { mode: 'radial', width: 420, height: 300, nodeW, nodeH, positions, hierPaths: [], commPaths: [] };
       }
 
-      const sameRow = Math.abs(ch.from.y - ch.to.y) < 1;
-      const distX = Math.abs(ch.from.x - ch.to.x);
-      if (sameRow && distX <= pitchX + 10) {
-        const leftToRight = ch.from.x < ch.to.x;
-        const leftNode = leftToRight ? ch.from : ch.to;
-        const rightNode = leftToRight ? ch.to : ch.from;
-        const xLeft = leftNode.x + nodeW / 2 + 1;
-        const xRight = rightNode.x - nodeW / 2 - 1;
-        const bridgeStr = (oy, reverseDir) => {
-          const y = leftNode.y + oy;
-          return reverseDir
-            ? `M ${xRight} ${y} L ${xLeft} ${y}`
-            : `M ${xLeft} ${y} L ${xRight} ${y}`;
+      if (members.length === 1 && topKids.length === 1) {
+        positions.set('coordinator', makeNode('coordinator', 210, 96));
+        positions.set(topKids[0], makeNode(topKids[0], 210, 214));
+      } else {
+        const angleOf = new Map([['coordinator', 0]]);
+        const assignWedges = (parentId, wStart, wEnd) => {
+          const kids = treeChildren.get(parentId) ?? [];
+          if (kids.length === 0) return;
+          if (kids.length === 1) {
+            const k = kids[0];
+            angleOf.set(k, (wStart + wEnd) / 2);
+            assignWedges(k, wStart, wEnd);
+            return;
+          }
+          let totalW = 0;
+          for (const k of kids) totalW += Math.max(1, span.get(k) || 1);
+          let cursor = wStart;
+          for (const k of kids) {
+            const share = ((Math.max(1, span.get(k) || 1)) / totalW) * (wEnd - wStart);
+            const mid = cursor + share / 2;
+            angleOf.set(k, mid);
+            assignWedges(k, cursor, cursor + share);
+            cursor += share;
+          }
         };
-        if (!ch.bidirectional) {
-          return { forwardD: bridgeStr(0, !leftToRight), reverseD: null };
+        assignWedges('coordinator', -Math.PI / 2, -Math.PI / 2 + Math.PI * 2);
+
+        const nodesByDepth = [];
+        for (let d = 0; d <= maxDepth; d += 1) nodesByDepth.push([]);
+        for (const [id, d] of depthOf.entries()) nodesByDepth[d].push(id);
+
+        const rawPts = new Map([['coordinator', { x: 0, y: 0 }]]);
+        const placedList = [{ x: 0, y: 0 }];
+        const gapW = nodeW + 14;
+        const gapH = nodeH + 14;
+        const collidesWithAny = (ringPts) => {
+          for (let i = 0; i < ringPts.length; i += 1) {
+            const p = ringPts[i];
+            for (const q of placedList) {
+              if (Math.abs(p.x - q.x) < gapW && Math.abs(p.y - q.y) < gapH) return true;
+            }
+            for (let j = i + 1; j < ringPts.length; j += 1) {
+              const q = ringPts[j];
+              if (Math.abs(p.x - q.x) < gapW && Math.abs(p.y - q.y) < gapH) return true;
+            }
+          }
+          return false;
+        };
+
+        let prevRx = 0;
+        let prevRy = 0;
+        for (let d = 1; d <= maxDepth; d += 1) {
+          const ids = nodesByDepth[d];
+          if (!ids || ids.length === 0) continue;
+          let rx = d === 1 ? 148 : prevRx + 148;
+          let ry = d === 1 ? 174 : prevRy + 128;
+          let ringPts = [];
+          for (let iter = 0; iter < 80; iter += 1) {
+            ringPts = ids.map((id) => {
+              const ang = angleOf.get(id) || 0;
+              return { id, x: rx * Math.cos(ang), y: ry * Math.sin(ang) };
+            });
+            if (!collidesWithAny(ringPts)) break;
+            rx += 14;
+            ry += 16;
+          }
+          for (const pt of ringPts) {
+            rawPts.set(pt.id, { x: pt.x, y: pt.y });
+            placedList.push({ x: pt.x, y: pt.y });
+          }
+          prevRx = rx;
+          prevRy = ry;
         }
-        return {
-          forwardD: bridgeStr(-halfGap, !leftToRight),
-          reverseD: bridgeStr(halfGap, leftToRight),
-        };
+
+        let minX = Infinity;
+        let maxX = -Infinity;
+        let minY = Infinity;
+        let maxY = -Infinity;
+        for (const p of rawPts.values()) {
+          if (p.x - nodeW / 2 < minX) minX = p.x - nodeW / 2;
+          if (p.x + nodeW / 2 > maxX) maxX = p.x + nodeW / 2;
+          if (p.y - nodeH / 2 < minY) minY = p.y - nodeH / 2;
+          if (p.y + nodeH / 2 > maxY) maxY = p.y + nodeH / 2;
+        }
+        const hasPeerArcs = commSpecs.some((c) => c.fromId !== 'coordinator' && c.toId !== 'coordinator' && !c.isHierarchy);
+        const pad = hasPeerArcs ? 54 : 40;
+        const width = Math.max(420, Math.round(maxX - minX + pad * 2));
+        const height = Math.max(300, Math.round(maxY - minY + pad * 2));
+        const shiftX = (width - (maxX + minX)) / 2;
+        const shiftY = (height - (maxY + minY)) / 2;
+        for (const [id, p] of rawPts.entries()) {
+          positions.set(id, makeNode(id, p.x + shiftX, p.y + shiftY));
+        }
+
+        return finalizeRadialEdges(positions, width, height, nodeW, nodeH, topo);
       }
 
-      if (sameRow) {
-        const leftToRight = ch.from.x < ch.to.x;
-        const leftNode = leftToRight ? ch.from : ch.to;
-        const rightNode = leftToRight ? ch.to : ch.from;
-        const arcStr = (off, reverseDir) => {
-          const sx = leftNode.x + 28 + off;
-          const sy = leftNode.y + nodeH / 2 + 2;
-          const ex = rightNode.x - 28 - off;
-          const ey = rightNode.y + nodeH / 2 + 2;
-          const cx = (sx + ex) / 2;
-          const cy = leftNode.y + nodeH / 2 + 46 + off;
-          return reverseDir
-            ? `M ${ex} ${ey} Q ${cx} ${cy} ${sx} ${sy}`
-            : `M ${sx} ${sy} Q ${cx} ${cy} ${ex} ${ey}`;
-        };
-        if (!ch.bidirectional) {
-          return { forwardD: arcStr(0, !leftToRight), reverseD: null };
-        }
-        return {
-          forwardD: arcStr(-halfGap, !leftToRight),
-          reverseD: arcStr(halfGap, leftToRight),
-        };
-      }
+      return finalizeRadialEdges(positions, 420, 300, nodeW, nodeH, topo);
+    }
 
-      const dx = ch.to.x - ch.from.x;
-      const dy = ch.to.y - ch.from.y;
-      const dist = Math.hypot(dx, dy) || 1;
-      const nx = -dy / dist;
-      const ny = dx / dist;
-      const bend = Math.min(44, Math.max(22, dist * 0.14));
-      const baseCx = (ch.from.x + ch.to.x) / 2 + nx * bend;
-      const baseCy = (ch.from.y + ch.to.y) / 2 + ny * bend;
-      const p0 = clipToRectEdge({ x: baseCx, y: baseCy }, ch.from, nodeW / 2 + 2, nodeH / 2 + 2);
-      const p2 = clipToRectEdge({ x: baseCx, y: baseCy }, ch.to, nodeW / 2 + 2, nodeH / 2 + 2);
-      const quadStr = (sign, reverseDir) => {
-        const ox = sign * halfGap * nx;
-        const oy = sign * halfGap * ny;
-        const sx = p0.x + ox;
-        const sy = p0.y + oy;
-        const cx = baseCx + ox;
-        const cy = baseCy + oy;
-        const ex = p2.x + ox;
-        const ey = p2.y + oy;
-        return reverseDir
-          ? `M ${ex} ${ey} Q ${cx} ${cy} ${sx} ${sy}`
-          : `M ${sx} ${sy} Q ${cx} ${cy} ${ex} ${ey}`;
+    function finalizeRadialEdges(positions, width, height, nodeW, nodeH, topo) {
+      const { hierarchyPairs, commPairKeys, commSpecs } = topo;
+      const coord = positions.get('coordinator') ?? { x: width / 2, y: height / 2 };
+      const buildRadialEdge = (fromId, toId, isHubOrHier, bidirectional) => {
+        const a = positions.get(fromId);
+        const b = positions.get(toId);
+        if (!a || !b) return { forwardD: '', reverseD: null };
+        if (isHubOrHier) {
+          const p0 = clipToRectEdge(b, a, nodeW / 2 + 2, nodeH / 2 + 2);
+          const p2 = clipToRectEdge(a, b, nodeW / 2 + 2, nodeH / 2 + 2);
+          return buildQuadPaths(p0, { x: (p0.x + p2.x) / 2, y: (p0.y + p2.y) / 2 }, p2, bidirectional, 2.8);
+        }
+        const mx = (a.x + b.x) / 2;
+        const my = (a.y + b.y) / 2;
+        const vx = mx - coord.x;
+        const vy = my - coord.y;
+        const vl = Math.hypot(vx, vy);
+        let ctrl;
+        if (vl < 8) {
+          const dx = b.x - a.x;
+          const dy = b.y - a.y;
+          const dist = Math.hypot(dx, dy) || 1;
+          ctrl = { x: mx + (-dy / dist) * 70, y: my + (dx / dist) * 70 };
+        } else {
+          ctrl = { x: mx + (vx / vl) * 38, y: my + (vy / vl) * 38 };
+        }
+        const p0 = clipToRectEdge(ctrl, a, nodeW / 2 + 2, nodeH / 2 + 2);
+        const p2 = clipToRectEdge(ctrl, b, nodeW / 2 + 2, nodeH / 2 + 2);
+        return buildQuadPaths(p0, ctrl, p2, bidirectional, 2.8);
       };
-      if (!ch.bidirectional) {
-        return { forwardD: quadStr(0, false), reverseD: null };
+
+      const hierPaths = [];
+      for (const h of hierarchyPairs) {
+        if (commPairKeys.has(h.pairKey)) continue;
+        hierPaths.push({ key: h.key, d: buildRadialEdge(h.parentId, h.childId, true, false).forwardD });
       }
-      return {
-        forwardD: quadStr(-1, false),
-        reverseD: quadStr(1, true),
+      const commPaths = commSpecs.map((ch) => {
+        const isHubOrHier = ch.isHierarchy || ch.fromId === 'coordinator' || ch.toId === 'coordinator';
+        return { key: ch.key, bidirectional: ch.bidirectional, ...buildRadialEdge(ch.fromId, ch.toId, isHubOrHier, ch.bidirectional) };
+      });
+      return { mode: 'radial', width, height, nodeW, nodeH, positions, hierPaths, commPaths };
+    }
+
+    function computeSpineGraphLayout(topo) {
+      const nodeW = 148;
+      const nodeH = 50;
+      const rowGap = 22;
+      const pitchY = nodeH + rowGap;
+      const { treeChildren, maxDepth, hierarchyPairs, commPairKeys, commSpecs, makeNode } = topo;
+      const maxExtraIndent = Math.min(2, Math.max(0, maxDepth - 1)) * 14;
+      const leftX = 118 + maxExtraIndent;
+      const spineX = leftX + 104;
+      const rightX = spineX + 104;
+      const width = rightX + 118 + maxExtraIndent;
+
+      const positions = new Map([['coordinator', makeNode('coordinator', spineX, 48)]]);
+      const sideOf = new Map();
+      const colY = { left: 116, right: 116 };
+
+      const placeSub = (id, side, depth) => {
+        const indent = Math.min(2, Math.max(0, depth - 1)) * 14;
+        const cx = side === 'left' ? leftX - indent : rightX + indent;
+        const cy = colY[side];
+        colY[side] += pitchY;
+        sideOf.set(id, side);
+        positions.set(id, makeNode(id, cx, cy));
+        for (const kid of treeChildren.get(id) ?? []) {
+          placeSub(kid, side, depth + 1);
+        }
       };
+
+      for (const topKid of treeChildren.get('coordinator') ?? []) {
+        const side = colY.left <= colY.right ? 'left' : 'right';
+        placeSub(topKid, side, 1);
+      }
+
+      const hasWorkers = (treeChildren.get('coordinator') ?? []).length > 0;
+      const maxBottom = hasWorkers
+        ? Math.max(73, colY.left - rowGap + nodeH / 2, colY.right - rowGap + nodeH / 2)
+        : 73;
+      const height = Math.max(250, Math.round(maxBottom + 36));
+      const root = positions.get('coordinator');
+
+      const spinePath = (workerId, oy, reverse) => {
+        const w = positions.get(workerId);
+        const side = sideOf.get(workerId);
+        const sx = spineX + (side === 'left' ? -Math.abs(oy) : Math.abs(oy));
+        const sy = root.y + nodeH / 2;
+        const ex = side === 'left' ? w.x + nodeW / 2 + 1 : w.x - nodeW / 2 - 1;
+        const ey = w.y + oy;
+        const dirX = side === 'left' ? -1 : 1;
+        const r = 8;
+        return reverse
+          ? `M ${ex} ${ey} L ${sx + dirX * r} ${ey} Q ${sx} ${ey} ${sx} ${ey - r} L ${sx} ${sy}`
+          : `M ${sx} ${sy} L ${sx} ${ey - r} Q ${sx} ${ey} ${sx + dirX * r} ${ey} L ${ex} ${ey}`;
+      };
+
+      const subTreePath = (parentId, childId, off, reverse) => {
+        const p = positions.get(parentId);
+        const c = positions.get(childId);
+        const side = sideOf.get(childId);
+        const px = side === 'left' ? p.x + nodeW / 2 - 10 + off : p.x - nodeW / 2 + 10 + off;
+        const py = p.y + nodeH / 2;
+        const cx = side === 'left' ? c.x + nodeW / 2 + 1 : c.x - nodeW / 2 - 1;
+        const cy = c.y + off;
+        const dirX = side === 'left' ? -1 : 1;
+        const r = 7;
+        return reverse
+          ? `M ${cx} ${cy} L ${px + dirX * r} ${cy} Q ${px} ${cy} ${px} ${cy - r} L ${px} ${py}`
+          : `M ${px} ${py} L ${px} ${cy - r} Q ${px} ${cy} ${px + dirX * r} ${cy} L ${cx} ${cy}`;
+      };
+
+      const peerPath = (fromId, toId, bidirectional) => {
+        const a = positions.get(fromId);
+        const b = positions.get(toId);
+        const sA = sideOf.get(fromId);
+        const sB = sideOf.get(toId);
+        if (sA && sB && sA !== sB && Math.abs(a.y - b.y) < 4) {
+          const leftNode = a.x < b.x ? a : b;
+          const rightNode = a.x < b.x ? b : a;
+          const ltr = a === leftNode;
+          const xL = leftNode.x + nodeW / 2 + 1;
+          const xR = rightNode.x - nodeW / 2 - 1;
+          const mk = (oy, rev) => (rev
+            ? `M ${xR} ${leftNode.y + oy} L ${xL} ${leftNode.y + oy}`
+            : `M ${xL} ${leftNode.y + oy} L ${xR} ${leftNode.y + oy}`);
+          return bidirectional
+            ? { forwardD: mk(-2.6, !ltr), reverseD: mk(2.6, ltr) }
+            : { forwardD: mk(0, !ltr), reverseD: null };
+        }
+        if (sA && sA === sB) {
+          const sign = sA === 'left' ? -1 : 1;
+          const xA = sA === 'left' ? a.x - nodeW / 2 - 1 : a.x + nodeW / 2 + 1;
+          const xB = sB === 'left' ? b.x - nodeW / 2 - 1 : b.x + nodeW / 2 + 1;
+          const bow = Math.min(34, 18 + Math.abs(b.y - a.y) * 0.08);
+          const ctrl = { x: (xA + xB) / 2 + sign * bow, y: (a.y + b.y) / 2 };
+          return buildQuadPaths({ x: xA, y: a.y }, ctrl, { x: xB, y: b.y }, bidirectional, 2.5);
+        }
+        const ctrl = { x: spineX, y: (a.y + b.y) / 2 };
+        const p0 = clipToRectEdge(ctrl, a, nodeW / 2 + 2, nodeH / 2 + 2);
+        const p2 = clipToRectEdge(ctrl, b, nodeW / 2 + 2, nodeH / 2 + 2);
+        return buildQuadPaths(p0, ctrl, p2, bidirectional, 2.5);
+      };
+
+      const hierLookup = new Map(hierarchyPairs.map((h) => [h.pairKey, h]));
+      const hierPaths = [];
+      for (const h of hierarchyPairs) {
+        if (commPairKeys.has(h.pairKey)) continue;
+        hierPaths.push({
+          key: h.key,
+          d: h.parentId === 'coordinator' ? spinePath(h.childId, 0, false) : subTreePath(h.parentId, h.childId, 0, false),
+        });
+      }
+
+      const commPaths = commSpecs.map((ch) => {
+        const h = hierLookup.get(ch.key);
+        if (h) {
+          const down = ch.fromId === h.parentId;
+          if (h.parentId === 'coordinator') {
+            return ch.bidirectional
+              ? { key: ch.key, bidirectional: true, forwardD: spinePath(h.childId, -2.6, !down), reverseD: spinePath(h.childId, 2.6, down) }
+              : { key: ch.key, bidirectional: false, forwardD: spinePath(h.childId, 0, !down), reverseD: null };
+          }
+          return ch.bidirectional
+            ? { key: ch.key, bidirectional: true, forwardD: subTreePath(h.parentId, h.childId, -2.4, !down), reverseD: subTreePath(h.parentId, h.childId, 2.4, down) }
+            : { key: ch.key, bidirectional: false, forwardD: subTreePath(h.parentId, h.childId, 0, !down), reverseD: null };
+        }
+        return { key: ch.key, bidirectional: ch.bidirectional, ...peerPath(ch.fromId, ch.toId, ch.bidirectional) };
+      });
+
+      return { mode: 'spine', width, height, nodeW, nodeH, positions, hierPaths, commPaths };
+    }
+
+    function computeHorizontalGraphLayout(topo) {
+      const nodeW = 148;
+      const nodeH = 50;
+      const pitchX = 192;
+      const pitchY = 66;
+      const padX = 24;
+      const padY = 28;
+      const { treeChildren, depthOf, span, maxDepth, hierarchyPairs, commPairKeys, commSpecs, makeNode } = topo;
+      const totalUnits = span.get('coordinator') || 1;
+      const positions = new Map();
+
+      const place = (id, topUnit) => {
+        const mySpan = span.get(id) || 1;
+        const depth = depthOf.get(id) || 0;
+        positions.set(id, makeNode(id, padX + nodeW / 2 + depth * pitchX, padY + (topUnit + mySpan / 2) * pitchY));
+        let cursor = topUnit;
+        for (const kid of treeChildren.get(id) ?? []) {
+          place(kid, cursor);
+          cursor += span.get(kid) || 1;
+        }
+      };
+      place('coordinator', 0);
+
+      const width = Math.max(400, Math.round(padX * 2 + nodeW + maxDepth * pitchX + 44));
+      const height = Math.max(250, Math.round(padY * 2 + totalUnits * pitchY));
+      const hCubic = (p, c, oy, rev) => {
+        const x1 = p.x + nodeW / 2 + 1;
+        const x2 = c.x - nodeW / 2 - 1;
+        const midX = (x1 + x2) / 2;
+        const y1 = p.y + oy;
+        const y2 = c.y + oy;
+        return rev
+          ? `M ${x2} ${y2} C ${midX} ${y2}, ${midX} ${y1}, ${x1} ${y1}`
+          : `M ${x1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${x2} ${y2}`;
+      };
+
+      const hierLookup = new Map(hierarchyPairs.map((h) => [h.pairKey, h]));
+      const hierPaths = [];
+      for (const h of hierarchyPairs) {
+        if (commPairKeys.has(h.pairKey)) continue;
+        hierPaths.push({ key: h.key, d: hCubic(positions.get(h.parentId), positions.get(h.childId), 0, false) });
+      }
+
+      const commPaths = commSpecs.map((ch) => {
+        const h = hierLookup.get(ch.key);
+        if (h) {
+          const p = positions.get(h.parentId);
+          const c = positions.get(h.childId);
+          const fwdRight = ch.fromId === h.parentId;
+          return ch.bidirectional
+            ? { key: ch.key, bidirectional: true, forwardD: hCubic(p, c, -2.6, !fwdRight), reverseD: hCubic(p, c, 2.6, fwdRight) }
+            : { key: ch.key, bidirectional: false, forwardD: hCubic(p, c, 0, !fwdRight), reverseD: null };
+        }
+        const a = positions.get(ch.fromId);
+        const b = positions.get(ch.toId);
+        if (Math.abs(a.x - b.x) < 4) {
+          const xEdge = a.x + nodeW / 2 + 1;
+          const bow = Math.min(36, 18 + Math.abs(b.y - a.y) * 0.14);
+          const ctrl = { x: xEdge + bow, y: (a.y + b.y) / 2 };
+          return { key: ch.key, bidirectional: ch.bidirectional, ...buildQuadPaths({ x: xEdge, y: a.y }, ctrl, { x: xEdge, y: b.y }, ch.bidirectional, 2.5) };
+        }
+        const ctrl = { x: (a.x + b.x) / 2, y: Math.max(8, Math.min(a.y, b.y) - 24) };
+        const p0 = clipToRectEdge(ctrl, a, nodeW / 2 + 2, nodeH / 2 + 2);
+        const p2 = clipToRectEdge(ctrl, b, nodeW / 2 + 2, nodeH / 2 + 2);
+        return { key: ch.key, bidirectional: ch.bidirectional, ...buildQuadPaths(p0, ctrl, p2, ch.bidirectional, 2.5) };
+      });
+
+      return { mode: 'horizontal', width, height, nodeW, nodeH, positions, hierPaths, commPaths };
+    }
+
+    function computeIndentedGraphLayout(topo) {
+      const nodeW = 148;
+      const nodeH = 50;
+      const pitchY = 62;
+      const indentStep = 24;
+      const baseLeft = 24;
+      const padY = 26;
+      const { treeChildren, depthOf, hierarchyPairs, commSpecs, makeNode } = topo;
+      const order = [];
+      const walk = (id) => {
+        order.push(id);
+        for (const kid of treeChildren.get(id) ?? []) walk(kid);
+      };
+      walk('coordinator');
+
+      let maxRight = 0;
+      const positions = new Map();
+      order.forEach((id, idx) => {
+        const depth = depthOf.get(id) || 0;
+        const cx = baseLeft + depth * indentStep + nodeW / 2;
+        const cy = padY + nodeH / 2 + idx * pitchY;
+        if (cx + nodeW / 2 > maxRight) maxRight = cx + nodeW / 2;
+        positions.set(id, makeNode(id, cx, cy));
+      });
+
+      const railX = maxRight + 12;
+      const sortedComms = [...commSpecs].sort((u, v) => {
+        const du = Math.abs(positions.get(u.fromId).y - positions.get(u.toId).y);
+        const dv = Math.abs(positions.get(v.fromId).y - positions.get(v.toId).y);
+        return du - dv;
+      });
+
+      const width = Math.max(340, Math.round(railX + 34 + Math.min(110, sortedComms.length * 11)));
+      const height = Math.max(250, Math.round(padY * 2 + Math.max(0, order.length - 1) * pitchY + nodeH));
+
+      const hierPaths = hierarchyPairs.map((h) => {
+        const p = positions.get(h.parentId);
+        const c = positions.get(h.childId);
+        const px = p.x - nodeW / 2 + 12;
+        const py = p.y + nodeH / 2;
+        const cx = c.x - nodeW / 2 - 1;
+        const cy = c.y;
+        return {
+          key: h.key,
+          d: `M ${px} ${py} L ${px} ${cy - 6} Q ${px} ${cy} ${px + 6} ${cy} L ${cx} ${cy}`,
+        };
+      });
+
+      const commPaths = sortedComms.map((ch, idx) => {
+        const a = positions.get(ch.fromId);
+        const b = positions.get(ch.toId);
+        const ax = a.x + nodeW / 2 + 2;
+        const bx = b.x + nodeW / 2 + 2;
+        const spanNorm = Math.abs(b.y - a.y) / Math.max(1, height);
+        const arcOut = railX + 18 + (idx % 6) * 11 + spanNorm * 46;
+        const mk = (oy, rev) => {
+          const sx = ax;
+          const sy = a.y + oy;
+          const ex = bx;
+          const ey = b.y + oy;
+          const c1x = arcOut + oy * 1.4;
+          const c2x = arcOut + oy * 1.4;
+          return rev
+            ? `M ${ex} ${ey} C ${c2x} ${ey}, ${c1x} ${sy}, ${sx} ${sy}`
+            : `M ${sx} ${sy} C ${c1x} ${sy}, ${c2x} ${ey}, ${ex} ${ey}`;
+        };
+        return ch.bidirectional
+          ? { key: ch.key, bidirectional: true, forwardD: mk(-2.5, false), reverseD: mk(2.5, true) }
+          : { key: ch.key, bidirectional: false, forwardD: mk(0, false), reverseD: null };
+      });
+
+      return { mode: 'indented', width, height, nodeW, nodeH, positions, hierPaths, commPaths };
+    }
+
+    function computeSwarmGraphLayout(swarm, t, requestedMode = DEFAULT_SWARM_GRAPH_LAYOUT) {
+      const mode = SWARM_GRAPH_LAYOUTS.includes(requestedMode) ? requestedMode : DEFAULT_SWARM_GRAPH_LAYOUT;
+      const topo = buildSwarmGraphTopology(swarm, t);
+      switch (mode) {
+        case 'spine': return computeSpineGraphLayout(topo);
+        case 'horizontal': return computeHorizontalGraphLayout(topo);
+        case 'indented': return computeIndentedGraphLayout(topo);
+        case 'radial':
+        default:
+          return computeRadialGraphLayout(topo);
+      }
+    }
+
+    function computeSwarmFocusView(layout, stageW, stageH) {
+      const safeW = stageW > 40 ? stageW : 360;
+      const safeH = stageH > 40 ? stageH : 480;
+      const fitScale = Math.min(safeW / layout.width, safeH / layout.height);
+      if (!Number.isFinite(fitScale) || fitScale <= 0 || fitScale >= SWARM_MIN_READABLE_SCALE) {
+        return { scale: 1, tx: 0, ty: 0 };
+      }
+      const scale = Math.min(3.5, SWARM_MIN_READABLE_SCALE / fitScale);
+      const coord = layout.positions.get('coordinator') ?? { x: layout.width / 2, y: layout.height / 2 };
+      const visW = safeW / fitScale;
+      const visH = safeH / fitScale;
+      const leftU = (layout.width - visW) / 2;
+      const topU = (layout.height - visH) / 2;
+
+      if (layout.mode === 'radial') {
+        return {
+          scale,
+          tx: layout.width / 2 - coord.x * scale,
+          ty: layout.height / 2 - coord.y * scale,
+        };
+      }
+      if (layout.mode === 'horizontal') {
+        const tx = layout.width * scale <= visW
+          ? layout.width / 2 - (layout.width / 2) * scale
+          : (leftU + 16 / fitScale) - (coord.x - layout.nodeW / 2) * scale;
+        const ty = layout.height * scale <= visH
+          ? layout.height / 2 - (layout.height / 2) * scale
+          : layout.height / 2 - coord.y * scale;
+        return { scale, tx, ty };
+      }
+      // spine / indented: center horizontally and keep coordinator just below top toolbars
+      const tx = layout.width / 2 - (layout.width / 2) * scale;
+      const ty = layout.height * scale <= visH
+        ? layout.height / 2 - (layout.height / 2) * scale
+        : (topU + 66 / fitScale) - coord.y * scale;
+      return { scale, tx, ty };
     }
 
     function SwarmGraphCanvas({ swarm, t }) {
@@ -1168,18 +2118,59 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       const useHookRef = typeof reactMod?.useRef === 'function' ? reactMod.useRef : (init) => ({ current: init });
       const useHookEffect = typeof reactMod?.useEffect === 'function' ? reactMod.useEffect : () => {};
 
-      const [view, setView] = useHookState({ scale: 1, tx: 0, ty: 0 });
+      const [layoutMode, setLayoutMode] = useHookState(() => readSavedSwarmLayout());
+      const [stageSize, setStageSize] = useHookState({ width: 360, height: 480 });
+      const layout = computeSwarmGraphLayout(swarm, t, layoutMode);
+      const { width, height, nodeW, nodeH, positions, hierPaths, commPaths } = layout;
+      const focusView = computeSwarmFocusView(layout, stageSize.width, stageSize.height);
+
+      const [view, setView] = useHookState(() => focusView);
       const [dragging, setDragging] = useHookState(false);
       const stageRef = useHookRef(null);
       const svgRef = useHookRef(null);
       const dragRef = useHookRef(null);
+      const userAdjustedRef = useHookRef(false);
 
-      const layout = computeSwarmGraphLayout(swarm, t);
-      const { width, height, nodeW, nodeH, pitchX, positions, hierarchyEdges, commPairKeys, commChannels } = layout;
+      const safeStageW = stageSize.width > 40 ? stageSize.width : 360;
+      const safeStageH = stageSize.height > 40 ? stageSize.height : 480;
+      const fitScale = Math.min(safeStageW / width, safeStageH / height) || 1;
+      const clampScale = (s) => Math.max(0.35, Math.min(Math.max(3.2, focusView.scale * 2.2), s));
 
-      const clampScale = (s) => Math.max(0.35, Math.min(2.4, s));
+      useHookEffect(() => {
+        const el = stageRef.current;
+        if (!el) return undefined;
+        const measure = () => {
+          const rect = el.getBoundingClientRect?.();
+          if (!rect || rect.width <= 40 || rect.height <= 40) return;
+          const w = Math.round(rect.width);
+          const hVal = Math.round(rect.height);
+          setStageSize((prev) => (prev.width === w && prev.height === hVal ? prev : { width: w, height: hVal }));
+        };
+        measure();
+        let ro = null;
+        if (typeof ResizeObserver === 'function') {
+          ro = new ResizeObserver(measure);
+          ro.observe(el);
+        }
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+          window.addEventListener('resize', measure);
+        }
+        return () => {
+          ro?.disconnect?.();
+          if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+            window.removeEventListener('resize', measure);
+          }
+        };
+      }, []);
+
+      useHookEffect(() => {
+        if (!userAdjustedRef.current) {
+          setView(focusView);
+        }
+      }, [layoutMode, width, height, stageSize.width, stageSize.height]);
 
       const zoomAtSvgPoint = (factor, ux, uy) => {
+        userAdjustedRef.current = true;
         setView((prev) => {
           const nextScale = clampScale(prev.scale * factor);
           const ratio = nextScale / prev.scale;
@@ -1192,7 +2183,22 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       };
 
       const zoomBy = (factor) => zoomAtSvgPoint(factor, width / 2, height / 2);
-      const resetView = () => setView({ scale: 1, tx: 0, ty: 0 });
+      const resetView = () => {
+        userAdjustedRef.current = false;
+        setView(focusView);
+      };
+      const fitAllView = () => {
+        userAdjustedRef.current = true;
+        setView({ scale: 1, tx: 0, ty: 0 });
+      };
+      const selectLayout = (nextMode) => {
+        if (!SWARM_GRAPH_LAYOUTS.includes(nextMode)) return;
+        saveSwarmLayout(nextMode);
+        userAdjustedRef.current = false;
+        const nextLayout = computeSwarmGraphLayout(swarm, t, nextMode);
+        setLayoutMode(nextMode);
+        setView(computeSwarmFocusView(nextLayout, stageSize.width, stageSize.height));
+      };
 
       useHookEffect(() => {
         const el = stageRef.current;
@@ -1240,7 +2246,11 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
 
       const handleMouseDown = (e) => {
         if (e.button !== 0) return;
-        if (e.target && typeof e.target.closest === 'function' && e.target.closest('.antigravity-swarm-graph-tools')) return;
+        if (e.target && typeof e.target.closest === 'function') {
+          if (e.target.closest('.antigravity-swarm-graph-tools') || e.target.closest('.antigravity-swarm-graph-layouts')) {
+            return;
+          }
+        }
         const svgEl = svgRef.current;
         const rect = svgEl && typeof svgEl.getBoundingClientRect === 'function'
           ? svgEl.getBoundingClientRect()
@@ -1248,6 +2258,7 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
         const renderScale = rect.width > 0 && rect.height > 0
           ? Math.min(rect.width / width, rect.height / height)
           : 1;
+        userAdjustedRef.current = true;
         dragRef.current = {
           startX: e.clientX,
           startY: e.clientY,
@@ -1258,7 +2269,18 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
         setDragging(true);
       };
 
-      const stateColors = { working: '#10b981', waiting: '#3b82f6', stopped: '#6b7280', killed: '#9ca3af' };
+      const stateColors = { working: '#10b981', waiting: '#3b82f6', paused: '#f59e0b', stopped: '#6b7280', killed: '#9ca3af' };
+      const layoutChoices = [
+        { id: 'radial', labelKey: 'layoutRadial', tipKey: 'layoutRadialTip' },
+        { id: 'spine', labelKey: 'layoutSpine', tipKey: 'layoutSpineTip' },
+        { id: 'horizontal', labelKey: 'layoutHorizontal', tipKey: 'layoutHorizontalTip' },
+        { id: 'indented', labelKey: 'layoutIndented', tipKey: 'layoutIndentedTip' },
+      ];
+      const fitFrameGlyph = h('svg', {
+        width: 13, height: 13, viewBox: '0 0 16 16', fill: 'none',
+        stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round',
+        'aria-hidden': true, focusable: 'false',
+      }, h('path', { d: 'M2.5 5.5v-3h3 M10.5 2.5h3v3 M13.5 10.5v3h-3 M5.5 13.5h-3v-3' }));
 
       const renderCommLane = (laneKey, d, color) => h('g', { key: laneKey },
         h('path', {
@@ -1283,31 +2305,10 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       return h('div', {
         ref: stageRef,
         className: 'antigravity-swarm-graph-stage',
+        'data-layout': layoutMode,
         'data-dragging': dragging ? 'true' : undefined,
         onMouseDown: handleMouseDown,
       },
-      h('div', { className: 'antigravity-swarm-graph-tools' },
-        h('button', {
-          type: 'button',
-          className: 'antigravity-swarm-graph-btn',
-          'aria-label': t('zoomOut'),
-          title: t('zoomOut'),
-          onClick: () => zoomBy(0.8),
-        }, '−'),
-        h('button', {
-          type: 'button',
-          className: 'antigravity-swarm-graph-btn',
-          'aria-label': t('resetView'),
-          title: t('resetView'),
-          onClick: resetView,
-        }, `${Math.round(view.scale * 100)}%`),
-        h('button', {
-          type: 'button',
-          className: 'antigravity-swarm-graph-btn',
-          'aria-label': t('zoomIn'),
-          title: t('zoomIn'),
-          onClick: () => zoomBy(1.25),
-        }, '+')),
       h('svg', {
         ref: svgRef,
         viewBox: `0 0 ${width} ${height}`,
@@ -1318,32 +2319,20 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
         'aria-label': t('graph'),
       },
       h('g', { transform: `translate(${view.tx} ${view.ty}) scale(${view.scale})` },
-        hierarchyEdges
-          .filter((e) => !commPairKeys.has(e.pairKey))
-          .map((e) => {
-            const x1 = e.from.x;
-            const y1 = e.from.y + nodeH / 2;
-            const x2 = e.to.x;
-            const y2 = e.to.y - nodeH / 2;
-            const midY = (y1 + y2) / 2;
-            return h('path', {
-              key: e.key,
-              d: `M ${x1} ${y1} C ${x1} ${midY}, ${x2} ${midY}, ${x2} ${y2}`,
-              fill: 'none',
-              stroke: 'currentColor',
-              strokeOpacity: 0.24,
-              strokeWidth: 1.5,
-            });
-          }),
-        commChannels.map((ch) => {
-          const { forwardD, reverseD } = buildChannelPaths(ch, nodeW, nodeH, pitchX);
-          return ch.bidirectional
-            ? h('g', { key: ch.key, 'data-comm-mode': 'bidirectional' },
-              renderCommLane('fwd', forwardD, '#8b5cf6'),
-              renderCommLane('rev', reverseD, '#10b981'))
-            : h('g', { key: ch.key, 'data-comm-mode': 'unidirectional' },
-              renderCommLane('u', forwardD, '#8b5cf6'));
-        }),
+        hierPaths.map((edge) => h('path', {
+          key: edge.key,
+          d: edge.d,
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeOpacity: 0.24,
+          strokeWidth: 1.5,
+        })),
+        commPaths.map((ch) => (ch.bidirectional
+          ? h('g', { key: ch.key, 'data-comm-mode': 'bidirectional' },
+            renderCommLane('fwd', ch.forwardD, '#8b5cf6'),
+            renderCommLane('rev', ch.reverseD, '#10b981'))
+          : h('g', { key: ch.key, 'data-comm-mode': 'unidirectional' },
+            renderCommLane('u', ch.forwardD, '#8b5cf6')))),
         [...positions.entries()].map(([name, node]) => {
           const color = stateColors[node.state] || '#6b7280';
           const dotState = node.isRoot ? (swarm?.enabled ? 'working' : 'stopped') : node.state;
@@ -1398,6 +2387,46 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
               textAnchor: 'start',
             }, subText));
         }))),
+      h('div', { className: 'antigravity-swarm-graph-layouts', role: 'group', 'aria-label': t('layoutGroup') },
+        layoutChoices.map((choice) => h('button', {
+          key: choice.id,
+          type: 'button',
+          className: 'antigravity-swarm-layout-btn',
+          'data-layout': choice.id,
+          'data-active': layoutMode === choice.id ? 'true' : undefined,
+          'aria-pressed': layoutMode === choice.id ? 'true' : 'false',
+          title: t(choice.tipKey),
+          onClick: () => selectLayout(choice.id),
+        }, t(choice.labelKey)))),
+      h('div', { className: 'antigravity-swarm-graph-tools' },
+        h('button', {
+          type: 'button',
+          className: 'antigravity-swarm-graph-btn',
+          'aria-label': t('zoomOut'),
+          title: t('zoomOut'),
+          onClick: () => zoomBy(0.8),
+        }, '−'),
+        h('button', {
+          type: 'button',
+          className: 'antigravity-swarm-graph-btn',
+          'aria-label': t('resetView'),
+          title: t('resetView'),
+          onClick: resetView,
+        }, `${Math.round(view.scale * fitScale * 100)}%`),
+        h('button', {
+          type: 'button',
+          className: 'antigravity-swarm-graph-btn',
+          'aria-label': t('zoomIn'),
+          title: t('zoomIn'),
+          onClick: () => zoomBy(1.25),
+        }, '+'),
+        h('button', {
+          type: 'button',
+          className: 'antigravity-swarm-graph-btn',
+          'aria-label': t('fitView'),
+          title: t('fitView'),
+          onClick: fitAllView,
+        }, fitFrameGlyph)),
       h('div', { className: 'antigravity-swarm-graph-legend' },
         h('span', { className: 'antigravity-swarm-legend-item' },
           h('span', { className: 'antigravity-swarm-state-dot', 'data-state': 'working' }),
@@ -1444,6 +2473,7 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
         const swarm = typeof useProjection === 'function' ? useProjection('antigravitySwarm') : null;
         const orch = typeof useProjection === 'function' ? useProjection('antigravityOrchestrator') : null;
         const [activeTab, setActiveTab] = useState('board');
+        const [boardSort, setBoardSort] = useState(() => readSavedBoardSort());
         const [killing, setKilling] = useState(null);
         const [expandedPosts, setExpandedPosts] = useState({});
         const [expandedMembers, setExpandedMembers] = useState({});
@@ -1460,6 +2490,14 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
         }
 
         const orderedMembers = [...members].reverse();
+        const indexedPosts = posts.map((post, idx) => ({ post, seq: idx + 1 }));
+        const orderedPosts = boardSort === 'asc' ? indexedPosts : [...indexedPosts].reverse();
+
+        const toggleBoardSort = () => {
+          const next = boardSort === 'asc' ? 'desc' : 'asc';
+          saveBoardSort(next);
+          setBoardSort(next);
+        };
 
         const handleKill = async (workerName) => {
           if (!runRemoteCommand || !sessionId || killing) return;
@@ -1523,15 +2561,41 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
             (swarm?.defaultWorktree || orch?.enabled) && h('div', { className: 'antigravity-swarm-stats' },
               swarm?.defaultWorktree && h('span', { className: 'antigravity-swarm-chip' }, t('worktree')),
               orch?.enabled && h('span', { className: 'antigravity-swarm-chip' }, `${t('orchestratorLabel')}: ${orch.phase}`))),
-          h('div', { className: 'antigravity-swarm-tabs', role: 'tablist' },
-            ['board', 'members', 'graph'].map((tabKey) => h('button', {
-              key: tabKey,
+          h('div', { className: 'antigravity-swarm-tabs' },
+            h('div', { className: 'antigravity-swarm-tabs-left', role: 'tablist' },
+              ['board', 'members', 'graph'].map((tabKey) => h('button', {
+                key: tabKey,
+                type: 'button',
+                role: 'tab',
+                className: 'antigravity-swarm-tab',
+                'data-active': activeTab === tabKey ? 'true' : undefined,
+                onClick: () => setActiveTab(tabKey),
+              }, tabKey === 'members' ? t('roster') : t(tabKey)))),
+            activeTab === 'board' && h('button', {
               type: 'button',
-              role: 'tab',
-              className: 'antigravity-swarm-tab',
-              'data-active': activeTab === tabKey ? 'true' : undefined,
-              onClick: () => setActiveTab(tabKey),
-            }, tabKey === 'members' ? t('roster') : t(tabKey)))),
+              className: 'antigravity-swarm-sort-btn',
+              'data-sort': boardSort,
+              title: boardSort === 'asc' ? t('sortToNewestTip') : t('sortToOldestTip'),
+              'aria-label': boardSort === 'asc' ? t('sortToNewestTip') : t('sortToOldestTip'),
+              onClick: toggleBoardSort,
+            },
+            h('svg', {
+              width: 12,
+              height: 12,
+              viewBox: '0 0 16 16',
+              fill: 'none',
+              stroke: 'currentColor',
+              strokeWidth: 1.5,
+              strokeLinecap: 'round',
+              strokeLinejoin: 'round',
+              'aria-hidden': true,
+              focusable: 'false',
+            }, h('path', {
+              d: boardSort === 'asc'
+                ? 'M5.5 13V3 M5.5 3L3 5.5 M5.5 3L8 5.5 M10.5 3v10 M10.5 13l-2-2 M10.5 13l2-2'
+                : 'M5.5 3v10 M5.5 13L3 10.5 M5.5 13L8 10.5 M10.5 13V3 M10.5 3l-2 2 M10.5 3l2 2',
+            })),
+            h('span', null, boardSort === 'asc' ? t('sortOldest') : t('sortNewest')))),
           h('div', { className: 'antigravity-swarm-body', style: bodyStyle },
             !swarm?.enabled && posts.length === 0 && members.length === 0
               ? h('div', { className: 'antigravity-swarm-empty' }, t('emptySwarm'))
@@ -1547,8 +2611,7 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
                         onClick: toggleAllPosts,
                       }, allPostsExpanded ? t('collapseAll') : t('expandAll'))),
                     h('div', { className: 'antigravity-swarm-feed' },
-                      posts.map((p, idx) => {
-                        const seq = idx + 1;
+                      orderedPosts.map(({ post: p, seq }) => {
                         const isExpanded = !!(expandedPosts && expandedPosts[p.id]);
                         const align = getPostAlignment(p);
                         const preview = getPostPreview(p.body);
@@ -1587,7 +2650,9 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
                           h('span', { className: 'antigravity-swarm-row-left' },
                             h('span', { className: 'antigravity-swarm-state-dot', 'data-state': m.state }),
                             h('span', { className: 'antigravity-swarm-author' }, `@${m.name}`),
-                            h('span', { className: 'antigravity-orch-pill' }, getMemberStateLabel(m.state, t))),
+                            h('span', { className: 'antigravity-orch-pill' }, getMemberStateLabel(m.state, t)),
+                            m.role && m.role !== 'worker' && h('span', { className: 'antigravity-orch-pill' },
+                              m.role === 'verifier' ? t('roleVerifier') : t('roleMonitor'))),
                           h('span', { className: 'antigravity-swarm-row-actions' },
                             m.state !== 'killed' && runRemoteCommand && sessionId && h('button', {
                               type: 'button',
@@ -1720,6 +2785,53 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
           });
         }
 
+        let remoteModelCatalog = null;
+        let catalogCache = null;
+        if (typeof ctx.inject === 'function') {
+          ctx.inject(['remote', 'remote.session'], (sCtx) => {
+            const sessionRemote = sCtx.remote?.session;
+            remoteModelCatalog = typeof sessionRemote?.modelCatalog === 'function'
+              ? () => sessionRemote.modelCatalog()
+              : null;
+            sCtx.effect?.(() => () => { remoteModelCatalog = null; }, 'antigravity: remote modelCatalog');
+          });
+        }
+
+        const fetchModelCatalog = async (force = false) => {
+          if (!force && catalogCache && Date.now() - catalogCache.ts < 60_000) {
+            return { ok: true, groups: catalogCache.groups };
+          }
+          if (typeof remoteModelCatalog === 'function') {
+            try {
+              const res = await remoteModelCatalog();
+              if (res?.ok && Array.isArray(res.value?.groups)) {
+                catalogCache = { ts: Date.now(), groups: res.value.groups };
+                return { ok: true, groups: res.value.groups };
+              }
+            } catch {
+              // Fall back to Host authenticated HTTP catalog route.
+            }
+          }
+          if (typeof fetch === 'function') {
+            try {
+              const response = await fetch('api/dsh-antigravity/models', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: '{}',
+              });
+              const data = await response.json().catch(() => null);
+              if (response.ok && data?.ok === true && Array.isArray(data.value?.groups)) {
+                catalogCache = { ts: Date.now(), groups: data.value.groups };
+                return { ok: true, groups: data.value.groups };
+              }
+              return { ok: false, error: data?.error?.message || `HTTP ${response.status}` };
+            } catch (error) {
+              return { ok: false, error: error instanceof Error ? error.message : String(error) };
+            }
+          }
+          return { ok: false, error: 'Model catalog unavailable.' };
+        };
+
         const runAntigravityCommand = async (sessionId, line, opts = {}) => {
           const recordOutput = Boolean(opts?.recordOutput);
           if (typeof fetch === 'function') {
@@ -1780,12 +2892,14 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
         const offConnReset = typeof ctx.on === 'function'
           ? ctx.on('connection/reset', () => {
             availableCache.clear();
+            catalogCache = null;
           })
           : undefined;
         ctx.effect(() => () => {
           if (typeof offCommandExecuted === 'function') offCommandExecuted();
           if (typeof offConnReset === 'function') offConnReset();
           availableCache.clear();
+          catalogCache = null;
           orchOutputStore.clearAll();
           swarmOutputStore.clearAll();
         }, 'antigravity: command feedback cleanup');
@@ -1794,7 +2908,7 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
         ctx.effect(() => ctx.locale.register(swarmLocale, { en: swarmEn, zh: swarmZh }), 'antigravity: swarm locale');
 
         const getRunner = () => runAntigravityCommand;
-        const OrchestratorDock = createOrchestratorDock(getRunner);
+        const OrchestratorDock = createOrchestratorDock(getRunner, fetchModelCatalog);
         const SwarmDock = createSwarmDock(getRunner, openSwarmTab);
         const SwarmPanel = createSwarmPanel(getRunner);
 

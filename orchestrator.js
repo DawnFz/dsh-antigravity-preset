@@ -31,6 +31,7 @@ import {
   MIN_ORCHESTRATOR_COMPACT_TOKENS,
   ORCHESTRATOR_EVENTS,
   createOrchestratorProjection,
+  findShellMutationReason,
   formatRoute,
   normalizeRoute,
   registerAntigravityCommand,
@@ -48,6 +49,19 @@ const MUTATION_TOOLS = new Set([
   'apply_patch',
   'str_replace_editor',
 ]);
+
+const SIDE_EFFECT_TOOLS = new Set([
+  'schedule_create',
+  'schedule_cancel',
+  'update_goal',
+  'plugin_install',
+  'plugin_uninstall',
+  'plugin_update',
+  'plugin_enable',
+  'plugin_disable',
+]);
+
+const MUTATING_SWARM_ACTIONS = new Set(['add', 'kill', 'land', 'model', 'title']);
 
 const ORCHESTRATOR_TOOLS = new Set([
   'orchestrator_handoff_to_executor',
@@ -73,7 +87,7 @@ const COMMAND_USAGE = [
 
 const STATIC_ORCHESTRATOR_POLICY = `<orchestrator_mode>
 Dual-model Orchestrator is active for this session. Always follow the active phase, assigned model role, and constraints shown in the latest <orchestrator_state> runtime context.
-- In \`planning\` phase (Planner role, READ-ONLY): file mutation tools (\`write_file\`, \`edit_file\`) are blocked. Explore the minimum needed context, eliminate ambiguity, and produce a concrete plan. Use \`orchestrator_handoff_to_executor\` with \`fast_track: true\` for trivial 1-2 step edits, or specify exact files, symbols, ordered edits, verification commands, and \`replan_triggers\` for larger work. Pure questions requiring no edits can be answered directly without handing off.
+- In \`planning\` phase (Planner role, READ-ONLY): file mutation tools, side-effect tools, and heuristic mutating shell commands are blocked (including in delegated subagents). Explore the minimum needed context, eliminate ambiguity, and produce a concrete plan. Use \`orchestrator_handoff_to_executor\` with \`fast_track: true\` for trivial 1-2 step edits (skips post-edit auto-review), or specify exact files, symbols, ordered edits, verification commands, and \`replan_triggers\` for larger work. Pure questions requiring no edits can be answered directly without handing off.
 - In \`executing\` phase (Executor role): implement the planner's plan step by step, follow existing repo conventions, and verify edits with relevant tests or checks. Do NOT improvise past major unexpected findings, missing assumptions, 2+ consecutive failures, or unchosen design trade-offs; call \`orchestrator_request_replan\` with a concise \`reason\` and \`summary\` so the Planner can revise the plan.
 - In \`reviewing\` phase (Planner role, READ-ONLY): verify that all planned edits, edge cases, and checks are genuinely complete and accurate. Present a concise final reply when verified, or call \`orchestrator_handoff_to_executor\` with targeted fixes if work remains.
 </orchestrator_mode>`;
@@ -263,6 +277,30 @@ export async function apply(ctx) {
   const readState = (session) => projectionHandle.stateOf(session);
   const isActiveRoot = (agent) => isRootAgent(agent) && readState(agent.session).enabled === true;
 
+  const resolveRootAgent = (agent) => {
+    if (!agent) return undefined;
+    const subagents = typeof ctx.get === 'function' ? ctx.get('subagents') : undefined;
+    if (typeof subagents?.rootOf === 'function') {
+      try {
+        const root = subagents.rootOf(agent);
+        if (root) return root;
+      } catch {
+        // Fall through to parentSession traversal when subagent is not in subagents registry.
+      }
+    }
+    let current = agent;
+    const visited = new Set([current]);
+    while (current?.session?.header?.origin === 'subagent') {
+      const parentId = current.session?.header?.parentSession;
+      if (!parentId) break;
+      const parent = ctx.agents?.get?.(parentId);
+      if (!parent || visited.has(parent)) break;
+      visited.add(parent);
+      current = parent;
+    }
+    return current;
+  };
+
   const frictionBySession = new WeakMap();
   const getTracker = (session) => {
     let tracker = frictionBySession.get(session);
@@ -371,6 +409,7 @@ export async function apply(ctx) {
         from: state.phase,
         to: 'executing',
         reason: args.fast_track ? 'fast-track handoff' : 'plan ready',
+        fastTrack: args.fast_track === true,
         plan,
         replanTriggers,
       });
@@ -433,15 +472,35 @@ export async function apply(ctx) {
     }),
   }, { when: ({ agent }) => isActiveRoot(agent) });
 
-  // ── Read-Only Guard in Planning / Reviewing ─────────────────────────────────
+  // ── Read-Only Guard in Planning / Reviewing (root + delegated subagents) ───
   ctx.on('tools/pre-execute', async (exec, next) => {
-    if (isActiveRoot(exec.agent)) {
-      const state = readState(exec.agent.session);
-      if ((state.phase === 'planning' || state.phase === 'reviewing') && MUTATION_TOOLS.has(exec.name)) {
-        return {
-          kind: 'deny',
-          reason: `Orchestrator is in read-only ${state.phase} phase (${formatRoute(state.planner)}). Call orchestrator_handoff_to_executor before modifying files.`,
-        };
+    const root = resolveRootAgent(exec.agent);
+    if (root && isActiveRoot(root)) {
+      const state = readState(root.session);
+      if (state.phase === 'planning' || state.phase === 'reviewing') {
+        const subNote = exec.agent !== root ? ' (including delegated subagents)' : '';
+        if (MUTATION_TOOLS.has(exec.name)) {
+          return {
+            kind: 'deny',
+            reason: `Orchestrator is in read-only ${state.phase} phase (${formatRoute(state.planner)})${subNote}. Call orchestrator_handoff_to_executor before modifying files.`,
+          };
+        }
+        if (SHELL_TOOLS.has(exec.name)) {
+          const cmd = exec.arguments?.command ?? exec.arguments?.CommandLine ?? exec.arguments?.script ?? '';
+          const mutationReason = findShellMutationReason(cmd);
+          if (mutationReason) {
+            return {
+              kind: 'deny',
+              reason: `Orchestrator is in read-only ${state.phase} phase (${formatRoute(state.planner)})${subNote}: blocked ${mutationReason}. Call orchestrator_handoff_to_executor first.`,
+            };
+          }
+        }
+        if (SIDE_EFFECT_TOOLS.has(exec.name) || (exec.name === 'swarm' && MUTATING_SWARM_ACTIONS.has(exec.arguments?.action))) {
+          return {
+            kind: 'deny',
+            reason: `Orchestrator is in read-only ${state.phase} phase (${formatRoute(state.planner)})${subNote}: side-effect tool "${exec.name}" is blocked until executing phase.`,
+          };
+        }
       }
     }
     return next();
@@ -551,7 +610,7 @@ export async function apply(ctx) {
     const state = readState(agent.session);
     if (!state.planner) return;
 
-    if (state.phase === 'executing' && state.autoReview && state.mutatedThisTurn && !state.reviewedThisTurn) {
+    if (state.phase === 'executing' && state.autoReview && state.mutatedThisTurn && !state.reviewedThisTurn && !state.fastTrackThisTurn) {
       recordEvent(agent.session, ORCHESTRATOR_EVENTS.phase, {
         phase: 'reviewing',
         expectedRoute: state.planner,
@@ -688,8 +747,14 @@ export async function apply(ctx) {
             executorSpec ??= positional[1];
           }
 
-          let planner = state.planner ?? saved.planner ?? (agent.model.current() ? normalizeRoute(agent.model.current()) : null);
+          const currentRoute = agent.model.current() ? normalizeRoute(agent.model.current()) : null;
+          let planner = state.planner ?? saved.planner ?? currentRoute;
           let executor = state.executor ?? saved.executor ?? null;
+          let defaultedExecutorFromCurrent = false;
+          if (!executor && executorSpec === undefined && currentRoute) {
+            executor = currentRoute;
+            defaultedExecutorFromCurrent = true;
+          }
 
           try {
             if (plannerSpec !== undefined) {
@@ -746,9 +811,11 @@ export async function apply(ctx) {
           });
           agent.model.select(planner);
 
-          const identicalNote = sameSelection(planner, executor)
-            ? 'Note: Planner and Executor currently use the exact same route and reasoning effort; model switches will be no-ops until one is changed.'
-            : '';
+          const identicalNote = defaultedExecutorFromCurrent && sameSelection(planner, executor)
+            ? 'Tip: Both Planner and Executor defaulted to your current model. Click either route in the bar above (or run /orchestrator set) to select models and reasoning efforts.'
+            : sameSelection(planner, executor)
+              ? 'Note: Planner and Executor currently use the exact same route and reasoning effort; model switches will be no-ops until one is changed.'
+              : '';
 
           return {
             kind: 'success',

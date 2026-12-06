@@ -10,7 +10,15 @@ import {
 export const name = 'antigravity-client';
 export const inject = [];
 
-const INACTIVE_FIBER_STATES = new Set([3, 4, 5]);
+// Cordis FiberState values for unloading / disposed / failed (avoid lifecycle races on shutdown).
+const FIBER_STATE_UNLOADING = 3;
+const FIBER_STATE_DISPOSED = 4;
+const FIBER_STATE_FAILED = 5;
+const INACTIVE_FIBER_STATES = new Set([
+  FIBER_STATE_UNLOADING,
+  FIBER_STATE_DISPOSED,
+  FIBER_STATE_FAILED,
+]);
 
 function jsonNoStore(payload) {
   return Response.json(payload, { headers: { 'cache-control': 'no-store' } });
@@ -90,8 +98,17 @@ export async function apply(ctx) {
           }
           const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
           const agents = cCtx.get?.('agents');
+          const subagents = cCtx.get?.('subagents');
           const agent = sessionId ? agents?.get?.(sessionId) : undefined;
-          if (!agent || (typeof agents?.rootOf === 'function' && agents.rootOf(sessionId) && agents.rootOf(sessionId) !== agent)) {
+          const isSubagent = Boolean(
+            agent && (
+              agent.session?.header?.origin === 'subagent'
+              || (typeof subagents?.rootOf === 'function' && (() => {
+                try { return subagents.rootOf(agent) !== agent; } catch { return false; }
+              })())
+            ),
+          );
+          if (!agent || isSubagent) {
             return jsonNoStore({ ok: true, value: { commands: [] } });
           }
           const scopeChainOf = await loadScopeChainOf();
@@ -125,6 +142,71 @@ export async function apply(ctx) {
           return jsonNoStore({ ok: true, value: execution });
         },
       }), 'antigravity: /api/dsh-antigravity/command route');
+
+      cCtx.effect(() => registerFetch({
+        path: '/api/dsh-antigravity/models',
+        methods: ['POST'],
+        requestBody: 'buffered',
+        fetch: async (request) => {
+          const llm = cCtx.get?.('llm');
+          if (!llm || typeof llm.listProviders !== 'function') {
+            return jsonNoStore({ ok: true, value: { groups: [] } });
+          }
+          let providers = [];
+          try {
+            providers = llm.listProviders() ?? [];
+          } catch {
+            return jsonNoStore({ ok: true, value: { groups: [] } });
+          }
+          const groups = [];
+          for (const provider of providers) {
+            if (!provider?.id) continue;
+            try {
+              const rawModels = typeof llm.listModels === 'function'
+                ? await llm.listModels(provider.id, request.signal)
+                : [];
+              const models = [];
+              for (const model of Array.isArray(rawModels) ? rawModels : []) {
+                if (!model?.id) continue;
+                let reasoning;
+                if (typeof llm.resolveModelInfo === 'function') {
+                  try {
+                    const resolved = await llm.resolveModelInfo(provider.id, model.id, request.signal);
+                    if (resolved?.reasoning && Array.isArray(resolved.reasoning.efforts) && resolved.reasoning.efforts.length > 0) {
+                      reasoning = {
+                        efforts: resolved.reasoning.efforts.map((effort) => ({
+                          id: effort.id,
+                          name: effort.name || effort.id,
+                          ...(effort.description !== undefined ? { description: effort.description } : {}),
+                        })),
+                        ...(resolved.reasoning.defaultEffort !== undefined ? { defaultEffort: resolved.reasoning.defaultEffort } : {}),
+                      };
+                    }
+                  } catch {
+                    // Best-effort reasoning discovery; omit reasoning if unsupported or unavailable.
+                  }
+                }
+                models.push({
+                  id: model.id,
+                  name: model.name || model.id,
+                  ...(model.description !== undefined ? { description: model.description } : {}),
+                  ...(reasoning !== undefined ? { reasoning } : {}),
+                });
+              }
+              if (models.length > 0) {
+                groups.push({
+                  id: provider.id,
+                  name: provider.name || provider.id,
+                  models,
+                });
+              }
+            } catch {
+              // Skip providers that fail to list without failing the remaining groups.
+            }
+          }
+          return jsonNoStore({ ok: true, value: { groups } });
+        },
+      }), 'antigravity: /api/dsh-antigravity/models route');
 
       return undefined;
     });

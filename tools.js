@@ -207,7 +207,16 @@ const WRITE_DESCRIPTION = `Create or write a text file, making parent directorie
 
 const EDIT_DESCRIPTION = `Replace a single continuous block of literal text in a file. Target must match exactly, including whitespace. All matches are replaced; use a longer Target to make a match unique. An empty Replacement deletes the matched text.`;
 
-const RUN_COMMAND_DESCRIPTION = `Run a command in a fresh shell in the session working directory. Working directory and environment changes do not persist between calls. After WaitMsBeforeAsync a command that is still running continues as a background job, with a completion notice. Use the returned job ID with job_output or job_kill if needed.`;
+const RUN_COMMAND_DESCRIPTION = `Run a command in a fresh shell in the session working directory. Working directory and environment changes do not persist between calls. After waitMs (default 10000 ms, range 500-10000) a command that is still running continues as a background job, with a completion notice. Use the returned job ID with job_output or job_kill if needed.`;
+
+function deriveCommandSummary(command, summary) {
+  if (typeof summary === 'string' && summary.trim()) return summary.trim();
+  const first = String(command ?? '')
+    .split(/\r?\n/u)
+    .map((line) => line.replace(/\s+/gu, ' ').trim())
+    .find(Boolean) ?? '';
+  return first.length > 80 ? `${first.slice(0, 79)}…` : first;
+}
 
 function sandboxNote(info) {
   if (info?.runnerFailed) return `[sandbox: the runner failed under ${info.mode} mode; the command did not run]`;
@@ -225,24 +234,27 @@ function commandOutput(stdout, stderr, spillPaths, lossy) {
 const liveJob = (view) => view.status === 'running' || view.status === 'stopping';
 
 async function runCommand(ctx, args, exec, policy, createUserMessage) {
-  if (!args.CommandLine.trim() || !args.toolSummary.trim()) throw new Error('CommandLine and toolSummary must not be blank');
-  const waitMs = Math.max(500, Math.min(10000, readInteger(args.WaitMsBeforeAsync, 'WaitMsBeforeAsync', 10000, 0)));
-  const noticeSeconds = readInteger(args.NotificationTimeoutSeconds, 'NotificationTimeoutSeconds', undefined, 0);
-  if (noticeSeconds !== undefined && (args.IsDaemon || noticeSeconds > 2_147_483)) {
-    throw new Error('NotificationTimeoutSeconds must be within the supported timer range and omitted for daemon commands');
+  if (typeof args.command !== 'string' || !args.command.trim()) {
+    throw new Error('command must not be blank');
+  }
+  const label = deriveCommandSummary(args.command, args.summary);
+  const waitMs = Math.max(500, Math.min(10000, readInteger(args.waitMs, 'waitMs', 10000, 0)));
+  const noticeSeconds = readInteger(args.notificationTimeoutSeconds, 'notificationTimeoutSeconds', undefined, 0);
+  if (noticeSeconds !== undefined && (args.isDaemon || noticeSeconds > 2_147_483)) {
+    throw new Error('notificationTimeoutSeconds must be within the supported timer range and omitted for daemon commands');
   }
   const agent = exec.agent;
   const owner = agent?.id;
   const workdir = agent === undefined ? undefined : await ctx.workingDirectory.ensure(agent, exec.signal);
   const spec = ctx.shell.resolve({
-    command: args.CommandLine, workdir, timeoutMs: waitMs, onExpiry: 'none',
+    command: args.command, workdir, timeoutMs: waitMs, onExpiry: 'none',
     dshEnv: ctx.shellEnv.collect(exec), sandboxPolicy: policy,
   });
   const jobs = ctx.jobs;
   let process, settled, failure, done, notice;
   exec.signal.throwIfAborted();
   const id = jobs.start({
-    kind: 'run-command', label: args.toolSummary, owner,
+    kind: 'run-command', label, owner,
     toolCall: { callId: exec.callId, rootCallId: exec.rootCallId },
     output: ['stdout', 'stderr'].map((channel) => ({
       channel,
@@ -334,18 +346,19 @@ export async function apply(ctx) {
     ctx.tools.register(tool);
   }
 
-  const deliveries = new WeakMap();
+  const deliveries = new Map();
   function stageArtifact(artifact, path, exec) {
-    if ((!artifact?.UserFacing && !artifact?.RequestFeedback) || !exec.agent) return;
+    if ((!artifact?.UserFacing && !artifact?.RequestFeedback) || !exec.agent || !exec.callId) return;
     const session = exec.agent.session;
     const turn = ctx.agents.turnBoundaryOf(session);
     if (turn.openTurnStartSeq === null) return;
     const description = artifact.RequestFeedback ? `${artifact.Summary} (Feedback requested)` : artifact.Summary;
-    deliveries.set(exec, { session, turn: turn.lastTurn, files: [{ path, description }] });
+    deliveries.set(exec.callId, { session, turn: turn.lastTurn, files: [{ path, description }] });
   }
   ctx.on('tools/result', (exec, result) => {
-    const delivery = deliveries.get(exec);
-    deliveries.delete(exec);
+    if (!exec?.callId) return;
+    const delivery = deliveries.get(exec.callId);
+    deliveries.delete(exec.callId);
     if (!delivery || result.isError) return;
     delivery.session.append('deliverables/presented', {
       turn: delivery.turn, callId: exec.callId, files: delivery.files,
@@ -362,7 +375,11 @@ export async function apply(ctx) {
   };
 
   const checkpoints = new Map();
-  const readPaths = new WeakMap();
+  ctx.effect?.(() => () => {
+    deliveries.clear();
+    checkpoints.clear();
+  }, 'antigravity-tools: cleanup');
+
   register({
     name: 'read_file',
     description: READ_DESCRIPTION,
@@ -376,6 +393,7 @@ export async function apply(ctx) {
       schema: {
         type: 'object', additionalProperties: false,
         properties: {
+          path: { type: 'string', required: true },
           content: { type: 'string', required: true },
           truncated: { type: 'boolean', required: true },
           byteOffset: { type: 'integer' },
@@ -388,7 +406,7 @@ export async function apply(ctx) {
         if (value.image) blocks.push({ type: 'image', attachment: value.image });
         return blocks;
       },
-      presentationMeta: (_args, value) => ({ path: readPaths.get(value) }),
+      presentationMeta: (_args, value) => ({ path: value.path }),
     },
     isConcurrencySafe: () => true,
     async execute(args, exec) {
@@ -407,9 +425,8 @@ export async function apply(ctx) {
       const result = mediaType
         ? await readImage(ctx, target, mediaType, exec)
         : await readTextPage(ctx, target, info, args, exec.signal, checkpoints);
-      readPaths.set(result, target.displayPath);
       ctx.emit('fs/observed', target, { kind: 'present', version: info.version }, exec);
-      return result;
+      return { ...result, path: target.displayPath };
     },
     presentCall: (args) => ({ card: 'generic', title: `Read ${args.Path}`, kind: 'read', locations: [{ path: args.Path, ...(args.StartLine === undefined ? {} : { line: args.StartLine }) }] }),
   });
@@ -522,11 +539,11 @@ export async function apply(ctx) {
     name: 'run_command',
     description: RUN_COMMAND_DESCRIPTION,
     parameters: {
-      CommandLine: { type: 'string', required: true, description: 'The exact command line string to execute.' },
-      toolSummary: { type: 'string', required: true, description: "Brief 2-5 word noun phrase naming the command, capitalized like a sentence (e.g. 'Git status check')." },
-      WaitMsBeforeAsync: { type: 'integer', required: true, description: 'Milliseconds to wait before continuing in the background (500 to 10000).' },
-      IsDaemon: { type: 'boolean', description: 'True for support processes meant to run indefinitely, such as dev servers or watchers.' },
-      NotificationTimeoutSeconds: { type: 'integer', description: 'Notify if still running this many seconds after the initial wait. Omit for daemons.' },
+      command: { type: 'string', required: true, description: 'The exact command line string to execute.' },
+      summary: { type: 'string', description: "Optional brief 2-5 word summary of the command (e.g. 'Git status check'). Defaults to the first line of command." },
+      waitMs: { type: 'integer', description: 'Milliseconds to wait before continuing in the background (500 to 10000, default 10000).' },
+      isDaemon: { type: 'boolean', description: 'True for support processes meant to run indefinitely, such as dev servers or watchers.' },
+      notificationTimeoutSeconds: { type: 'integer', description: 'Notify if still running this many seconds after the initial wait. Omit for daemons.' },
     },
     output: {
       schema: {
@@ -555,7 +572,7 @@ export async function apply(ctx) {
       });
       return runCommand(ctx, args, exec, policy, createUserMessage);
     },
-    presentCall: (args) => ({ card: 'terminal', title: args.CommandLine, description: args.toolSummary }),
+    presentCall: (args) => ({ card: 'terminal', title: args.command, description: deriveCommandSummary(args.command, args.summary) }),
   });
 
   const stepItems = {

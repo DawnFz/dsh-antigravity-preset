@@ -123,6 +123,193 @@ function normalizeTriggerList(raw) {
     .map((item) => item.trim());
 }
 
+const MUTATING_SHELL_CMDS = new Set([
+  'rm', 'rmdir', 'mv', 'cp', 'mkdir', 'touch', 'tee', 'chmod', 'chown', 'ln', 'dd', 'truncate', 'patch', 'install',
+  'del', 'erase', 'rd', 'md', 'ren', 'rename', 'move', 'copy', 'xcopy', 'robocopy',
+  'set-content', 'add-content', 'clear-content', 'out-file', 'new-item', 'remove-item', 'move-item',
+  'copy-item', 'rename-item', 'tee-object', 'ni', 'ri', 'mi', 'cpi', 'rni', 'sc', 'ac',
+]);
+const MUTATING_GIT_SUBCMDS = new Set([
+  'add', 'commit', 'push', 'pull', 'fetch', 'merge', 'rebase', 'cherry-pick', 'reset',
+  'checkout', 'switch', 'restore', 'clean', 'revert', 'apply', 'am', 'rm', 'mv', 'init', 'clone',
+]);
+const MUTATING_PKG_SUBCMDS = new Set([
+  'install', 'i', 'add', 'remove', 'rm', 'uninstall', 'update', 'up', 'upgrade', 'publish',
+  'unpublish', 'version', 'link', 'unlink', 'ci', 'init',
+]);
+const SCRIPT_ENGINES = new Set(['node', 'nodejs', 'python', 'python3', 'py', 'deno', 'bun', 'ruby', 'perl']);
+const SHELL_WRAPPERS = new Set(['bash', 'sh', 'zsh', 'dash', 'pwsh', 'powershell', 'cmd']);
+
+function blankQuotedText(command) {
+  let out = '';
+  let quote = '';
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (quote) {
+      if (ch === '\\' && quote !== "'" && i + 1 < command.length) {
+        out += '  ';
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        if (quote === "'" && command[i + 1] === "'") {
+          out += '  ';
+          i += 1;
+          continue;
+        }
+        quote = '';
+        out += ' ';
+        continue;
+      }
+      out += ch === '\n' || ch === '\r' ? ch : ' ';
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+      out += ' ';
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function unquoteShellArg(token) {
+  if (!token || token.length < 2) return token;
+  const first = token[0];
+  const last = token[token.length - 1];
+  if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
+    return token.slice(1, -1).replace(/\\(["\\])/g, '$1').replace(/''/g, "'");
+  }
+  return token;
+}
+
+function normalizeCmdHead(blankedSegment) {
+  let s = blankedSegment.trimStart();
+  while (s.startsWith('(') || s.startsWith('&') || s.startsWith('. ')) {
+    s = s.replace(/^[(&.\s]+/, '');
+  }
+  while (true) {
+    const envMatch = /^[A-Za-z_][A-Za-z0-9_]*=\S+\s+/.exec(s);
+    if (envMatch) {
+      s = s.slice(envMatch[0].length);
+      continue;
+    }
+    const sudoMatch = /^(?:sudo|env|command|nohup)\s+/i.exec(s);
+    if (sudoMatch) {
+      s = s.slice(sudoMatch[0].length);
+      continue;
+    }
+    break;
+  }
+  return s.trim();
+}
+
+function detectGitMutation(tokens) {
+  let i = 1;
+  while (i < tokens.length) {
+    const t = tokens[i];
+    if (t === '-C' || t === '-c' || t === '--git-dir' || t === '--work-tree' || t === '--namespace') {
+      i += 2;
+      continue;
+    }
+    if (t.startsWith('-')) {
+      i += 1;
+      continue;
+    }
+    break;
+  }
+  const sub = tokens[i]?.toLowerCase();
+  if (!sub) return null;
+  if (MUTATING_GIT_SUBCMDS.has(sub)) return `mutating git subcommand (${sub})`;
+  const rest = tokens.slice(i + 1).map((t) => t.toLowerCase());
+  if (sub === 'stash' && ['push', 'pop', 'apply', 'drop', 'clear', 'save'].includes(rest[0])) {
+    return 'mutating git stash command';
+  }
+  if (sub === 'branch' && rest.some((t) => /^-(?:[dDmMcC]|-delete|-move|-copy)$/.test(t))) {
+    return 'mutating git branch command';
+  }
+  if (sub === 'tag' && rest.length > 0 && rest.some((t) => /^-[adsf]$/.test(t) || !t.startsWith('-'))) {
+    if (!rest.includes('-l') && !rest.includes('--list') && !rest.includes('-v') && !rest.includes('--verify')) {
+      return 'mutating git tag command';
+    }
+  }
+  if (sub === 'worktree' && ['add', 'remove', 'prune', 'move'].includes(rest[0])) {
+    return 'mutating git worktree command';
+  }
+  if (sub === 'config' && rest.some((t) => /^--(?:global|local|system|unset|unset-all|add|replace-all)$/.test(t))) {
+    return 'mutating git config command';
+  }
+  return null;
+}
+
+/**
+ * Heuristic detector for shell commands that likely mutate workspace files, VCS state,
+ * or packages. Used as a read-only defense layer during planning/reviewing/verifier turns.
+ * Not a formal OS sandbox.
+ * @param command - shell command string.
+ * @param depth - recursion depth for wrapped subshells.
+ * @returns short reason string if likely mutating, otherwise `null`.
+ */
+export function findShellMutationReason(command, depth = 0) {
+  if (typeof command !== 'string' || !command.trim() || depth > 2) return null;
+  const blanked = blankQuotedText(command);
+  const withoutSafeRedirects = blanked.replace(/(?:[12&*]?>>?\s*(?:&\s*[12]|\/dev\/null|\$null)\b)/gi, ' ');
+  if (/(?:^|[\s;|&])(?:[12&*]?>>?)\s*[^\s&|;]/u.test(withoutSafeRedirects)) {
+    return 'shell file redirection';
+  }
+
+  const sepRe = /(?:&&|\|\||[;\r\n|])+/g;
+  const ranges = [];
+  let cursor = 0;
+  let sepMatch;
+  while ((sepMatch = sepRe.exec(blanked)) !== null) {
+    ranges.push([cursor, sepMatch.index]);
+    cursor = sepMatch.index + sepMatch[0].length;
+  }
+  ranges.push([cursor, blanked.length]);
+
+  for (const [start, end] of ranges) {
+    const rawSeg = command.slice(start, end);
+    const blankSeg = blanked.slice(start, end);
+    const normalized = normalizeCmdHead(blankSeg);
+    if (!normalized) continue;
+
+    const tokens = normalized.split(/\s+/);
+    const rawHead = (tokens[0] ?? '').toLowerCase();
+    const cmdName = rawHead.replace(/\.exe$/i, '');
+
+    if (MUTATING_SHELL_CMDS.has(cmdName)) {
+      return `mutating shell command (${cmdName})`;
+    }
+    if ((cmdName === 'sed' || cmdName === 'perl') && /\s-i(?:\b|$|[a-zA-Z0-9.])/u.test(normalized)) {
+      return `in-place file edit (${cmdName} -i)`;
+    }
+    if (cmdName === 'git') {
+      const gitReason = detectGitMutation(tokens);
+      if (gitReason) return gitReason;
+    }
+    if ((cmdName === 'npm' || cmdName === 'pnpm' || cmdName === 'yarn') && tokens[1] && MUTATING_PKG_SUBCMDS.has(tokens[1].toLowerCase())) {
+      return `package manager mutation (${cmdName} ${tokens[1]})`;
+    }
+    if (cmdName === 'gh' && /^(?:pr\s+(?:create|merge|close|edit|comment)|issue\s+(?:create|close|edit|comment)|release\s+(?:create|delete|edit|upload)|repo\s+(?:create|delete|edit))/i.test(tokens.slice(1).join(' '))) {
+      return 'mutating gh CLI command';
+    }
+    if (SCRIPT_ENGINES.has(cmdName)) {
+      if (/\b(?:writeFileSync|writeFile|appendFileSync|appendFile|unlinkSync|rmSync|rmdirSync|mkdirSync|renameSync|copyFileSync|chmodSync|chownSync|truncateSync|createWriteStream)\s*\(|\bopen\s*\([^)]*,\s*['"][wa+x]/i.test(rawSeg)) {
+        return `scripted file write (${cmdName})`;
+      }
+    }
+    if (SHELL_WRAPPERS.has(cmdName)) {
+      const nestedMatch = /(?:^|\s)(?:-c|-lc|-command|\/c|\/k)\s+("(?:[^"\\]|\\.)*"|'(?:[^']|'')*')/i.exec(rawSeg);
+      if (nestedMatch) {
+        const innerReason = findShellMutationReason(unquoteShellArg(nestedMatch[1]), depth + 1);
+        if (innerReason) return innerReason;
+      }
+    }
+  }
+
+  return null;
+}
+
 /**
  * Create the initial un-enabled Orchestrator state snapshot.
  * @returns initial projection state object.
@@ -141,6 +328,7 @@ export function createInitialOrchestratorState() {
     lastTransition: null,
     mutatedThisTurn: false,
     reviewedThisTurn: false,
+    fastTrackThisTurn: false,
     activePlan: null,
     activeReplanTriggers: [],
     planCompacted: false,
@@ -161,6 +349,7 @@ export function foldOrchestratorEvent(state, event) {
       if (
         !state.mutatedThisTurn
         && !state.reviewedThisTurn
+        && !state.fastTrackThisTurn
         && state.activePlan === null
         && state.activeReplanTriggers.length === 0
         && !state.planCompacted
@@ -171,6 +360,7 @@ export function foldOrchestratorEvent(state, event) {
         ...state,
         mutatedThisTurn: false,
         reviewedThisTurn: false,
+        fastTrackThisTurn: false,
         activePlan: null,
         activeReplanTriggers: [],
         planCompacted: false,
@@ -209,6 +399,7 @@ export function foldOrchestratorEvent(state, event) {
           expectedRoute: null,
           mutatedThisTurn: false,
           reviewedThisTurn: false,
+          fastTrackThisTurn: false,
           activePlan: null,
           activeReplanTriggers: [],
           planCompacted: false,
@@ -252,6 +443,7 @@ export function foldOrchestratorEvent(state, event) {
         phase,
         expectedRoute,
         reviewedThisTurn: state.reviewedThisTurn || phase === 'reviewing',
+        fastTrackThisTurn: phase === 'executing' ? state.fastTrackThisTurn : false,
         activePlan: keepPlan ? state.activePlan : null,
         activeReplanTriggers: keepPlan ? state.activeReplanTriggers : [],
         planCompacted: keepPlan ? state.planCompacted : false,
@@ -280,6 +472,7 @@ export function foldOrchestratorEvent(state, event) {
         phase: to,
         handoffCount: state.handoffCount + 1,
         expectedRoute,
+        fastTrackThisTurn: to === 'executing' ? data.fastTrack === true : false,
         activePlan,
         activeReplanTriggers,
         planCompacted: false,
@@ -300,6 +493,7 @@ export function foldOrchestratorEvent(state, event) {
         phase: 'planning',
         handoffCount: state.handoffCount + 1,
         expectedRoute: state.planner,
+        fastTrackThisTurn: false,
         activePlan: null,
         activeReplanTriggers: [],
         planCompacted: false,
@@ -396,6 +590,7 @@ export function createOrchestratorProjection(zod) {
     lastTransition: transitionSchema.nullable(),
     mutatedThisTurn: zod.boolean(),
     reviewedThisTurn: zod.boolean(),
+    fastTrackThisTurn: zod.boolean(),
     activePlan: zod.string().nullable(),
     activeReplanTriggers: zod.array(zod.string()),
     planCompacted: zod.boolean(),
@@ -415,7 +610,7 @@ export function createOrchestratorProjection(zod) {
 
   return {
     key: ORCHESTRATOR_PROJECTION_KEY,
-    stateVersion: 2,
+    stateVersion: 3,
     stateSchema,
     init: createInitialOrchestratorState,
     apply: foldOrchestratorEvent,
@@ -450,11 +645,12 @@ export function createSwarmProjection(zod) {
     name: zod.string().min(1),
     sessionId: zod.string().nullable(),
     parent: zod.string().min(1),
+    role: zod.enum(['worker', 'verifier', 'monitor']),
     model: routeSchema.nullable(),
-    workspace: zod.enum(['inherit', 'share', 'branch']),
+    workspace: zod.enum(['inherit', 'worktree', 'share', 'branch']),
     worktreePath: zod.string().nullable(),
     worktreeBranch: zod.string().nullable(),
-    state: zod.enum(['working', 'waiting', 'stopped', 'killed']),
+    state: zod.enum(['working', 'waiting', 'paused', 'stopped', 'killed']),
     brief: zod.string(),
     updatedAt: zod.number(),
   }).strict();
@@ -491,7 +687,7 @@ export function createSwarmProjection(zod) {
 
   return {
     key: SWARM_PROJECTION_KEY,
-    stateVersion: 1,
+    stateVersion: 2,
     stateSchema: swarmStateSchema,
     init: () => ({
       enabled: false,
@@ -531,13 +727,16 @@ export function createSwarmProjection(zod) {
             name: memberName,
             sessionId: data.sessionId !== undefined ? (data.sessionId ?? null) : (prev?.sessionId ?? null),
             parent: typeof data.parent === 'string' && data.parent ? data.parent : (prev?.parent ?? 'coordinator'),
+            role: ['worker', 'verifier', 'monitor'].includes(data.role)
+              ? data.role
+              : (prev?.role ?? 'worker'),
             model: data.model !== undefined ? normalizeNullableRoute(data.model) : (prev?.model ?? null),
-            workspace: ['inherit', 'share', 'branch'].includes(data.workspace)
+            workspace: ['inherit', 'worktree', 'share', 'branch'].includes(data.workspace)
               ? data.workspace
               : (prev?.workspace ?? 'inherit'),
             worktreePath: data.worktreePath !== undefined ? (data.worktreePath ?? null) : (prev?.worktreePath ?? null),
             worktreeBranch: data.worktreeBranch !== undefined ? (data.worktreeBranch ?? null) : (prev?.worktreeBranch ?? null),
-            state: ['working', 'waiting', 'stopped', 'killed'].includes(data.state)
+            state: ['working', 'waiting', 'paused', 'stopped', 'killed'].includes(data.state)
               ? data.state
               : (prev?.state ?? 'waiting'),
             brief: data.brief !== undefined ? String(data.brief) : (prev?.brief ?? ''),
