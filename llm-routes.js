@@ -5,7 +5,11 @@
  */
 
 import { resolveHostModule } from './adapters.js';
-import { normalizeRoute } from './projections.js';
+import {
+  MAX_ORCHESTRATOR_COMPACT_TOKENS,
+  MIN_ORCHESTRATOR_COMPACT_TOKENS,
+  normalizeRoute,
+} from './projections.js';
 
 export const STORAGE_DOMAIN_NAME = 'antigravity_orchestration';
 export const DEFAULTS_TABLE = 'defaults';
@@ -33,6 +37,11 @@ export function createStorageDomainSpec(zod, { defineDomain, domainTable }) {
     executor: routeSchema.optional(),
     autoReview: zod.boolean().optional(),
     frictionThreshold: zod.number().int().min(1).max(10).optional(),
+    compactThresholdTokens: zod.number().int()
+      .min(MIN_ORCHESTRATOR_COMPACT_TOKENS)
+      .max(MAX_ORCHESTRATOR_COMPACT_TOKENS)
+      .nullable()
+      .optional(),
     defaultWorktree: zod.boolean().optional(),
     maxWorkers: zod.number().int().min(1).max(16).optional(),
     approvalPolicy: zod.enum(['delegate-root', 'auto-read', 'strict']).optional(),
@@ -128,6 +137,9 @@ export async function writeOrchestratorDefaults(domain, patch) {
   }
   if (patch.frictionThreshold !== undefined) {
     next.frictionThreshold = patch.frictionThreshold;
+  }
+  if (patch.compactThresholdTokens !== undefined) {
+    next.compactThresholdTokens = patch.compactThresholdTokens;
   }
   if (domain) {
     await domain.table(DEFAULTS_TABLE).put(ORCHESTRATOR_DEFAULTS_KEY, next);

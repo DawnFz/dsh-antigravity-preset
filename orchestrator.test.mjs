@@ -18,19 +18,24 @@ const storageMod = host('@deepseek-ai/dsh-storage');
 const storageJsonMod = host('@deepseek-ai/dsh-storage-json');
 const storageDomainMod = host('@deepseek-ai/dsh-storage-domain');
 const { CommandRuntime } = host('@deepseek-ai/dsh-commands');
-const { SystemPrompt, renderPrompt } = host('@deepseek-ai/dsh-system-prompt');
+const { SystemPrompt, renderContextSnapshot, renderPrompt } = host('@deepseek-ai/dsh-system-prompt');
 const { ToolsService, validateJsonSchemaValue } = host('@deepseek-ai/dsh-tools');
 const toolExecutorNativeMod = host('@deepseek-ai/dsh-tool-executor-native');
+const { BasicCompactionEngine } = host('@deepseek-ai/dsh-compaction-basic');
+const { createAssistantMessage, createSystemMessage, createUserMessage } = host('@deepseek-ai/dsh-llm');
 const { scopeChainOf, scopeTarget } = host('@deepseek-ai/dsh-scope');
 const { leakedServices } = host('@deepseek-ai/dsh-agent-preset-registry');
 const v4Format = host('@deepseek-ai/dsh-session-format-v3-to-v4');
 
 const adaptersMod = await import(pathToFileURL(join(packageDir, 'adapters.js')).href);
+const compactionMod = await import(pathToFileURL(join(packageDir, 'compaction.js')).href);
 const focusMod = await import(pathToFileURL(join(packageDir, 'focus.js')).href);
 const projectionsMod = await import(pathToFileURL(join(packageDir, 'projections.js')).href);
 const routesMod = await import(pathToFileURL(join(packageDir, 'llm-routes.js')).href);
 const orchestratorMod = await import(pathToFileURL(join(packageDir, 'orchestrator.js')).href);
 const hostIndexMod = await import(pathToFileURL(join(packageDir, 'index.js')).href);
+
+const { createAntigravityCompactionEngineClass } = compactionMod;
 
 const { resolveHostModule } = adaptersMod;
 
@@ -258,6 +263,7 @@ async function createOrchestratorHarness({ withHostIndex = false, storageDir, pe
       return {
         sections: assembly.sections ?? [],
         rendered: renderPrompt(assembly),
+        context: renderContextSnapshot(assembly),
       };
     } finally {
       toolSet.dispose();
@@ -468,6 +474,10 @@ test('4. /orchestrator commands and persistent defaults via storageDomain', asyn
     assert.equal((await h1.runCommand(agent, '/orchestrator set executor workbuddy/deepseek-v4.1-flash@low')).result.kind, 'success');
     assert.equal((await h1.runCommand(agent, '/orchestrator config auto-review off')).result.kind, 'success');
     assert.equal((await h1.runCommand(agent, '/orchestrator config friction 3')).result.kind, 'success');
+    assert.equal((await h1.runCommand(agent, '/orchestrator config compact 10k')).result.kind, 'error');
+    const compactSetRes = await h1.runCommand(agent, '/orchestrator config compact 250k');
+    assert.equal(compactSetRes.result.kind, 'success');
+    assert.match(compactSetRes.result.text, /250k \(250000 tokens\)/);
 
     const phaseRes = await h1.runCommand(agent, '/orchestrator phase executing');
     assert.equal(phaseRes.result.kind, 'success');
@@ -477,6 +487,7 @@ test('4. /orchestrator commands and persistent defaults via storageDomain', asyn
     assert.match(statusRes.result.text, /ON \(phase: executing\)/);
     assert.match(statusRes.result.text, /Auto-review after edits: off/);
     assert.match(statusRes.result.text, /Friction threshold: 3/);
+    assert.match(statusRes.result.text, /Auto-compact: 250k/);
 
     assert.equal((await h1.runCommand(agent, '/orchestrator off')).result.kind, 'success');
     const domain = h1.app.storageDomain.get(STORAGE_DOMAIN_NAME);
@@ -486,6 +497,7 @@ test('4. /orchestrator commands and persistent defaults via storageDomain', asyn
     assert.deepEqual(saved.executor, EXECUTOR_ROUTE);
     assert.equal(saved.autoReview, false);
     assert.equal(saved.frictionThreshold, 3);
+    assert.equal(saved.compactThresholdTokens, 250000);
   } finally {
     await h1.cleanup();
   }
@@ -498,6 +510,11 @@ test('4. /orchestrator commands and persistent defaults via storageDomain', asyn
     assert.equal(resumedOn.result.kind, 'success');
     assert.match(resumedOn.result.text, /Planner: workbuddy\/gemini-4-carbon@high/);
     assert.match(resumedOn.result.text, /Executor: workbuddy\/deepseek-v4\.1-flash@low/);
+    assert.match(resumedOn.result.text, /Auto-compact: 250k/);
+    const compactOff = await h2.runCommand(agent2, '/orchestrator config compact off');
+    assert.equal(compactOff.result.kind, 'success');
+    assert.equal(readOrchestratorDefaults(h2.app.storageDomain.get(STORAGE_DOMAIN_NAME)).compactThresholdTokens, null);
+    assert.match((await h2.runCommand(agent2, '/orchestrator status')).result.text, /Auto-compact: off/);
   } finally {
     await h2.cleanup();
   }
@@ -518,9 +535,11 @@ test('5 & 6. read-only hard guard in planning/reviewing and handoff to executor'
       toolSet.dispose();
     }
 
-    // Prompt section active in planning phase
-    const { rendered: planningPrompt } = await h.renderPromptSections(agent);
-    assert.match(planningPrompt, /<orchestrator_mode phase="planning"/);
+    // Prompt section stays static while runtime context carries phase state
+    const { rendered: planningPrompt, context: planningContext } = await h.renderPromptSections(agent);
+    assert.match(planningPrompt, /<orchestrator_mode>/);
+    assert.doesNotMatch(planningPrompt, /phase="/);
+    assert.match(planningContext, /<orchestrator_state phase="planning"/);
 
     // Read-only guard blocks write/edit during planning, allows read/run_command
     assert.equal((await h.dispatchPreExecute({ name: 'write_file', arguments: { Path: 'a.js' }, agent })).kind, 'deny');
@@ -528,7 +547,7 @@ test('5 & 6. read-only hard guard in planning/reviewing and handoff to executor'
     assert.equal((await h.dispatchPreExecute({ name: 'read_file', arguments: { Path: 'a.js' }, agent })).kind, 'allow');
     assert.equal((await h.dispatchPreExecute({ name: 'run_command', arguments: { CommandLine: 'git status' }, agent })).kind, 'allow');
 
-    // Handoff transitions to executing and selects executor model
+    // Handoff transitions to executing and selects executor model without drifting system prompt
     const handoff = await h.callOrchestratorTool(
       'orchestrator_handoff_to_executor',
       { plan: 'Update target.js', fast_track: true },
@@ -537,10 +556,16 @@ test('5 & 6. read-only hard guard in planning/reviewing and handoff to executor'
     assert.equal(handoff.phase, 'executing');
     assert.deepEqual(agent.model.current(), EXECUTOR_ROUTE);
     assert.equal((await h.dispatchPreExecute({ name: 'edit_file', arguments: { Path: 'a.js' }, agent })).kind, 'allow');
+    const { rendered: executingPrompt, context: executingContext } = await h.renderPromptSections(agent);
+    assert.equal(executingPrompt, planningPrompt, 'System prompt prefix must stay byte-identical on planning -> executing');
+    assert.match(executingContext, /<orchestrator_state phase="executing"/);
 
-    // Also verify reviewing phase blocks mutations
+    // Also verify reviewing phase blocks mutations and keeps system prompt byte-identical
     appendPluginRecord(session, ORCHESTRATOR_EVENTS.phase, { phase: 'reviewing', reason: 'test review' });
     assert.equal((await h.dispatchPreExecute({ name: 'write_file', arguments: { Path: 'a.js' }, agent })).kind, 'deny');
+    const { rendered: reviewingPrompt, context: reviewingContext } = await h.renderPromptSections(agent);
+    assert.equal(reviewingPrompt, planningPrompt, 'System prompt prefix must stay byte-identical on reviewing');
+    assert.match(reviewingContext, /<orchestrator_state phase="reviewing"/);
   } finally {
     await h.cleanup();
   }
@@ -1106,5 +1131,152 @@ test('14. client.js registers all 8 tool rows plus OrchestratorDock and Orchestr
     for (const cleanup of effectCleanups) cleanup();
     if (prevWindow === undefined) delete globalThis.window;
     else globalThis.window = prevWindow;
+  }
+});
+
+test('15. runtime context recovers verbatim activePlan only after compaction/summary and clears on replan/turn-start', async () => {
+  const h = await createOrchestratorHarness({ withHostIndex: true });
+  try {
+    const { session, agent } = await h.registerAgent('plan-recover-sess');
+    await h.runCommand(agent, '/orchestrator on workbuddy/gemini-4-carbon@high workbuddy/deepseek-v4.1-flash@low');
+
+    const detailedPlan = '1. Edit src/parser.js::parseToken\n2. Keep line cursors strict';
+    await h.callOrchestratorTool(
+      'orchestrator_handoff_to_executor',
+      {
+        plan: detailedPlan,
+        replan_triggers: ['parser signature changed', '2+ test failures'],
+      },
+      agent,
+    );
+
+    const beforeCompact = await h.renderPromptSections(agent);
+    assert.match(beforeCompact.context, /<orchestrator_state phase="executing"/);
+    assert.doesNotMatch(beforeCompact.context, /<active_plan>/, 'Must not duplicate plan text before compaction');
+
+    // Simulate a durable compaction checkpoint occurring mid-execution
+    session.append('compaction/summary', { compacted: true });
+    const afterCompactExec = await h.renderPromptSections(agent);
+    assert.equal(afterCompactExec.rendered, beforeCompact.rendered, 'System prompt prefix stays static after compaction');
+    assert.match(afterCompactExec.context, /<active_plan>/);
+    assert.ok(afterCompactExec.context.includes(detailedPlan));
+    assert.match(afterCompactExec.context, /Replan triggers:/);
+    assert.match(afterCompactExec.context, /- parser signature changed/);
+
+    // Auto-reviewing phase preserves the compacted plan verbatim
+    appendPluginRecord(session, ORCHESTRATOR_EVENTS.phase, { phase: 'reviewing', reason: 'post-edit review' });
+    const afterCompactReview = await h.renderPromptSections(agent);
+    assert.match(afterCompactReview.context, /<orchestrator_state phase="reviewing"/);
+    assert.ok(afterCompactReview.context.includes(detailedPlan));
+
+    // Replan hand-back clears activePlan; new turn/start also clears it
+    await h.runCommand(agent, '/orchestrator phase executing');
+    await h.callOrchestratorTool(
+      'orchestrator_request_replan',
+      { reason: 'Found v2 schema', summary: 'Paused before edits' },
+      agent,
+    );
+    const afterReplan = await h.renderPromptSections(agent);
+    assert.doesNotMatch(afterReplan.context, /<active_plan>/);
+
+    await h.callOrchestratorTool('orchestrator_handoff_to_executor', { plan: 'Retry v2' }, agent);
+    session.append('compaction/summary', { compacted: true });
+    assert.match((await h.renderPromptSections(agent)).context, /Retry v2/);
+    session.append('turn/start', { turn: 2 });
+    assert.doesNotMatch((await h.renderPromptSections(agent)).context, /<active_plan>/);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('16. AntigravityCompactionEngine applies Orchestrator soft threshold with fallback protection', async () => {
+  const h = await createOrchestratorHarness();
+  try {
+    let contextWindow = 1000000;
+    const seqTokens = new Map();
+    const compactApp = new Context();
+    compactApp.provide('sessions', h.app.sessions);
+    compactApp.provide('llm', {
+      resolveModelInfo: async () => ({
+        context: { contextWindow },
+        defaultMaxTokens: 8192,
+      }),
+    });
+    compactApp.provide('tokenMeter', {
+      measure: (sess) => {
+        const nodes = sess.surface.nodes.map((seq) => ({ seq, tokens: seqTokens.get(seq) ?? 50000 }));
+        const totalTokens = nodes.reduce((sum, item) => sum + item.tokens, 0);
+        return { totalTokens, nodes };
+      },
+    });
+
+    const AntigravityEngine = createAntigravityCompactionEngineClass(BasicCompactionEngine);
+    const engineFiber = await compactApp.plugin(AntigravityEngine, { auto: false });
+    const engine = engineFiber.ctx.get('compaction') ?? compactApp.get('compaction');
+    assert.ok(engine, 'Compaction engine service should mount');
+
+    const compactCalls = [];
+    const makeMsg = (text) => createUserMessage({
+      content: [{ type: 'text', text }],
+      source: { kind: 'user', form: 'message' },
+    });
+    engine.compactRegion = async (start, end, ag) => {
+      compactCalls.push({ start, end });
+      const shadowed = ag.session.surface.nodes.filter((seq) => seq >= start && seq <= end);
+      const ev = ag.session.append('user/message', makeMsg('compacted summary'), {
+        surfaceOp: { op: 'replace', startSeq: start, endSeq: end },
+        sourceEventSeqs: shadowed,
+      });
+      seqTokens.set(ev.seq, 10000);
+      ag.session.append('compaction/summary', { compacted: true });
+      return { shadowedSeqs: shadowed, shadowedRange: { start, end }, shadowedTokenCount: 250000 };
+    };
+
+    const seedMessages = async (id, sizes) => {
+      const { session, agent } = await h.registerAgent(id);
+      for (let i = 0; i < sizes.length; i += 1) {
+        const ev = session.append('user/message', makeMsg(`turn-${i}`), { surfaceOp: 'append' });
+        seqTokens.set(ev.seq, sizes[i]);
+      }
+      return { session, agent };
+    };
+
+    // (a) 1M window, 350k tokens with Orchestrator OFF -> does NOT trigger at 300k (native 80% = 800k)
+    const header = { config: { provider: 'workbuddy', model: 'gemini-4-carbon' } };
+    const signal = new AbortController().signal;
+    const caseA = await seedMessages('comp-off', Array(7).fill(50000));
+    assert.equal(await engine.compactPressure(caseA.agent, header, signal, false), null);
+    assert.equal(compactCalls.length, 0);
+
+    // (b) Turn Orchestrator ON (default 300k) -> 350k triggers soft compaction leaving ~45k tail (< 160k native retain)
+    await h.runCommand(caseA.agent, '/orchestrator on workbuddy/gemini-4-carbon@high workbuddy/deepseek-v4.1-flash@low');
+    const resB = await engine.compactPressure(caseA.agent, header, signal, false);
+    assert.ok(resB, 'Soft 300k threshold should trigger compaction on 1M window');
+    assert.equal(compactCalls.length, 1);
+    assert.equal(caseA.agent.session.surface.nodes.length, 2, 'Should compact 6 leading nodes and retain 1 tail node (50k >= 45k)');
+
+    // (c) /orchestrator config compact off -> disables custom 300k soft cap
+    const caseC = await seedMessages('comp-disabled', Array(7).fill(50000));
+    await h.runCommand(caseC.agent, '/orchestrator on workbuddy/gemini-4-carbon@high workbuddy/deepseek-v4.1-flash@low');
+    await h.runCommand(caseC.agent, '/orchestrator config compact off');
+    assert.equal(await engine.compactPressure(caseC.agent, header, signal, false), null);
+
+    // (d) Small 128k context window uses native 80% (~102.4k) instead of 300k
+    contextWindow = 128000;
+    const caseD = await seedMessages('comp-small-win', Array(6).fill(20000)); // 120k >= 102.4k
+    await h.runCommand(caseD.agent, '/orchestrator on workbuddy/gemini-4-carbon@high workbuddy/deepseek-v4.1-flash@low');
+    await h.runCommand(caseD.agent, '/orchestrator config compact 300k');
+    const resD = await engine.compactPressure(caseD.agent, header, signal, false);
+    assert.ok(resD, '128k model should still compact under its smaller native threshold');
+
+    // (e) Model switch (requireBelowThreshold=true) with uncompactable 320k single tail node below native 800k falls back cleanly instead of throwing
+    contextWindow = 1000000;
+    const caseE = await seedMessages('comp-fallback', [320000]);
+    await h.runCommand(caseE.agent, '/orchestrator on workbuddy/gemini-4-carbon@high workbuddy/deepseek-v4.1-flash@low');
+    await assert.doesNotReject(() => engine.compactPressure(caseE.agent, header, signal, true));
+
+    await engineFiber.dispose();
+  } finally {
+    await h.cleanup();
   }
 });

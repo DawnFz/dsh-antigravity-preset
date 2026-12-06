@@ -15,6 +15,7 @@
 
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
+import { readOrchestratorStateFromSession } from './projections.js';
 
 /** Cordis plugin name. */
 export const name = 'compaction-antigravity';
@@ -147,7 +148,9 @@ export function replaceTrailingCompactionInstruction(messages, instruction = ANT
 
 /**
  * Derive a subclass of `BasicCompactionEngine` that overrides `summarize()` to
- * swap in the Antigravity compaction prompt and unwrap `<summary>`.
+ * swap in the Antigravity compaction prompt and unwrap `<summary>`, and
+ * overrides `compactPressure()` to apply Orchestrator's configurable soft
+ * auto-compaction threshold when active.
  */
 export function createAntigravityCompactionEngineClass(BasicCompactionEngine) {
   if (typeof BasicCompactionEngine !== 'function') {
@@ -155,6 +158,75 @@ export function createAntigravityCompactionEngineClass(BasicCompactionEngine) {
   }
 
   return class AntigravityCompactionEngine extends BasicCompactionEngine {
+    async compactPressure(agent, header, signal, requireBelowThreshold) {
+      if (agent?.session?.header?.origin === 'subagent') {
+        return super.compactPressure(agent, header, signal, requireBelowThreshold);
+      }
+
+      const orchState = readOrchestratorStateFromSession(agent?.session);
+      const softThreshold = orchState?.enabled === true ? orchState.compactThresholdTokens : null;
+      const target = header?.config;
+      if (typeof softThreshold !== 'number' || softThreshold <= 0 || !target?.provider || !target?.model) {
+        return super.compactPressure(agent, header, signal, requireBelowThreshold);
+      }
+
+      const info = await this.ctx.llm.resolveModelInfo(target.provider, target.model, signal);
+      const contextWindow = info?.context?.contextWindow;
+      if (!Number.isInteger(contextWindow) || contextWindow <= 0) {
+        return super.compactPressure(agent, header, signal, requireBelowThreshold);
+      }
+
+      const baseConfig = this.config;
+      const baseOverride = Array.isArray(baseConfig.modelPolicies)
+        ? baseConfig.modelPolicies.find((policy) => policy.provider === target.provider && policy.model === target.model)
+        : undefined;
+      const baseRatio = baseOverride?.thresholdRatio ?? baseConfig.thresholdRatio ?? 0.8;
+      if (softThreshold >= Math.floor(contextWindow * baseRatio)) {
+        return super.compactPressure(agent, header, signal, requireBelowThreshold);
+      }
+
+      const softRatio = Math.max(0.01, Math.min(baseRatio, (softThreshold + 0.1) / contextWindow));
+      const softRetainTokens = Math.max(
+        4096,
+        Math.min(48000, Math.floor(softThreshold * 0.15), softThreshold - 4096),
+      );
+      const softPolicies = Array.isArray(baseConfig.modelPolicies)
+        ? baseConfig.modelPolicies.map((policy) => {
+          const policyCopy = {
+            ...policy,
+            thresholdRatio: softRatio,
+            retainTokens: softRetainTokens,
+          };
+          delete policyCopy.retainRatio;
+          return policyCopy;
+        })
+        : [];
+      const softConfig = {
+        ...baseConfig,
+        thresholdRatio: softRatio,
+        retainTokens: softRetainTokens,
+        modelPolicies: softPolicies,
+      };
+      delete softConfig.retainRatio;
+
+      const self = Object.create(this, {
+        config: {
+          value: softConfig,
+          enumerable: true,
+          configurable: true,
+        },
+      });
+
+      try {
+        return await super.compactPressure.call(self, agent, header, signal, requireBelowThreshold);
+      } catch (error) {
+        if (requireBelowThreshold && !signal?.aborted) {
+          return super.compactPressure(agent, header, signal, true);
+        }
+        throw error;
+      }
+    }
+
     async summarize(input, agent, signal) {
       const origLlm = this.ctx.llm;
       const proxyLlm = Object.create(origLlm, {

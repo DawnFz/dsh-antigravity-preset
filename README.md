@@ -2,7 +2,7 @@
 
 > 语言切换：[简体中文](./README.md) · [English](./README.en.md)
 
-为 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 打造的 **Google Antigravity 智能体模式插件**（当前版本 `v0.8.3`）。
+为 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 打造的 **Google Antigravity 智能体模式插件**（当前版本 `v0.8.4`）。
 
 本插件将 Antigravity 的原生行为提示词、底层工具接口、9 段式上下文压缩以及可按需启用的**双模型编排（Orchestrator）**与**原生无 Sidecar 多智能体协作（Swarm）**整合进 DSH，同时完整保留 DSH 原生的沙箱权限、文件策略、作业管理与 JSONL V4 会话持久化体系。
 
@@ -11,11 +11,11 @@
 ## 核心特性
 
 - **原味 Antigravity 行为规范与底层工具**：精简代码阅读、单轮并行工具调用、克制规划与诚实汇报，注册 `read_file`、`write_file`、`edit_file`、`run_command`、`update_steps`、`update_focus` 共 6 个核心工具，并在会话轨迹中以本地化标题与图标展示。
-- **双模型编排闭环（Orchestrator）**：可选开启 `Planner`（规划/审查只读模型）↔ `Executor`（编码执行模型）协作流，具备只读硬护栏、显式/自动摩擦退回、变更后自动复核以及持久化的默认模型配置。
-- **原生无外置服务 Swarm**：直接复用 DSH 内置 `ctx.subagents` 与会话投影实现多智能体并发协作，支持 `@mention` / `@all` / `@coordinator` 看板消息唤醒、可选 Git Worktree 隔离（`.agents/worktrees/<worker>`）以及细粒度审批桥接。
+- **双模型编排闭环（Orchestrator）**：可选开启 `Planner`（规划/审查只读模型）↔ `Executor`（编码执行模型）协作流，具备只读硬护栏、显式/自动摩擦退回、变更后自动复核、静态系统前缀（动态状态改走尾部 `runtime-context` 增量追加以保护前缀 KV 缓存）、可配置 `300k` 软自动压缩（含压缩后 `activePlan` 原文无损恢复）与持久化默认配置。
+- **原生无外置服务 Swarm**：直接复用 DSH 内置 `ctx.subagents` 与会话投影实现多智能体并发协作，采用角色无关静态系统提示词避免子智能体状态切换击穿前缀 KV 缓存，支持 `@mention` / `@all` / `@coordinator` 看板消息唤醒、可选 Git Worktree 隔离（`.agents/worktrees/<worker>`）以及细粒度审批桥接。
 - **独立 `/` 菜单分组与原生桌面 UI**：输入 `/` 时在独立的 `Antigravity` 分类下呈现带图标、大写名称与中英文说明的 `Orchestrator` / `Swarm` 入口；输入栏上方提供状态栏（运行中禁用操作防止误触），右侧栏提供 `Swarm` 面板（非对齐折叠消息板、倒序扁平列表、可缩放/拖拽且带流动圆点与呼吸光效的关系图）。
 - **关闭态零开销**：未执行 `/orchestrator on` 或 `/swarm on` 时，不对模型侧注入任何额外工具与系统提示词，也不会拦截常规工具/回合钩子。
-- **9 段式续写压缩 & Workflow 技能**：独立 `compaction-antigravity` 引擎（保留 `Files Already Read` 与 `Code Map`）及适配 DSH 的 `workflow-orchestration` 技能。
+- **9 段式续写压缩 & Workflow 技能**：独立 `compaction-antigravity` 引擎（保留 `Files Already Read` 与 `Code Map`，并与 Orchestrator 软阈值/原文方案恢复联动）及适配 DSH 的 `workflow-orchestration` 技能。
 
 ---
 
@@ -101,23 +101,26 @@ flowchart LR
 
 ## 双模型编排（Orchestrator）
 
-开启方式：`/orchestrator on <planner> <executor>`（若只传一个路由，默认保留当前会话模型作为 Planner）。
+开启方式：`/orchestrator on <planner> <executor>`（若只传一个路由，默认保留当前会话模型作为 Planner）。启用后系统提示词段（`antigravity:orchestrator`）全程保持 100% 静态不变，阶段与路由变更仅通过 `ctx.systemPrompt.context`（`<orchestrator_state>`）在对话尾部增量追加，避免跨阶段切换击穿历史前缀 KV 缓存。
 
-### 命令参考
+### 命令参考与使用方式
 
-| 命令 | 作用 |
-| --- | --- |
-| `/orchestrator status` | 查看当前阶段、Planner/Executor 路由、自动审查与交接统计 |
-| `/orchestrator models` | 列出当前已登录/可用的 `provider/model` 路由及启用示例 |
-| `/orchestrator on [<planner>] <executor>` | 启用双模型编排（缺省参数时尝试自动加载已保存的默认配置） |
-| `/orchestrator off` | 停用双模型编排并解除阶段限制 |
-| `/orchestrator set planner\|executor <route>` | 更新并持久化默认 Planner 或 Executor 路由 |
-| `/orchestrator config auto-review on\|off` | 开启/关闭写操作后自动进入 `reviewing` 复核阶段 |
-| `/orchestrator config friction <1-10>` | 设置连续失败触发自动退回规划的阈值 |
-| `/orchestrator phase planning\|executing` | 手动切换当前阶段与对应模型路由 |
+| 命令 | 使用方式示例 | 用途说明 |
+| --- | --- | --- |
+| `/orchestrator status` | `/orchestrator status` | 查看当前阶段（`off`/`planning`/`executing`/`reviewing`）、Planner/Executor 路由、自动审查、摩擦阈值、自动压缩阈值与本会话交接次数 |
+| `/orchestrator models` | `/orchestrator models` | 列出当前已登录/可用的 `provider/model` 路由，并给出可直接复制的启用示例 |
+| `/orchestrator on [<planner>] <executor>` | `/orchestrator on workbuddy/gemini-4-carbon@high workbuddy/deepseek-v4.1-flash@low`<br>`/orchestrator on workbuddy/deepseek-v4.1-flash@low`<br>`/orchestrator on` | 启用双模型编排：传双参数分别绑定规划与执行模型；传单参数保留当前模型作为 Planner；省略参数时自动加载已保存的默认配置 |
+| `/orchestrator off` | `/orchestrator off` | 停用当前会话的双模型编排，解除规划/复核阶段只读限制并保持当前模型 |
+| `/orchestrator set planner\|executor <route>` | `/orchestrator set planner deepseek-official/deepseek-reasoner`<br>`/orchestrator set executor workbuddy/deepseek-v4.1-flash@low` | 更新并持久化默认 Planner 或 Executor 模型路由至 `storageDomain`；若当前正处于该角色阶段会立即热切换 |
+| `/orchestrator config auto-review on\|off` | `/orchestrator config auto-review off` | 开启或关闭执行阶段改动文件后的自动只读复核（`reviewing`），配置持久化，默认 `on` |
+| `/orchestrator config friction <1-10>` | `/orchestrator config friction 3` | 设置连续工具失败多少次后自动退回 Planner 重规划（范围 `1`–`10`），配置持久化，默认 `2` |
+| `/orchestrator config compact <tokens\|off>` | `/orchestrator config compact 300k`<br>`/orchestrator config compact 250000`<br>`/orchestrator config compact off` | 设置 Orchestrator 软自动压缩阈值（`64k`–`2000k`，默认 `300k`，支持 `k`/`m` 后缀）；设 `off` 则恢复按模型窗口 80% 触发。用于在超长上下文下控制跨模型切换冷启动成本，并在压缩后无损保留当前执行计划 |
+| `/orchestrator phase planning\|executing` | `/orchestrator phase executing` | 手动强制切换当前工作阶段，并同步切换对应的 Planner（只读）或 Executor（可写）模型路由 |
 
-### 闭环机制与 Dock 交互
+### 闭环机制、缓存保护与 Dock 交互
 
+- **静态系统前缀 + 尾部上下文**：`antigravity:orchestrator` 段保持静态常量，动态 `<orchestrator_state>` 挂载在 `ctx.systemPrompt.context`，在 `planning` → `executing` → `reviewing` → `planning` 往返时最大程度保留各模型的 KV 前缀缓存。
+- **300K 软压缩与原计划防丢**：超过 `compactThresholdTokens` 时按约 `15%`（上限 `48k`）收紧保留尾触发压缩；一旦执行或复核期发生 `compaction/summary`，自动在 `<orchestrator_state>` 中补回原版 `<active_plan>` 与 `Replan triggers`，直到退回重规划或进入下一用户回合再清理。
 - **只读硬护栏**：处于 `planning` 或 `reviewing` 阶段时，`tools/pre-execute` 拦截所有文件写入工具以及含破坏/写入命令的 shell 调用。
 - **自动摩擦退回**：执行阶段连续工具失败达到阈值、命令返回非零退出码或同一文件编辑频次过高（`HOT_FILE_EDIT_THRESHOLD = 4`）时，通过 `tools/post-execute` 自动退回 `planning` 并通知模型重规划。
 - **自动审查与复位**：执行阶段产生变更并在回合结束时，自动切换至 Planner 模型运行一次只读 `reviewing` 复核，随后复位回 `planning` 等待下次交接。
@@ -127,21 +130,21 @@ flowchart LR
 
 ## 原生 Swarm 多智能体协作
 
-开启方式：`/swarm on [标题]`，完全运行于当前 DSH 进程内部。
+开启方式：`/swarm on [标题]`，完全运行于当前 DSH 进程内部。系统提示词段（`antigravity:swarm`）采用与角色和实时人数完全解耦的静态常量协议，确保子智能体 `working`/`waiting`/`killed` 状态变化、消息板发帖或 `fork` 派生不会改写任何成员的前缀 KV 缓存。
 
-### 命令参考
+### 命令参考与使用方式
 
-| 命令 | 作用 |
-| --- | --- |
-| `/swarm status` | 查看集群状态、Worktree/审批配置与成员花名册 |
-| `/swarm on [title]` | 启用原生 Swarm 并可选设置看板标题 |
-| `/swarm off` | 停止全部活跃成员、清理关联 Git Worktree 并关闭 Swarm |
-| `/swarm title <title>` | 更新集群显示标题 |
-| `/swarm config worktree on\|off` | 切换是否默认启用 Git Worktree 隔离（默认 `off`） |
-| `/swarm config max-workers <1-16>` | 设置最大同时在役成员数（不含 `killed`，上限 `16`） |
-| `/swarm config approval delegate-root\|auto-read\|strict` | 设置子智能体需要审批的工具处置策略 |
-| `/swarm board [limit]` | 查看最近发言记录（投影上限保留最近 `120` 条） |
-| `/swarm kill <name\|all>` | 终止单个成员或全部活跃成员 |
+| 命令 | 使用方式示例 | 用途说明 |
+| --- | --- | --- |
+| `/swarm status` | `/swarm status` | 查看集群开关、标题、`worktree`/`max-workers`/`approval` 配置、活跃成员数与完整成员花名册 |
+| `/swarm on [title]` | `/swarm on 遥测修复集群`<br>`/swarm on` | 在当前根会话启用原生 Swarm（可选传入面板显示标题），向模型开放 `swarm` 与 `swarm_post` 工具 |
+| `/swarm off` | `/swarm off` | 终止并标记全部活跃成员为 `killed`，清理关联 Git Worktree，并关闭 Swarm 协作模式 |
+| `/swarm title <title>` | `/swarm title Auth 模块重构` | 动态更新 Swarm Dock 条与右侧栏面板顶部显示标题 |
+| `/swarm config worktree on\|off` | `/swarm config worktree on` | 设置新建成员的默认工作区隔离方式（`off` 为共享根目录 `inherit`，`on` 为创建隔离工作树 `share`），配置持久化 |
+| `/swarm config max-workers <1-16>` | `/swarm config max-workers 6` | 设置同时在役（非 `killed`）成员上限（`1`–`16`，默认 `8`），配置持久化 |
+| `/swarm config approval delegate-root\|auto-read\|strict` | `/swarm config approval auto-read` | 设置子智能体工具审批策略（`delegate-root` 委派至根审批、`auto-read` 自动放行只读工具、`strict` 严格把关），配置持久化 |
+| `/swarm board [limit]` | `/swarm board 20`<br>`/swarm board` | 查看最近 `N` 条消息板发言记录（范围 `1`–`50`，默认 `12`；投影最多保留最近 `120` 条） |
+| `/swarm kill <name\|all>` | `/swarm kill worker-1`<br>`/swarm kill all` | 单独终止指定子智能体或一次性终止所有活跃成员并回收其 worktree，不影响根会话继续工作 |
 
 ### 工作区隔离与审批策略
 
@@ -161,20 +164,28 @@ flowchart LR
 
 ## 上下文压缩与工作流技能
 
-- **9 段式续写压缩（`compaction.js`）**：在隔离分组中继承 `BasicCompactionEngine`，完整保留 DSH Token 计价、检查点锁与 `/compact`，并将压缩摘要模板替换为 9 段式结构：`Task Overview` → `Done` → `Files Already Read` → `Code Map` → `Key Findings` → `Errors & Fixes` → `Active Context` → `Next Steps` → `Commitments & Constraints`。
+- **9 段式续写压缩（`compaction.js`）**：在隔离分组中继承 `BasicCompactionEngine`，完整保留 DSH Token 计价、检查点锁与 `/compact`，并将压缩摘要模板替换为 9 段式结构：`Task Overview` → `Done` → `Files Already Read` → `Code Map` → `Key Findings` → `Errors & Fixes` → `Active Context` → `Next Steps` → `Commitments & Constraints`。同时支持读取同会话的 Orchestrator 配置，在开启 Orchestrator 时启用可配置的 `300k` 软自动压缩阈值与温和保留尾策略。
 - **`workflow-orchestration` 技能**：位于 `skills/workflow-orchestration/SKILL.md`，通过 `customSkillDirs` 挂入本预设作用域，指导模型使用 DSH 原生 JavaScript `workflow` 工具进行扇出、管道与聚合编排。
 
 ---
 
 ## 安装指南
 
-### 方式一：通过插件目录安装（推荐）
+### 方式一：通过 npm / 插件市场安装（推荐）
+
+```powershell
+dsh plugin add dsh-antigravity-preset
+```
+
+或在 DSH 客户端左侧 **插件市场** 搜索 `dsh-antigravity-preset` 一键安装（支持在「插件」页检测 npm 新版本与一键更新）。
+
+### 方式二：通过源码目录安装
 
 1. 克隆本仓库或解压发布的安装包至本地任意目录（确保目录根下直接包含 `package.json`）：
    ```powershell
    git clone https://github.com/DawnFz/dsh-antigravity-preset.git
    ```
-2. 在 DeepSeek Harness 客户端打开 **插件** → 选择「添加插件」并指向上述目录（如需直接体验本地开发，也可安装桌面 profile 目录链接）。
+2. 在 DeepSeek Harness 客户端打开 **插件** → 选择「添加插件」并指向上述目录。
 3. **重启 DSH Desktop** 让 Host 路由与投影注册生效。
 4. 在新会话右上角/输入框模式菜单切换至 **「Antigravity 模式」**。
 
@@ -196,36 +207,36 @@ dsh-antigravity-preset/
 ├── focus.js                           # update_focus 工具与 V4 忽略记录投影
 ├── projections.js                     # Orchestrator & Swarm 会话投影及命令总线
 ├── llm-routes.js                      # 路由规格解析、模型目录枚举与持久化 Defaults
-├── orchestrator.js                    # 双模型规划/执行/审查编排与护栏插件
+├── orchestrator.js                    # 双模型规划/执行/审查编排、状态上下文与护栏插件
 ├── swarm.js                           # 原生无 Sidecar Swarm 核心与 @mention 调度
 ├── swarm-worktree.js                  # .agents/worktrees/<worker> 隔离管理与路径校验
 ├── swarm-approval.js                  # Worker approval/request 审批桥接器
-├── compaction.js                      # 继承 BasicCompactionEngine 的 9 段式压缩引擎
+├── compaction.js                      # 继承 BasicCompactionEngine 的 9 段式压缩与软阈值控制
 ├── prompt-text.js / sections.js       # 移植系统提示词与按段注入组装
 ├── locale/                            # 插件标题与精简说明本地化 (`en.json`, `zh.json`)
 ├── skills/workflow-orchestration/     # DSH 原生 workflow 编排技能文档 (`SKILL.md`)
 ├── tools.test.mjs                     # 基础工具、分页、PowerShell 作业与客户端行测试 (15 项)
-├── orchestrator.test.mjs              # Orchestrator 状态机、护栏、持久化与路由测试 (13 项)
-├── swarm.test.mjs                     # Swarm 看板、Worktree、审批与 UI 测试 (10 项)
-├── icon.svg / LICENSE / README*.md / CHANGELOG.md
+├── orchestrator.test.mjs              # Orchestrator 状态机、缓存稳定、软压缩与路由测试 (15 项)
+├── swarm.test.mjs                     # Swarm 看板、Worktree、审批、缓存稳定与 UI 测试 (11 项)
+└── icon.svg / LICENSE / README*.md / CHANGELOG.md / screenshots.json
 ```
 
 ---
 
 ## 开发与测试
 
-全套共 **38 项自动化测试**（依赖 DSH 运行时宿主模块解析）：
+全套共 **41 项自动化测试**（依赖 DSH 运行时宿主模块解析）：
 
 ```powershell
 # 1. JS 语法与清单校验
 Get-ChildItem *.js | ForEach-Object { node --check $_.FullName }
 node -e "JSON.parse(require('fs').readFileSync('package.json', 'utf8'))"
 
-# 2. 运行全部 38 项单元测试 (Windows 需使用 DSH 内置 Electron Node 运行时)
+# 2. 运行全部 41 项单元测试 (Windows 需使用 DSH 内置 Electron Node 运行时)
 $env:ELECTRON_RUN_AS_NODE = "1"
 $env:DSH_INSTALL_DIR = "D:\DeepSeek Harness\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh"
 $env:AG_PRESET_TEST_DIR = (Get-Location).Path
-& "D:\DeepSeek Harness\DeepSeek Harness.exe" --test tools.test.mjs orchestrator.test.mjs swarm.test.mjs
+& "D:\DeepSeek Harness\DeepSeek Harness.exe" --test tools.test.mjs orchestrator.test.mjs swarm.test.mjs | Out-String
 ```
 
 ---

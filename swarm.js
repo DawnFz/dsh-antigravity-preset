@@ -128,38 +128,11 @@ function buildWorkerPrompt({ workerName, parentName, brief, workspace, cwd, swar
   ].join('\n');
 }
 
-function buildSwarmPolicySection({ state, role, memberName }) {
-  const titleAttr = state.title ? ` title="${state.title.replace(/"/g, "'")}"` : '';
-  const workers = Object.values(state.members);
-  const rosterLines = workers.length === 0
-    ? ['  (no workers spawned yet)']
-    : workers.map((m) => `  - @${m.name} [${m.state}] parent=@${m.parent} model=${formatRoute(m.model)} workspace=${m.workspace}${m.worktreeBranch ? ` (${m.worktreeBranch})` : ''}`);
-
-  const recentPosts = state.posts.slice(-5);
-  const postLines = recentPosts.length === 0
-    ? ['  (board is empty)']
-    : recentPosts.map((p) => `  - [${p.kind}] @${p.from}${p.to.length ? ` -> ${p.to.map((t) => `@${t}`).join(', ')}` : ''}: ${clipText(p.body, 110)}`);
-
-  const roleGuidance = role === 'coordinator'
-    ? [
-      `- You are the Swarm Coordinator (@coordinator). Default workspace is ${state.defaultWorktree ? 'share (git worktree)' : 'inherit (shared directory)'}; set \`workspace: "share"\` only when parallel edits touch overlapping files.`,
-      '- Use `swarm` (`status`, `models`, `add`, `model`, `kill`, `title`) and `swarm_post` (`@worker` / `@all`) to coordinate.',
-      '- Do NOT kill a worker that used a git worktree (`share`/`branch`) until its work is reviewed/landed.',
-    ]
-    : [
-      `- You are worker @${memberName}. Focus strictly on your brief and report back via \`swarm_post\` with \`@coordinator\` or your parent.`,
-      '- You may add helper workers via `swarm` (`action: "add"`) and only `kill` or re-`model` helpers you added.',
-    ];
-
-  return `<swarm_mode role="${role}" name="${memberName}"${titleAttr}>
-Native Antigravity Swarm is active (approval policy: ${state.approvalPolicy}, max workers: ${state.maxWorkers}).
-${roleGuidance.join('\n')}
-Roster:
-${rosterLines.join('\n')}
-Recent board posts:
-${postLines.join('\n')}
+const STATIC_SWARM_POLICY = `<swarm_mode>
+Native Antigravity Swarm is active in this session. Coordinate via \`swarm\` and \`swarm_post\`; dynamic roster state is intentionally omitted from system instructions to preserve prompt prefix caching.
+- Coordinator (@coordinator): inspect live members, available models, and worktree/approval settings via \`swarm(action="status")\` or \`swarm(action="models")\`; spawn workers via \`swarm(action="add")\` (set \`workspace: "share"\` only when parallel edits touch overlapping files); send follow-ups via \`swarm_post\`; never \`kill\` a worktree worker (\`share\`/\`branch\`) before reviewing and landing its changes.
+- Workers: follow the identity, workspace boundary, and brief delivered in your initial prompt and subsequent \`swarm_post\` messages; report findings, blockers, or completion via \`swarm_post\` addressing \`@coordinator\` or your parent; end your turn cleanly after reporting or asking instead of polling \`swarm status\`; only \`kill\` or re-\`model\` helper workers you added.
 </swarm_mode>`;
-}
 
 function formatSwarmStatus(state, savedDefaults) {
   const active = state.enabled ? activeMembers(state) : [];
@@ -382,23 +355,12 @@ export async function apply(ctx) {
     worktreeRepos.clear();
   }, 'antigravity-swarm: lifecycle');
 
-  // ── System Prompt Section (0 tokens when OFF) ───────────────────────────────
+  // ── System Prompt Section (0 tokens when OFF, 100% static when ON) ───────────
   ctx.systemPrompt.section({
     name: 'antigravity:swarm',
-    order: (ctx.systemPrompt.getSectionOrder?.('TEAM_POLICY') ?? 540) + 10,
+    order: (ctx.systemPrompt.getSectionOrder?.('TEAM_POLICY') ?? 600) + 10,
     interpolate: false,
-    text: ({ agent }) => {
-      const root = resolveRoot(agent);
-      if (!root?.session) return '';
-      const state = readState(root.session);
-      if (!state.enabled) return '';
-      const { isCoordinator, callerName } = callerIdentity(agent, root, state);
-      return buildSwarmPolicySection({
-        state,
-        role: isCoordinator ? 'coordinator' : 'worker',
-        memberName: callerName || 'worker',
-      });
-    },
+    text: ({ agent }) => (isSwarmActive(agent) ? STATIC_SWARM_POLICY : ''),
   });
 
   // ── Conditional Swarm Tools (0 tools admitted when OFF) ─────────────────────

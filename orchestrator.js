@@ -27,6 +27,8 @@ import {
   writeOrchestratorDefaults,
 } from './llm-routes.js';
 import {
+  MAX_ORCHESTRATOR_COMPACT_TOKENS,
+  MIN_ORCHESTRATOR_COMPACT_TOKENS,
   ORCHESTRATOR_EVENTS,
   createOrchestratorProjection,
   formatRoute,
@@ -58,56 +60,90 @@ const HOT_FILE_EDIT_THRESHOLD = 4;
 
 const COMMAND_USAGE = [
   'Usage:',
-  '  /orchestrator status                         Show current phase and routes',
+  '  /orchestrator status                         Show current phase, routes, and settings',
   '  /orchestrator models                         List available provider/model routes',
-  '  /orchestrator on <planner> <executor>        Enable dual-model orchestration',
-  '  /orchestrator on <executor>                  Keep current model as Planner',
+  '  /orchestrator on [<planner>] <executor>      Enable dual-model orchestration',
   '  /orchestrator off                            Disable orchestration',
   '  /orchestrator set planner|executor <route>   Update & save default route',
   '  /orchestrator config auto-review on|off      Toggle post-edit auto-review',
   '  /orchestrator config friction <1-10>         Set consecutive failure threshold',
+  '  /orchestrator config compact <tokens|off>    Set auto-compact threshold (default 300k)',
   '  /orchestrator phase planning|executing       Manually switch active phase',
 ].join('\n');
+
+const STATIC_ORCHESTRATOR_POLICY = `<orchestrator_mode>
+Dual-model Orchestrator is active for this session. Always follow the active phase, assigned model role, and constraints shown in the latest <orchestrator_state> runtime context.
+- In \`planning\` phase (Planner role, READ-ONLY): file mutation tools (\`write_file\`, \`edit_file\`) are blocked. Explore the minimum needed context, eliminate ambiguity, and produce a concrete plan. Use \`orchestrator_handoff_to_executor\` with \`fast_track: true\` for trivial 1-2 step edits, or specify exact files, symbols, ordered edits, verification commands, and \`replan_triggers\` for larger work. Pure questions requiring no edits can be answered directly without handing off.
+- In \`executing\` phase (Executor role): implement the planner's plan step by step, follow existing repo conventions, and verify edits with relevant tests or checks. Do NOT improvise past major unexpected findings, missing assumptions, 2+ consecutive failures, or unchosen design trade-offs; call \`orchestrator_request_replan\` with a concise \`reason\` and \`summary\` so the Planner can revise the plan.
+- In \`reviewing\` phase (Planner role, READ-ONLY): verify that all planned edits, edge cases, and checks are genuinely complete and accurate. Present a concise final reply when verified, or call \`orchestrator_handoff_to_executor\` with targeted fixes if work remains.
+</orchestrator_mode>`;
 
 function isRootAgent(agent) {
   return agent !== undefined && agent.session?.header?.origin !== 'subagent';
 }
 
-function buildPhasePrompt(state) {
+function parseCompactThreshold(raw) {
+  const text = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (!text) {
+    throw new Error(`Invalid compact threshold. Use <${MIN_ORCHESTRATOR_COMPACT_TOKENS}-${MAX_ORCHESTRATOR_COMPACT_TOKENS}> (e.g. 300k) or off.`);
+  }
+  if (text === 'off' || text === 'none' || text === '0' || text === 'disable' || text === 'disabled') {
+    return null;
+  }
+  const match = /^(\d+(?:\.\d+)?)\s*([km])?$/.exec(text);
+  if (!match) {
+    throw new Error(`Invalid compact threshold "${raw}". Expected e.g. 300k, 250000, 1m, or off.`);
+  }
+  const num = Number(match[1]);
+  const unit = match[2];
+  const multiplier = unit === 'm' ? 1000000 : unit === 'k' ? 1000 : 1;
+  const value = Math.round(num * multiplier);
+  if (!Number.isInteger(value) || value < MIN_ORCHESTRATOR_COMPACT_TOKENS || value > MAX_ORCHESTRATOR_COMPACT_TOKENS) {
+    throw new Error(
+      `Compact threshold must be between ${MIN_ORCHESTRATOR_COMPACT_TOKENS} (64k) and ${MAX_ORCHESTRATOR_COMPACT_TOKENS} (2000k), or off.`,
+    );
+  }
+  return value;
+}
+
+function formatCompactThreshold(tokens) {
+  if (tokens === null) return 'off';
+  if (!Number.isInteger(tokens)) return String(tokens);
+  return tokens % 1000 === 0 ? `${tokens / 1000}k` : String(tokens);
+}
+
+function buildOrchestratorRuntimeContext(state) {
   const plannerLabel = formatRoute(state.planner);
   const executorLabel = formatRoute(state.executor);
-  const header = `<orchestrator_mode phase="${state.phase}" planner="${plannerLabel}" executor="${executorLabel}">`;
+  let directive = '';
 
   if (state.phase === 'planning') {
-    return `${header}
-You are the Orchestrator Planner (${plannerLabel}). Your job is to explore the minimum needed context, eliminate ambiguity, and produce a concrete plan before any code changes happen.
-- This phase is READ-ONLY: file mutation tools (\`write_file\`, \`edit_file\`) are blocked until you hand off.
-- For trivial 1-2 step tasks, call \`orchestrator_handoff_to_executor\` immediately with \`fast_track: true\` and concise instructions.
-- For non-trivial tasks, specify the exact files, symbols, ordered edits, verification commands, and \`replan_triggers\` (when the executor must hand back).
-- Pure questions requiring no edits can be answered directly without handing off.
-- When ready to implement, call \`orchestrator_handoff_to_executor\`; the executor (${executorLabel}) will take over on the very next step.
-</orchestrator_mode>`;
+    directive = `Active role: Planner (${plannerLabel}). READ-ONLY planning mode — inspect minimum needed context and call orchestrator_handoff_to_executor (target executor: ${executorLabel}) when ready to implement.`;
+  } else if (state.phase === 'executing') {
+    directive = `Active role: Executor (${executorLabel}). Carry out the plan from Planner (${plannerLabel}); call orchestrator_request_replan if assumptions fail or execution hits friction.`;
+  } else if (state.phase === 'reviewing') {
+    directive = `Active role: Reviewer / Planner (${plannerLabel}). READ-ONLY review mode — verify completed changes and checks; reply to the user when verified or call orchestrator_handoff_to_executor (${executorLabel}) if fixes remain.`;
+  } else {
+    return '';
   }
 
-  if (state.phase === 'executing') {
-    return `${header}
-You are the Executor (${executorLabel}) carrying out the planner's plan.
-- Execute the plan step by step, follow existing repo conventions, and verify edits with relevant tests or checks.
-- Do NOT improvise past major unexpected findings, missing assumptions, 2+ consecutive failures, or unchosen design trade-offs.
-- If a replan trigger fires or execution hits friction, call \`orchestrator_request_replan\` with a concise \`reason\` and \`summary\` so the planner (${plannerLabel}) can revise the plan.
-</orchestrator_mode>`;
+  const lines = [
+    `<orchestrator_state phase="${state.phase}" planner="${plannerLabel}" executor="${executorLabel}">`,
+    directive,
+  ];
+  if (
+    state.planCompacted === true
+    && typeof state.activePlan === 'string'
+    && state.activePlan.trim() !== ''
+    && (state.phase === 'executing' || state.phase === 'reviewing')
+  ) {
+    lines.push(`<active_plan>\n${state.activePlan}\n</active_plan>`);
+    if (Array.isArray(state.activeReplanTriggers) && state.activeReplanTriggers.length > 0) {
+      lines.push(`Replan triggers:\n${state.activeReplanTriggers.map((item) => `- ${item}`).join('\n')}`);
+    }
   }
-
-  if (state.phase === 'reviewing') {
-    return `${header}
-You are the Orchestrator Planner (${plannerLabel}) reviewing the executor's completed changes.
-- Verify that all planned edits, edge cases, and test checks are genuinely complete and accurate (this phase is READ-ONLY).
-- If everything is verified, present your concise final reply to the user.
-- If fixes or missing steps remain, call \`orchestrator_handoff_to_executor\` with targeted corrective instructions for the executor (${executorLabel}).
-</orchestrator_mode>`;
-  }
-
-  return '';
+  lines.push('</orchestrator_state>');
+  return lines.join('\n');
 }
 
 function tokenizeArgs(rawInput) {
@@ -168,6 +204,11 @@ function formatStatusReport(state, savedDefaults) {
   const frictionThreshold = state.enabled
     ? state.frictionThreshold
     : (savedDefaults.frictionThreshold ?? state.frictionThreshold);
+  const compactThresholdTokens = state.enabled
+    ? state.compactThresholdTokens
+    : (savedDefaults.compactThresholdTokens !== undefined
+      ? savedDefaults.compactThresholdTokens
+      : state.compactThresholdTokens);
 
   const headerLine = state.enabled
     ? `Orchestrator: ON (phase: ${state.phase}) | Planner: ${formatRoute(planner)} | Executor: ${formatRoute(executor)}`
@@ -175,7 +216,7 @@ function formatStatusReport(state, savedDefaults) {
 
   return [
     headerLine,
-    `Auto-review after edits: ${autoReview ? 'on' : 'off'} | Friction threshold: ${frictionThreshold} | Session handoffs: ${state.handoffCount}`,
+    `Auto-review after edits: ${autoReview ? 'on' : 'off'} | Friction threshold: ${frictionThreshold} | Auto-compact: ${formatCompactThreshold(compactThresholdTokens)} | Session handoffs: ${state.handoffCount}`,
     ...(state.lastTransition ? [`Last transition: ${state.lastTransition.from} -> ${state.lastTransition.to} (${state.lastTransition.kind}: ${state.lastTransition.reason || 'n/a'})`] : []),
     '',
     COMMAND_USAGE,
@@ -253,13 +294,23 @@ export async function apply(ctx) {
     ctx.tools.register(tool, options);
   }
 
-  // ── System Prompt Section ───────────────────────────────────────────────────
+  // ── System Prompt Section (100% static when ON) & Dynamic Runtime Context ───
   ctx.systemPrompt.section({
     name: 'antigravity:orchestrator',
     order: (ctx.systemPrompt.getSectionOrder?.('PLAN_POLICY') ?? 500) + 10,
     interpolate: false,
-    text: ({ agent }) => (isActiveRoot(agent) ? buildPhasePrompt(readState(agent.session)) : ''),
+    text: ({ agent }) => (isActiveRoot(agent) ? STATIC_ORCHESTRATOR_POLICY : ''),
   });
+
+  if (typeof ctx.systemPrompt.context === 'function') {
+    ctx.systemPrompt.context({
+      name: 'antigravity:orchestrator-state',
+      order: (ctx.systemPrompt.getContextOrder?.('APPROVAL_POLICY') ?? 115) + 10,
+      interpolate: false,
+      required: true,
+      text: ({ agent }) => (isActiveRoot(agent) ? buildOrchestratorRuntimeContext(readState(agent.session)) : ''),
+    });
+  }
 
   // ── Conditional Handoff Tools (0 token cost when Orchestrator is OFF) ───────
   const handoffOutput = {
@@ -312,11 +363,16 @@ export async function apply(ctx) {
       if (!plan) throw new Error('orchestrator_handoff_to_executor requires a non-empty `plan`');
       if (!state.executor) throw new Error('Orchestrator executor route is not configured');
 
+      const replanTriggers = Array.isArray(args.replan_triggers)
+        ? args.replan_triggers.filter((item) => typeof item === 'string' && item.trim() !== '').map((item) => item.trim())
+        : [];
       resetTracker(exec.agent.session);
       recordEvent(exec.agent.session, ORCHESTRATOR_EVENTS.handoff, {
         from: state.phase,
         to: 'executing',
         reason: args.fast_track ? 'fast-track handoff' : 'plan ready',
+        plan,
+        replanTriggers,
       });
       exec.agent.model.select(state.executor);
       return { ok: true, phase: 'executing', route: formatRoute(state.executor) };
@@ -668,6 +724,11 @@ export async function apply(ctx) {
           const frictionThreshold = state.enabled
             ? state.frictionThreshold
             : (saved.frictionThreshold ?? state.frictionThreshold);
+          const compactThresholdTokens = state.enabled
+            ? state.compactThresholdTokens
+            : (saved.compactThresholdTokens !== undefined
+              ? saved.compactThresholdTokens
+              : state.compactThresholdTokens);
 
           if (plannerSpec !== undefined || executorSpec !== undefined) {
             await writeOrchestratorDefaults(domain, { planner, executor });
@@ -680,6 +741,7 @@ export async function apply(ctx) {
             executor,
             autoReview,
             frictionThreshold,
+            compactThresholdTokens,
             expectedRoute: planner,
           });
           agent.model.select(planner);
@@ -694,7 +756,7 @@ export async function apply(ctx) {
               `Orchestrator enabled (phase: planning) | Planner: ${formatRoute(planner)} | Executor: ${formatRoute(executor)}`,
               `- Planner: ${formatRoute(planner)}`,
               `- Executor: ${formatRoute(executor)}`,
-              `- Auto-review after edits: ${autoReview ? 'on' : 'off'} | Friction threshold: ${frictionThreshold}`,
+              `- Auto-review after edits: ${autoReview ? 'on' : 'off'} | Friction threshold: ${frictionThreshold} | Auto-compact: ${formatCompactThreshold(compactThresholdTokens)}`,
               ...(identicalNote ? [identicalNote] : []),
             ].join('\n'),
           };
@@ -747,7 +809,27 @@ export async function apply(ctx) {
             if (state.enabled) recordEvent(agent.session, ORCHESTRATOR_EVENTS.config, { frictionThreshold: n });
             return { kind: 'success', text: `Orchestrator friction threshold set to ${n}.` };
           }
-          return { kind: 'error', text: 'Usage: /orchestrator config auto-review on|off or /orchestrator config friction <1-10>' };
+          if (key === 'compact') {
+            let parsed;
+            try {
+              parsed = parseCompactThreshold(tokens[2]);
+            } catch (error) {
+              return { kind: 'error', text: error instanceof Error ? error.message : String(error) };
+            }
+            await writeOrchestratorDefaults(domain, { compactThresholdTokens: parsed });
+            if (state.enabled) recordEvent(agent.session, ORCHESTRATOR_EVENTS.config, { compactThresholdTokens: parsed });
+            const display = formatCompactThreshold(parsed);
+            return {
+              kind: 'success',
+              text: parsed === null
+                ? 'Orchestrator auto-compact override disabled (using native model window threshold).'
+                : `Orchestrator auto-compact threshold set to ${display} (${parsed} tokens).`,
+            };
+          }
+          return {
+            kind: 'error',
+            text: 'Usage: /orchestrator config auto-review on|off | friction <1-10> | compact <tokens|off>',
+          };
         }
 
         if (sub === 'phase') {

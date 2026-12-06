@@ -10,6 +10,10 @@
 export const ORCHESTRATOR_PROJECTION_KEY = 'antigravityOrchestrator';
 export const SWARM_PROJECTION_KEY = 'antigravitySwarm';
 
+export const DEFAULT_ORCHESTRATOR_COMPACT_TOKENS = 300000;
+export const MIN_ORCHESTRATOR_COMPACT_TOKENS = 64000;
+export const MAX_ORCHESTRATOR_COMPACT_TOKENS = 2000000;
+
 export const SWARM_MAX_POSTS = 120;
 export const SWARM_MAX_APPROVALS = 40;
 
@@ -100,6 +104,264 @@ export function formatRoute(route) {
     : `${route.provider}/${route.model}`;
 }
 
+function normalizeCompactThresholdValue(raw, fallback) {
+  if (raw === null) return null;
+  if (
+    Number.isInteger(raw)
+    && raw >= MIN_ORCHESTRATOR_COMPACT_TOKENS
+    && raw <= MAX_ORCHESTRATOR_COMPACT_TOKENS
+  ) {
+    return raw;
+  }
+  return fallback;
+}
+
+function normalizeTriggerList(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((item) => typeof item === 'string' && item.trim() !== '')
+    .map((item) => item.trim());
+}
+
+/**
+ * Create the initial un-enabled Orchestrator state snapshot.
+ * @returns initial projection state object.
+ */
+export function createInitialOrchestratorState() {
+  return {
+    enabled: false,
+    phase: 'off',
+    planner: null,
+    executor: null,
+    autoReview: true,
+    frictionThreshold: 2,
+    compactThresholdTokens: DEFAULT_ORCHESTRATOR_COMPACT_TOKENS,
+    handoffCount: 0,
+    expectedRoute: null,
+    lastTransition: null,
+    mutatedThisTurn: false,
+    reviewedThisTurn: false,
+    activePlan: null,
+    activeReplanTriggers: [],
+    planCompacted: false,
+  };
+}
+
+/**
+ * Fold one session event into an Orchestrator projection state.
+ * Shared by the DSH projection definition and synchronous cross-realm readers
+ * such as `compaction.js`.
+ * @param state - previous state snapshot.
+ * @param event - session event `{ type, data }`.
+ * @returns next state snapshot.
+ */
+export function foldOrchestratorEvent(state, event) {
+  switch (event?.type) {
+    case 'turn/start':
+      if (
+        !state.mutatedThisTurn
+        && !state.reviewedThisTurn
+        && state.activePlan === null
+        && state.activeReplanTriggers.length === 0
+        && !state.planCompacted
+      ) {
+        return state;
+      }
+      return {
+        ...state,
+        mutatedThisTurn: false,
+        reviewedThisTurn: false,
+        activePlan: null,
+        activeReplanTriggers: [],
+        planCompacted: false,
+      };
+
+    case 'compaction/summary':
+      if (state.activePlan !== null && (state.phase === 'executing' || state.phase === 'reviewing') && !state.planCompacted) {
+        return {
+          ...state,
+          planCompacted: true,
+        };
+      }
+      return state;
+
+    case ORCHESTRATOR_EVENTS.config: {
+      const data = event.data ?? {};
+      const enabled = data.enabled ?? state.enabled;
+      const planner = data.planner !== undefined ? normalizeNullableRoute(data.planner) : state.planner;
+      const executor = data.executor !== undefined ? normalizeNullableRoute(data.executor) : state.executor;
+      const autoReview = data.autoReview ?? state.autoReview;
+      const frictionThreshold = data.frictionThreshold ?? state.frictionThreshold;
+      const compactThresholdTokens = data.compactThresholdTokens !== undefined
+        ? normalizeCompactThresholdValue(data.compactThresholdTokens, state.compactThresholdTokens)
+        : state.compactThresholdTokens;
+
+      if (!enabled) {
+        return {
+          ...state,
+          enabled: false,
+          phase: 'off',
+          planner,
+          executor,
+          autoReview,
+          frictionThreshold,
+          compactThresholdTokens,
+          expectedRoute: null,
+          mutatedThisTurn: false,
+          reviewedThisTurn: false,
+          activePlan: null,
+          activeReplanTriggers: [],
+          planCompacted: false,
+          lastTransition: state.enabled
+            ? { kind: 'config', reason: 'disabled', from: state.phase, to: 'off' }
+            : state.lastTransition,
+        };
+      }
+
+      const phase = state.phase === 'off' ? 'planning' : state.phase;
+      const expectedRoute = data.expectedRoute !== undefined
+        ? normalizeNullableRoute(data.expectedRoute)
+        : (phase === 'executing' ? executor : planner);
+      const lastTransition = !state.enabled
+        ? { kind: 'config', reason: 'enabled', from: 'off', to: phase }
+        : state.lastTransition;
+
+      return {
+        ...state,
+        enabled: true,
+        phase,
+        planner,
+        executor,
+        autoReview,
+        frictionThreshold,
+        compactThresholdTokens,
+        expectedRoute,
+        lastTransition,
+      };
+    }
+
+    case ORCHESTRATOR_EVENTS.phase: {
+      const data = event.data ?? {};
+      const phase = data.phase ?? state.phase;
+      const expectedRoute = data.expectedRoute !== undefined
+        ? normalizeNullableRoute(data.expectedRoute)
+        : (phase === 'executing' ? state.executor : phase === 'off' ? null : state.planner);
+      const keepPlan = phase === 'executing' || phase === 'reviewing';
+      return {
+        ...state,
+        phase,
+        expectedRoute,
+        reviewedThisTurn: state.reviewedThisTurn || phase === 'reviewing',
+        activePlan: keepPlan ? state.activePlan : null,
+        activeReplanTriggers: keepPlan ? state.activeReplanTriggers : [],
+        planCompacted: keepPlan ? state.planCompacted : false,
+        lastTransition: data.reason !== undefined
+          ? { kind: 'phase', reason: String(data.reason), from: state.phase, to: phase }
+          : state.lastTransition,
+      };
+    }
+
+    case ORCHESTRATOR_EVENTS.handoff: {
+      const data = event.data ?? {};
+      const to = data.to;
+      const from = data.from ?? state.phase;
+      const expectedRoute = to === 'executing' ? state.executor : state.planner;
+      let activePlan = null;
+      let activeReplanTriggers = [];
+      if (to === 'executing') {
+        const nextPlan = typeof data.plan === 'string' && data.plan.trim() ? data.plan.trim() : null;
+        activePlan = nextPlan ?? state.activePlan;
+        activeReplanTriggers = data.replanTriggers !== undefined
+          ? normalizeTriggerList(data.replanTriggers)
+          : (nextPlan ? [] : state.activeReplanTriggers);
+      }
+      return {
+        ...state,
+        phase: to,
+        handoffCount: state.handoffCount + 1,
+        expectedRoute,
+        activePlan,
+        activeReplanTriggers,
+        planCompacted: false,
+        lastTransition: {
+          kind: 'handoff',
+          reason: typeof data.reason === 'string' ? data.reason : '',
+          from,
+          to,
+        },
+      };
+    }
+
+    case ORCHESTRATOR_EVENTS.friction: {
+      const data = event.data ?? {};
+      const reason = typeof data.reason === 'string' && data.reason ? data.reason : 'execution friction';
+      return {
+        ...state,
+        phase: 'planning',
+        handoffCount: state.handoffCount + 1,
+        expectedRoute: state.planner,
+        activePlan: null,
+        activeReplanTriggers: [],
+        planCompacted: false,
+        lastTransition: {
+          kind: 'friction',
+          reason,
+          from: state.phase,
+          to: 'planning',
+        },
+      };
+    }
+
+    case ORCHESTRATOR_EVENTS.mutated:
+      return state.mutatedThisTurn ? state : { ...state, mutatedThisTurn: true };
+
+    default:
+      return state;
+  }
+}
+
+const sessionOrchestratorCache = new WeakMap();
+
+/**
+ * Read Orchestrator state synchronously from a DSH `Session` without Cordis
+ * projection-handle coupling (used by `compaction.js` inside isolated groups).
+ * Results are memoized per `(session, events.length, lastSeq)` and folded
+ * incrementally when new events append.
+ * @param session - DSH session instance exposing `snapshotEvents()`.
+ * @returns folded Orchestrator state snapshot.
+ */
+export function readOrchestratorStateFromSession(session) {
+  const events = typeof session?.snapshotEvents === 'function'
+    ? session.snapshotEvents()
+    : (Array.isArray(session?.events) ? session.events : null);
+  if (!Array.isArray(events)) {
+    return createInitialOrchestratorState();
+  }
+  const len = events.length;
+  const lastSeq = len > 0 ? events[len - 1]?.seq : undefined;
+  const cached = sessionOrchestratorCache.get(session);
+  if (cached && cached.length === len && cached.lastSeq === lastSeq) {
+    return cached.state;
+  }
+
+  let startIndex = 0;
+  let state = createInitialOrchestratorState();
+  if (
+    cached
+    && len > cached.length
+    && (cached.length === 0 || events[cached.length - 1]?.seq === cached.lastSeq)
+  ) {
+    startIndex = cached.length;
+    state = cached.state;
+  }
+
+  for (let i = startIndex; i < len; i += 1) {
+    state = foldOrchestratorEvent(state, events[i]);
+  }
+  sessionOrchestratorCache.set(session, { length: len, lastSeq, state });
+  return state;
+}
+
 /**
  * Build the `antigravityOrchestrator` session projection definition using host `zod`.
  * @param zod - `z` exported by host `zod`.
@@ -116,6 +378,10 @@ export function createOrchestratorProjection(zod) {
   }).strict();
 
   const phaseSchema = zod.enum(['off', 'planning', 'executing', 'reviewing']);
+  const compactThresholdSchema = zod.number().int()
+    .min(MIN_ORCHESTRATOR_COMPACT_TOKENS)
+    .max(MAX_ORCHESTRATOR_COMPACT_TOKENS)
+    .nullable();
 
   const stateSchema = zod.object({
     enabled: zod.boolean(),
@@ -124,11 +390,15 @@ export function createOrchestratorProjection(zod) {
     executor: routeSchema.nullable(),
     autoReview: zod.boolean(),
     frictionThreshold: zod.number().int().min(1),
+    compactThresholdTokens: compactThresholdSchema,
     handoffCount: zod.number().int().nonnegative(),
     expectedRoute: routeSchema.nullable(),
     lastTransition: transitionSchema.nullable(),
     mutatedThisTurn: zod.boolean(),
     reviewedThisTurn: zod.boolean(),
+    activePlan: zod.string().nullable(),
+    activeReplanTriggers: zod.array(zod.string()),
+    planCompacted: zod.boolean(),
   }).strict();
 
   const wireViewSchema = zod.object({
@@ -138,144 +408,17 @@ export function createOrchestratorProjection(zod) {
     executor: routeSchema.nullable(),
     autoReview: zod.boolean(),
     frictionThreshold: zod.number().int().min(1),
+    compactThresholdTokens: compactThresholdSchema,
     handoffCount: zod.number().int().nonnegative(),
     lastTransition: transitionSchema.nullable(),
   }).strict();
 
   return {
     key: ORCHESTRATOR_PROJECTION_KEY,
-    stateVersion: 1,
+    stateVersion: 2,
     stateSchema,
-    init: () => ({
-      enabled: false,
-      phase: 'off',
-      planner: null,
-      executor: null,
-      autoReview: true,
-      frictionThreshold: 2,
-      handoffCount: 0,
-      expectedRoute: null,
-      lastTransition: null,
-      mutatedThisTurn: false,
-      reviewedThisTurn: false,
-    }),
-    apply: (state, event) => {
-      switch (event.type) {
-        case 'turn/start':
-          if (!state.mutatedThisTurn && !state.reviewedThisTurn) return state;
-          return {
-            ...state,
-            mutatedThisTurn: false,
-            reviewedThisTurn: false,
-          };
-
-        case ORCHESTRATOR_EVENTS.config: {
-          const data = event.data ?? {};
-          const enabled = data.enabled ?? state.enabled;
-          const planner = data.planner !== undefined ? normalizeNullableRoute(data.planner) : state.planner;
-          const executor = data.executor !== undefined ? normalizeNullableRoute(data.executor) : state.executor;
-          const autoReview = data.autoReview ?? state.autoReview;
-          const frictionThreshold = data.frictionThreshold ?? state.frictionThreshold;
-
-          if (!enabled) {
-            return {
-              ...state,
-              enabled: false,
-              phase: 'off',
-              planner,
-              executor,
-              autoReview,
-              frictionThreshold,
-              expectedRoute: null,
-              mutatedThisTurn: false,
-              reviewedThisTurn: false,
-              lastTransition: state.enabled
-                ? { kind: 'config', reason: 'disabled', from: state.phase, to: 'off' }
-                : state.lastTransition,
-            };
-          }
-
-          const phase = state.phase === 'off' ? 'planning' : state.phase;
-          const expectedRoute = data.expectedRoute !== undefined
-            ? normalizeNullableRoute(data.expectedRoute)
-            : (phase === 'executing' ? executor : planner);
-          const lastTransition = !state.enabled
-            ? { kind: 'config', reason: 'enabled', from: 'off', to: phase }
-            : state.lastTransition;
-
-          return {
-            ...state,
-            enabled: true,
-            phase,
-            planner,
-            executor,
-            autoReview,
-            frictionThreshold,
-            expectedRoute,
-            lastTransition,
-          };
-        }
-
-        case ORCHESTRATOR_EVENTS.phase: {
-          const data = event.data ?? {};
-          const phase = data.phase ?? state.phase;
-          const expectedRoute = data.expectedRoute !== undefined
-            ? normalizeNullableRoute(data.expectedRoute)
-            : (phase === 'executing' ? state.executor : phase === 'off' ? null : state.planner);
-          return {
-            ...state,
-            phase,
-            expectedRoute,
-            reviewedThisTurn: state.reviewedThisTurn || phase === 'reviewing',
-            lastTransition: data.reason !== undefined
-              ? { kind: 'phase', reason: String(data.reason), from: state.phase, to: phase }
-              : state.lastTransition,
-          };
-        }
-
-        case ORCHESTRATOR_EVENTS.handoff: {
-          const data = event.data ?? {};
-          const to = data.to;
-          const from = data.from ?? state.phase;
-          const expectedRoute = to === 'executing' ? state.executor : state.planner;
-          return {
-            ...state,
-            phase: to,
-            handoffCount: state.handoffCount + 1,
-            expectedRoute,
-            lastTransition: {
-              kind: 'handoff',
-              reason: typeof data.reason === 'string' ? data.reason : '',
-              from,
-              to,
-            },
-          };
-        }
-
-        case ORCHESTRATOR_EVENTS.friction: {
-          const data = event.data ?? {};
-          const reason = typeof data.reason === 'string' && data.reason ? data.reason : 'execution friction';
-          return {
-            ...state,
-            phase: 'planning',
-            handoffCount: state.handoffCount + 1,
-            expectedRoute: state.planner,
-            lastTransition: {
-              kind: 'friction',
-              reason,
-              from: state.phase,
-              to: 'planning',
-            },
-          };
-        }
-
-        case ORCHESTRATOR_EVENTS.mutated:
-          return state.mutatedThisTurn ? state : { ...state, mutatedThisTurn: true };
-
-        default:
-          return state;
-      }
-    },
+    init: createInitialOrchestratorState,
+    apply: foldOrchestratorEvent,
     wire: {
       viewSchema: wireViewSchema,
       view: (s) => ({
@@ -285,6 +428,7 @@ export function createOrchestratorProjection(zod) {
         executor: s.executor,
         autoReview: s.autoReview,
         frictionThreshold: s.frictionThreshold,
+        compactThresholdTokens: s.compactThresholdTokens,
         handoffCount: s.handoffCount,
         lastTransition: s.lastTransition,
       }),

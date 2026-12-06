@@ -2,6 +2,18 @@
 
 All notable changes to `dsh-antigravity-preset` are documented in this file.
 
+## [0.8.4] - 2026-12-06
+
+### Added
+- **Orchestrator 可配置软自动压缩（`compaction.js` / `orchestrator.js` / `llm-routes.js`）**：开启 Orchestrator 后默认按 `300k`（300,000 tokens）触发软自动压缩并收紧尾部保留预算（约 `45k`），通过 `/orchestrator config compact <tokens|off>` 支持 `64k`–`2000k` 自定义或 `off` 关闭，并持久化到 `storageDomain`。
+- **压缩后原计划无损补回（`projections.js` / `orchestrator.js`）**：在 `orchestrator_handoff_to_executor` 时记录当前回合 `activePlan` 与 `replanTriggers`，一旦执行/复核期间发生 `compaction/summary`，自动在尾部 `<orchestrator_state>` 中无损恢复计划原文。
+- **命令使用说明升级**：在 `README.md` 与 `README.en.md` 中补充了 `/orchestrator` 与 `/swarm` 全部子命令的使用方式、示例与用途说明。
+
+### Fixed
+- **Swarm & Orchestrator 前缀缓存静态化（`swarm.js` / `orchestrator.js`）**：
+  - 将 `antigravity:swarm` 静态化为角色无关常量协议，消除子智能体状态翻转（`working`/`waiting`/`killed`）、`swarm_post` 发帖及 `fork` 时反复覆写 System Prompt `node 0` 导致的全集群 KV 缓存雪崩。
+  - 将 `antigravity:orchestrator` 静态化为固定协议段，动态阶段/路由状态迁移至基于尾部追加的 `ctx.systemPrompt.context('antigravity:orchestrator-state')`，避免 `planning` ↔ `executing` ↔ `reviewing` 切换击穿历史前缀缓存。
+
 ## [0.8.3] - 2026-12-03
 
 ### Fixed

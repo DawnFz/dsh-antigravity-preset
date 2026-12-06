@@ -1173,3 +1173,65 @@ test('10. client.js Phase 3 Swarm UI registers tools, SwarmDock, sidebar tab, an
     else globalThis.window = prevWindow;
   }
 });
+
+test('11. antigravity:swarm system prompt stays byte-identical across coordinator and workers despite live churn', async () => {
+  const h = await createSwarmHarness();
+  try {
+    const { session, agent: coord } = await h.registerCoordinator('swarm-cache-sess');
+    const coordTools = await h.app.tools.resolve({
+      agent: coord,
+      modelSelection: coord.model.current(),
+      signal: new AbortController().signal,
+    });
+    const renderFor = async (targetAgent, toolSet) => {
+      const assembly = await h.app.systemPrompt.assemble({
+        agent: targetAgent,
+        scope: targetAgent,
+        modelSelection: targetAgent.model.current(),
+        toolSet,
+      });
+      return renderPrompt(assembly);
+    };
+
+    try {
+      await h.runCommand(coord, '/swarm on Cache Stability Cluster');
+      const baselineCoordPrompt = await renderFor(coord, coordTools);
+      assert.match(baselineCoordPrompt, /<swarm_mode>/);
+      assert.doesNotMatch(baselineCoordPrompt, /Cache Stability Cluster/);
+      assert.doesNotMatch(baselineCoordPrompt, /Roster:/);
+
+      await h.callSwarmTool('swarm', { action: 'add', name: 'alpha', brief: 'Inspect auth' }, coord);
+      await h.callSwarmTool('swarm', { action: 'add', name: 'beta', brief: 'Inspect db' }, coord);
+
+      const alphaAgent = h.liveAgents.get('worker-alpha-1');
+      assert.ok(alphaAgent);
+      session.append('plugin:dsh-antigravity-preset/swarm/member', {
+        name: 'beta',
+        state: 'waiting',
+        updatedAt: Date.now(),
+      }, { ignorable: true });
+      await h.callSwarmTool('swarm_post', { message: '@coordinator @beta Finished initial scan' }, alphaAgent);
+      await h.runCommand(coord, '/swarm title Renamed Cluster');
+      await h.runCommand(coord, '/swarm kill beta');
+
+      const afterChurnCoordPrompt = await renderFor(coord, coordTools);
+      assert.equal(afterChurnCoordPrompt, baselineCoordPrompt, 'Coordinator prefix must remain byte-identical after worker churn and board posts');
+
+      const workerTools = await h.app.tools.resolve({
+        agent: alphaAgent,
+        modelSelection: alphaAgent.model.current(),
+        signal: new AbortController().signal,
+      });
+      try {
+        const workerPrompt = await renderFor(alphaAgent, workerTools);
+        assert.equal(workerPrompt, baselineCoordPrompt, 'Worker prefix must stay role-neutral and byte-identical to Coordinator');
+      } finally {
+        workerTools.dispose();
+      }
+    } finally {
+      coordTools.dispose();
+    }
+  } finally {
+    await h.cleanup();
+  }
+});
