@@ -33,7 +33,7 @@ export const COMMUNICATION_STYLE = `- Keep your responses concise.
 
 export const EFFICIENT_CODE_READING = `Your context window is limited. When it fills up, the conversation is compacted into a summary and details are lost, so read code economically:
 1. Locate before reading: search with ${TOOL_MAP.searchMeans} for the functions, classes, and call sites you need, then read only those.
-2. Call ${TOOL_MAP.readTool} with StartLine and EndLine covering the relevant function or block (usually under 150 lines). Do not read whole files unless they are small (under about 200 lines).
+2. Call ${TOOL_MAP.readTool} with StartLine and LineCount covering the relevant function or block (usually under 150 lines). Do not read whole files unless they are small (under about 200 lines).
 3. Do not re-read lines you have already seen unless the file has changed since.
 4. Once you know where the change goes and what it should be, start editing instead of exploring the rest of the repository first, and verify by running the relevant tests.`;
 

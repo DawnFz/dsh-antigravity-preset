@@ -13,6 +13,8 @@ export const SWARM_PROJECTION_KEY = 'antigravitySwarm';
 export const DEFAULT_ORCHESTRATOR_COMPACT_TOKENS = 300000;
 export const MIN_ORCHESTRATOR_COMPACT_TOKENS = 64000;
 export const MAX_ORCHESTRATOR_COMPACT_TOKENS = 2000000;
+export const MIN_ORCHESTRATOR_COMPACT_RATIO = 0.1;
+export const MAX_ORCHESTRATOR_COMPACT_RATIO = 0.95;
 
 export const SWARM_MAX_POSTS = 120;
 export const SWARM_MAX_APPROVALS = 40;
@@ -112,6 +114,19 @@ function normalizeCompactThresholdValue(raw, fallback) {
     && raw <= MAX_ORCHESTRATOR_COMPACT_TOKENS
   ) {
     return raw;
+  }
+  return fallback;
+}
+
+function normalizeCompactRatioValue(raw, fallback) {
+  if (raw === null) return null;
+  if (
+    typeof raw === 'number'
+    && Number.isFinite(raw)
+    && raw >= MIN_ORCHESTRATOR_COMPACT_RATIO
+    && raw <= MAX_ORCHESTRATOR_COMPACT_RATIO
+  ) {
+    return Math.round(raw * 10000) / 10000;
   }
   return fallback;
 }
@@ -323,6 +338,7 @@ export function createInitialOrchestratorState() {
     autoReview: true,
     frictionThreshold: 2,
     compactThresholdTokens: DEFAULT_ORCHESTRATOR_COMPACT_TOKENS,
+    compactThresholdRatio: null,
     handoffCount: 0,
     expectedRoute: null,
     lastTransition: null,
@@ -382,9 +398,25 @@ export function foldOrchestratorEvent(state, event) {
       const executor = data.executor !== undefined ? normalizeNullableRoute(data.executor) : state.executor;
       const autoReview = data.autoReview ?? state.autoReview;
       const frictionThreshold = data.frictionThreshold ?? state.frictionThreshold;
-      const compactThresholdTokens = data.compactThresholdTokens !== undefined
+      let compactThresholdTokens = data.compactThresholdTokens !== undefined
         ? normalizeCompactThresholdValue(data.compactThresholdTokens, state.compactThresholdTokens)
         : state.compactThresholdTokens;
+      let compactThresholdRatio = data.compactThresholdRatio !== undefined
+        ? normalizeCompactRatioValue(data.compactThresholdRatio, state.compactThresholdRatio)
+        : state.compactThresholdRatio;
+      if (
+        data.compactThresholdRatio !== undefined
+        && compactThresholdRatio !== null
+        && data.compactThresholdTokens === undefined
+      ) {
+        compactThresholdTokens = null;
+      } else if (
+        data.compactThresholdTokens !== undefined
+        && compactThresholdTokens !== null
+        && data.compactThresholdRatio === undefined
+      ) {
+        compactThresholdRatio = null;
+      }
 
       if (!enabled) {
         return {
@@ -396,6 +428,7 @@ export function foldOrchestratorEvent(state, event) {
           autoReview,
           frictionThreshold,
           compactThresholdTokens,
+          compactThresholdRatio,
           expectedRoute: null,
           mutatedThisTurn: false,
           reviewedThisTurn: false,
@@ -426,6 +459,7 @@ export function foldOrchestratorEvent(state, event) {
         autoReview,
         frictionThreshold,
         compactThresholdTokens,
+        compactThresholdRatio,
         expectedRoute,
         lastTransition,
       };
@@ -576,6 +610,10 @@ export function createOrchestratorProjection(zod) {
     .min(MIN_ORCHESTRATOR_COMPACT_TOKENS)
     .max(MAX_ORCHESTRATOR_COMPACT_TOKENS)
     .nullable();
+  const compactRatioSchema = zod.number()
+    .min(MIN_ORCHESTRATOR_COMPACT_RATIO)
+    .max(MAX_ORCHESTRATOR_COMPACT_RATIO)
+    .nullable();
 
   const stateSchema = zod.object({
     enabled: zod.boolean(),
@@ -585,6 +623,7 @@ export function createOrchestratorProjection(zod) {
     autoReview: zod.boolean(),
     frictionThreshold: zod.number().int().min(1),
     compactThresholdTokens: compactThresholdSchema,
+    compactThresholdRatio: compactRatioSchema,
     handoffCount: zod.number().int().nonnegative(),
     expectedRoute: routeSchema.nullable(),
     lastTransition: transitionSchema.nullable(),
@@ -604,13 +643,14 @@ export function createOrchestratorProjection(zod) {
     autoReview: zod.boolean(),
     frictionThreshold: zod.number().int().min(1),
     compactThresholdTokens: compactThresholdSchema,
+    compactThresholdRatio: compactRatioSchema,
     handoffCount: zod.number().int().nonnegative(),
     lastTransition: transitionSchema.nullable(),
   }).strict();
 
   return {
     key: ORCHESTRATOR_PROJECTION_KEY,
-    stateVersion: 3,
+    stateVersion: 4,
     stateSchema,
     init: createInitialOrchestratorState,
     apply: foldOrchestratorEvent,
@@ -624,6 +664,7 @@ export function createOrchestratorProjection(zod) {
         autoReview: s.autoReview,
         frictionThreshold: s.frictionThreshold,
         compactThresholdTokens: s.compactThresholdTokens,
+        compactThresholdRatio: s.compactThresholdRatio,
         handoffCount: s.handoffCount,
         lastTransition: s.lastTransition,
       }),

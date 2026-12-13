@@ -29,7 +29,7 @@
   </tr>
 </table>
 
-为 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 打造的 **Google Antigravity 智能体模式插件**（当前版本 `v0.8.5`）。
+为 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 打造的 **Google Antigravity 智能体模式插件**（当前版本 `v0.8.6`，需 DSH `^0.3.0-rc.1`）。
 
 本插件将 Antigravity 的原生行为提示词、底层工具接口、9 段式上下文压缩以及可按需启用的**双模型编排（Orchestrator）**与**原生无 Sidecar 多智能体协作（Swarm）**整合进 DSH，同时完整保留 DSH 原生的沙箱权限、文件策略、作业管理与 JSONL V4 会话持久化体系。
 
@@ -102,7 +102,7 @@ flowchart LR
 
 | 工具名 | 所属模块 | 功能说明 |
 | --- | --- | --- |
-| `read_file` | 基础工具 (`tools.js`) | 按 `StartLine` / `EndLine` 读取文件（单页上限 800 行或 46,080 字节，支持 `ByteOffset` 续读），支持 PNG / JPEG / GIF / WebP 图片路由 |
+| `read_file` | 基础工具 (`tools.js`) | 按 `StartLine` / `LineCount` 读取文件（单页上限 2,000 行或 46,080 字节，支持 `ByteOffset` 续读），支持 PNG / JPEG / GIF / WebP 图片路由 |
 | `write_file` | 基础工具 (`tools.js`) | 自动建父目录，默认防覆盖；显式 `Overwrite` 替换或 `Append` 追加 |
 | `edit_file` | 基础工具 (`tools.js`) | 精确字面替换全部匹配项并报告次数（空 `Replacement` 即删除） |
 | `run_command` | 基础工具 (`tools.js`) | 新会话 shell 执行（Windows 为 PowerShell 后端），仅需必填 `command`（可选 `summary`、`waitMs` 默认 `10000`、`isDaemon`、`notificationTimeoutSeconds`），超时转入后台并由 DSH `job_*` 管理 |
@@ -141,7 +141,7 @@ flowchart LR
 | `/orchestrator set planner\|executor <route>` | `/orchestrator set planner deepseek-official/deepseek-reasoner`<br>`/orchestrator set executor workbuddy/deepseek-v4.1-flash@low` | 更新并持久化默认 Planner 或 Executor 模型路由至 `storageDomain`；若当前正处于该角色阶段会立即热切换 |
 | `/orchestrator config auto-review on\|off` | `/orchestrator config auto-review off` | 开启或关闭执行阶段改动文件后的自动只读复核（`reviewing`），配置持久化，默认 `on` |
 | `/orchestrator config friction <1-10>` | `/orchestrator config friction 3` | 设置连续工具失败多少次后自动退回 Planner 重规划（范围 `1`–`10`），配置持久化，默认 `2` |
-| `/orchestrator config compact <tokens\|off>` | `/orchestrator config compact 300k`<br>`/orchestrator config compact 250000`<br>`/orchestrator config compact off` | 设置 Orchestrator 软自动压缩阈值（`64k`–`2000k`，默认 `300k`，支持 `k`/`m` 后缀）；设 `off` 则恢复按模型窗口 80% 触发。用于在超长上下文下控制跨模型切换冷启动成本，并在压缩后无损保留当前执行计划 |
+| `/orchestrator config compact <tokens\|percent%\|off>` | `/orchestrator config compact 300k`<br>`/orchestrator config compact 60%`<br>`/orchestrator config compact off` | 设置 Orchestrator 软自动压缩阈值（固定 Token `64k`–`2000k`，默认 `300k`；或模型窗口百分比 `10%`–`95%`，动态随上下文窗口缩放）；设 `off` 则恢复按模型窗口 80% 触发。用于在超长上下文下控制跨模型切换冷启动成本，并在压缩后无损保留当前执行计划 |
 | `/orchestrator phase planning\|executing` | `/orchestrator phase executing` | 手动强制切换当前工作阶段，并同步切换对应的 Planner（只读）或 Executor（可写）模型路由 |
 
 ### 闭环机制、缓存保护与 Dock 交互
@@ -246,9 +246,10 @@ dsh-antigravity-preset/
 ├── prompt-text.js / sections.js       # 移植系统提示词与按段注入组装
 ├── locale/                            # 插件标题与精简说明本地化 (`en.json`, `zh.json`)
 ├── skills/workflow-orchestration/     # DSH 原生 workflow 编排技能文档 (`SKILL.md`)
-├── tools.test.mjs                     # 基础工具、分页、PowerShell 作业与客户端行测试 (仅源码仓，16 项)
-├── orchestrator.test.mjs              # Orchestrator 状态机、缓存稳定、软压缩、只读护栏与选模 UI 测试 (仅源码仓，18 项)
-├── swarm.test.mjs                     # Swarm 看板、Worktree、审批、角色/限流、缓存与 UI 测试 (仅源码仓，20 项)
+├── host-contract.test.mjs               # DSH ^0.3.0-rc.1 宿主导出、压缩与 UI 槽位契约测试 (仅源码仓，4 项)
+├── tools.test.mjs                     # 基础工具、分页、步骤卡与客户端行测试 (仅源码仓，17 项)
+├── orchestrator.test.mjs              # Orchestrator 状态机、缓存稳定、软压缩、只读护栏与选模 UI 测试 (仅源码仓，19 项)
+├── swarm.test.mjs                     # Swarm 看板、Worktree、审批、角色/限流、缓存与 UI 测试 (仅源码仓，25 项)
 └── icon.svg / LICENSE / README*.md / CHANGELOG.md / screenshots.json
 ```
 
@@ -256,18 +257,18 @@ dsh-antigravity-preset/
 
 ## 开发与测试
 
-全套共 **54 项自动化测试**（随 GitHub 源码仓库提供，未打入精简版 npm 运行包；依赖 DSH 运行时宿主模块解析）：
+全套共 **65 项自动化测试**（随 GitHub 源码仓库提供，未打入精简版 npm 运行包；依赖 DSH 运行时宿主模块解析）：
 
 ```powershell
 # 1. JS 语法与清单校验
 Get-ChildItem *.js | ForEach-Object { node --check $_.FullName }
 node -e "JSON.parse(require('fs').readFileSync('package.json', 'utf8'))"
 
-# 2. 运行全部 54 项单元测试 (Windows 需使用 DSH 内置 Electron Node 运行时，并管道至 Out-String)
+# 2. 运行全部 65 项单元测试 (Windows 需使用 DSH 内置 Electron Node 运行时，并管道至 Out-String)
 $env:ELECTRON_RUN_AS_NODE = "1"
 $env:DSH_INSTALL_DIR = "<DSH_INSTALL_ROOT>\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh"
 $env:AG_PRESET_TEST_DIR = (Get-Location).Path
-& "<DSH_INSTALL_ROOT>\DeepSeek Harness.exe" --test tools.test.mjs orchestrator.test.mjs swarm.test.mjs | Out-String
+& "<DSH_INSTALL_ROOT>\DeepSeek Harness.exe" --test host-contract.test.mjs tools.test.mjs orchestrator.test.mjs swarm.test.mjs | Out-String
 ```
 
 ---

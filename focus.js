@@ -17,7 +17,7 @@
  * @module dsh-antigravity-preset/focus
  */
 
-import { resolveHostModule } from './adapters.js';
+import { loadSessionRecordApi, resolveHostModule } from './adapters.js';
 
 /** Cordis plugin name. */
 export const name = 'tool-focus';
@@ -27,7 +27,6 @@ export const inject = ['tools', 'sessionProjections'];
 
 const TOOLS_SPECIFIER = '@deepseek-ai/dsh-tools';
 const ZOD_SPECIFIER = 'zod';
-const SESSION_SPECIFIER = '@deepseek-ai/dsh-session';
 const FOCUS_EVENT_TYPE = 'plugin:dsh-antigravity-preset/focus/update';
 
 /**
@@ -47,16 +46,14 @@ Guidelines:
  * @param ctx - registrant context carrying the tool and session-projection registries.
  */
 export async function apply(ctx) {
-  const [{ defineTool }, { z: zod }, sessionMod] = await Promise.all([
+  const [{ defineTool }, { z: zod }, { Session: SessionClass, appendPluginRecord }] = await Promise.all([
     resolveHostModule(ctx, TOOLS_SPECIFIER),
     resolveHostModule(ctx, ZOD_SPECIFIER),
-    resolveHostModule(ctx, SESSION_SPECIFIER).catch(() => ({})),
+    loadSessionRecordApi(ctx),
   ]);
   if (typeof defineTool !== 'function') {
     throw new TypeError(`tool-focus: ${TOOLS_SPECIFIER} did not expose defineTool`);
   }
-  const SessionClass = sessionMod?.Session;
-  const appendPluginRecord = sessionMod?.appendPluginRecord;
 
   /** Wire payload schema of the `focus` projection (current phase, or pre-first-write null). */
   const focusProjectionSchema = zod.union([zod.string(), zod.null()]);

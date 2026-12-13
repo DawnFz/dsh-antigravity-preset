@@ -11,16 +11,19 @@ const host = createRequire(join(process.env.DSH_INSTALL_DIR, 'package.json'));
 
 const { Context } = host('@deepseek-ai/cordis');
 const { z: zod } = host('zod');
-const { SessionStore, SessionId, appendPluginRecord } = host('@deepseek-ai/dsh-session');
+const { SessionId } = host('@deepseek-ai/dsh-session');
+const { SessionStore, appendPluginRecord } = host('@deepseek-ai/dsh-session-store');
 const { SessionProjectionRegistry } = host('@deepseek-ai/dsh-session-projection');
 const persistenceJsonlMod = host('@deepseek-ai/dsh-session-persistence-jsonl');
+const sessionDataPersistedMod = host('@deepseek-ai/dsh-session-data-persisted');
 const storageMod = host('@deepseek-ai/dsh-storage');
 const storageJsonMod = host('@deepseek-ai/dsh-storage-json');
 const storageDomainMod = host('@deepseek-ai/dsh-storage-domain');
 const { CommandRuntime } = host('@deepseek-ai/dsh-commands');
 const { SystemPrompt, renderContextSnapshot, renderPrompt } = host('@deepseek-ai/dsh-system-prompt');
 const { ToolsService, validateJsonSchemaValue } = host('@deepseek-ai/dsh-tools');
-const toolExecutorNativeMod = host('@deepseek-ai/dsh-tool-executor-native');
+const { ToolStep } = host('@deepseek-ai/dsh-tools/pipeline');
+const toolRegistryNativeMod = host('@deepseek-ai/dsh-tool-registry-native');
 const { BasicCompactionEngine } = host('@deepseek-ai/dsh-compaction-basic');
 const { createAssistantMessage, createSystemMessage, createUserMessage } = host('@deepseek-ai/dsh-llm');
 const { scopeChainOf, scopeTarget } = host('@deepseek-ai/dsh-scope');
@@ -135,10 +138,31 @@ function createFakeAgent(session, initialRoute = PLANNER_ROUTE, { origin } = {})
   return agent;
 }
 
+async function createTestSession(app, id, opts = {}, disposers = []) {
+  const meta = {
+    ...(opts?.meta ?? {}),
+    ...(opts?.cwd !== undefined ? { cwd: opts.cwd } : {}),
+  };
+  const data = await app.sessionData.create(SessionId(id), meta);
+  const session = app.sessions.prepare(data, { mode: 'create' });
+  const detach = app.sessions.enter(session);
+  app.sessions.announce(session);
+  let closed = false;
+  const closeHandle = async () => {
+    if (closed) return;
+    closed = true;
+    try { detach(); } catch {}
+    await data.close().catch(() => {});
+  };
+  disposers.push(closeHandle);
+  return { session, data, closeHandle };
+}
+
 async function createOrchestratorHarness({ withHostIndex = false, storageDir, persistenceDir } = {}) {
   const app = new Context();
   app.baseUrl = pathToFileURL(join(process.env.DSH_INSTALL_DIR, 'package.json')).href;
   const fibers = [];
+  const sessionDisposers = [];
   const mount = async (plugin, config) => {
     const fiber = app.plugin(plugin, config);
     fibers.push(fiber);
@@ -150,10 +174,11 @@ async function createOrchestratorHarness({ withHostIndex = false, storageDir, pe
   if (persistenceDir) {
     await mount(persistenceJsonlMod.default ?? persistenceJsonlMod, { root: persistenceDir });
   }
+  await mount(sessionDataPersistedMod.default ?? sessionDataPersistedMod);
   await mount(SessionProjectionRegistry);
   await mount(SystemPrompt, { personaPrefix: '' });
   await mount(ToolsService);
-  await mount(toolExecutorNativeMod.default ?? toolExecutorNativeMod);
+  await mount(toolRegistryNativeMod.default ?? toolRegistryNativeMod);
   await mount(CommandRuntime);
 
   if (storageDir) {
@@ -188,10 +213,10 @@ async function createOrchestratorHarness({ withHostIndex = false, storageDir, pe
   const readState = (session) => projectionHandle.stateOf(session);
 
   const registerAgent = async (id, initialRoute = PLANNER_ROUTE, sessionOpts = {}) => {
-    const session = await app.sessions.create(SessionId(id), sessionOpts);
+    const { session, closeHandle } = await createTestSession(app, id, sessionOpts, sessionDisposers);
     const agent = createFakeAgent(session, initialRoute);
     liveAgents.set(session.id, agent);
-    return { session, agent };
+    return { session, agent, closeHandle };
   };
 
   const runCommand = async (agent, line) => {
@@ -204,12 +229,13 @@ async function createOrchestratorHarness({ withHostIndex = false, storageDir, pe
   };
 
   const resolveToolAdmission = async (agent) => {
-    const toolSet = await app.tools.resolve({
-      agent,
-      modelSelection: agent.model.current(),
-      signal: new AbortController().signal,
-    });
-    return toolSet;
+    const toolStep = ToolStep.capture(app.tools, agent);
+    const names = new Set(toolStep.declarations.map((t) => t.name));
+    return {
+      view: () => ({ has: (name) => names.has(name) }),
+      assembleExtra: { toolStep },
+      dispose: () => {},
+    };
   };
 
   const callOrchestratorTool = async (name, args, agent) => {
@@ -273,9 +299,10 @@ async function createOrchestratorHarness({ withHostIndex = false, storageDir, pe
     try {
       const assembly = await app.systemPrompt.assemble({
         agent,
+        session: agent.session,
         scope: agent,
         modelSelection: agent.model.current(),
-        toolSet,
+        ...toolSet.assembleExtra,
       });
       return {
         sections: assembly.sections ?? [],
@@ -289,6 +316,9 @@ async function createOrchestratorHarness({ withHostIndex = false, storageDir, pe
 
   const cleanup = async () => {
     await projectionHandle.dispose();
+    for (const close of sessionDisposers) {
+      await close();
+    }
     for (const fiber of fibers.reverse()) {
       await fiber.dispose();
     }
@@ -301,6 +331,7 @@ async function createOrchestratorHarness({ withHostIndex = false, storageDir, pe
     fetchRoutes,
     turnBoundary,
     readState,
+    createSession: (id, opts) => createTestSession(app, id, opts, sessionDisposers),
     registerAgent,
     runCommand,
     getTool,
@@ -319,8 +350,7 @@ test('1. projection fold, wire view, shared Host+Preset registration, and real J
   const persistenceDir = join(tempRoot, 'persist-roundtrip');
   const h = await createOrchestratorHarness({ withHostIndex: true, persistenceDir });
   try {
-    const { session, agent } = await h.registerAgent('persist-sess');
-    const handle = await h.app.sessionPersistence.create(session.header);
+    const { session, agent, closeHandle } = await h.registerAgent('persist-sess');
 
     const res = await h.runCommand(
       agent,
@@ -337,7 +367,7 @@ test('1. projection fold, wire view, shared Host+Preset registration, and real J
     appendPluginRecord(session, ORCHESTRATOR_EVENTS.friction, { reason: '2 consecutive failures' });
 
     await h.app.sessions.flush(session);
-    await handle.close();
+    await closeHandle();
 
     // Cold read back from JSONL persistence without errors
     const reopen = await h.app.sessionPersistence.open(session.id, 'read');
@@ -541,10 +571,37 @@ test('4. /orchestrator commands and persistent defaults via storageDomain', asyn
     assert.match(resumedOn.result.text, /Auto-compact: 250k/);
     const compactOff = await h2.runCommand(agent2, '/orchestrator config compact off');
     assert.equal(compactOff.result.kind, 'success');
-    assert.equal(readOrchestratorDefaults(h2.app.storageDomain.get(STORAGE_DOMAIN_NAME)).compactThresholdTokens, null);
+    const defaultsAfterOff = readOrchestratorDefaults(h2.app.storageDomain.get(STORAGE_DOMAIN_NAME));
+    assert.equal(defaultsAfterOff.compactThresholdTokens, null);
+    assert.equal(defaultsAfterOff.compactThresholdRatio, null);
     assert.match((await h2.runCommand(agent2, '/orchestrator status')).result.text, /Auto-compact: off/);
+
+    // Percentage syntax: reject out-of-range ratios and persist/reload valid ratio
+    assert.equal((await h2.runCommand(agent2, '/orchestrator config compact 5%')).result.kind, 'error');
+    assert.equal((await h2.runCommand(agent2, '/orchestrator config compact 99%')).result.kind, 'error');
+    const compactPct = await h2.runCommand(agent2, '/orchestrator config compact 50%');
+    assert.equal(compactPct.result.kind, 'success');
+    assert.match(compactPct.result.text, /50% of active model context window/);
+    const defaultsAfterPct = readOrchestratorDefaults(h2.app.storageDomain.get(STORAGE_DOMAIN_NAME));
+    assert.equal(defaultsAfterPct.compactThresholdTokens, null);
+    assert.equal(defaultsAfterPct.compactThresholdRatio, 0.5);
+    assert.match((await h2.runCommand(agent2, '/orchestrator status')).result.text, /Auto-compact: 50%/);
   } finally {
     await h2.cleanup();
+  }
+
+  // Reopen in a 3rd Context to confirm percentage compact ratio persists across sessions
+  const h3 = await createOrchestratorHarness({ withHostIndex: true, storageDir });
+  try {
+    const { session: sess3, agent: agent3 } = await h3.registerAgent('cmd-sess-3');
+    const onPct = await h3.runCommand(agent3, '/orchestrator on');
+    assert.equal(onPct.result.kind, 'success');
+    assert.match(onPct.result.text, /Auto-compact: 50%/);
+    const state3 = h3.readState(sess3);
+    assert.equal(state3.compactThresholdTokens, null);
+    assert.equal(state3.compactThresholdRatio, 0.5);
+  } finally {
+    await h3.cleanup();
   }
 });
 
@@ -768,6 +825,14 @@ test('11. manual override sync, subagent exclusion, and zero leakedServices in p
     const { session, agent } = await h.registerAgent('override-sess');
     await h.runCommand(agent, '/orchestrator on workbuddy/gemini-4-carbon@high workbuddy/deepseek-v4.1-flash@low');
 
+    const rootToolsOn = await h.resolveToolAdmission(agent);
+    try {
+      assert.equal(rootToolsOn.view(agent).has('orchestrator_handoff_to_executor'), true);
+      assert.equal(rootToolsOn.view(agent).has('orchestrator_request_replan'), true);
+    } finally {
+      rootToolsOn.dispose();
+    }
+
     // Simulate user manually switching planner via UI model picker before next step
     agent.model.select(ALT_ROUTE);
     const decision = await h.dispatchPreStep(agent, [{ role: 'user', source: { kind: 'user' }, content: [] }], ALT_ROUTE);
@@ -776,7 +841,7 @@ test('11. manual override sync, subagent exclusion, and zero leakedServices in p
     assert.deepEqual(state.planner, ALT_ROUTE);
 
     // Subagent session is completely ignored by Orchestrator
-    const subSession = await h.app.sessions.create(SessionId('sub-sess'), {
+    const { session: subSession } = await h.createSession('sub-sess', {
       meta: { origin: 'subagent', parentSession: session.id, delegationDepth: 1 },
     });
     const subAgent = createFakeAgent(subSession, EXECUTOR_ROUTE);
@@ -828,6 +893,7 @@ test('13. focus.js writes ignorable V4 plugin records that survive JSONL cold re
   app.baseUrl = pathToFileURL(join(process.env.DSH_INSTALL_DIR, 'package.json')).href;
 
   const fibers = [];
+  const focusDisposers = [];
   const mount = async (plugin, config) => {
     const fiber = app.plugin(plugin, config);
     fibers.push(fiber);
@@ -840,10 +906,11 @@ test('13. focus.js writes ignorable V4 plugin records that survive JSONL cold re
   try {
     await mount(SessionStore);
     await mount(persistenceJsonlMod.default ?? persistenceJsonlMod, { root: focusPersistenceDir });
+    await mount(sessionDataPersistedMod.default ?? sessionDataPersistedMod);
     await mount(SessionProjectionRegistry);
     await mount(SystemPrompt, { personaPrefix: '' });
     await mount(ToolsService);
-    await mount(toolExecutorNativeMod.default ?? toolExecutorNativeMod);
+    await mount(toolRegistryNativeMod.default ?? toolRegistryNativeMod);
 
     const origRegister = app.sessionProjections.register.bind(app.sessionProjections);
     app.sessionProjections.register = async (def) => {
@@ -858,9 +925,8 @@ test('13. focus.js writes ignorable V4 plugin records that survive JSONL cold re
     await mount(focusMod);
     assert.ok(registeredFocusDef, 'focus projection definition should register');
 
-    const session = await app.sessions.create(SessionId('focus-persist-sess'));
+    const { session, closeHandle } = await createTestSession(app, 'focus-persist-sess', {}, focusDisposers);
     const agent = createFakeAgent(session, PLANNER_ROUTE);
-    const handle = await app.sessionPersistence.create(session.header);
 
     const tool = app.tools.get('update_focus', agent);
     assert.ok(tool, 'update_focus tool should be registered');
@@ -871,7 +937,7 @@ test('13. focus.js writes ignorable V4 plugin records that survive JSONL cold re
     assert.equal(focusProjectionHandle.stateOf(session), 'Verifying checkout validation');
 
     await app.sessions.flush(session);
-    await handle.close();
+    await closeHandle();
 
     const reopen = await app.sessionPersistence.open(session.id, 'read');
     const cold = await reopen.read(0);
@@ -896,6 +962,9 @@ test('13. focus.js writes ignorable V4 plugin records that survive JSONL cold re
     });
     assert.equal(legacyReplayed, 'Legacy focus');
   } finally {
+    for (const close of focusDisposers) {
+      await close();
+    }
     for (const fiber of fibers.reverse()) {
       await fiber.dispose();
     }
@@ -1260,6 +1329,7 @@ test('16. AntigravityCompactionEngine applies Orchestrator soft threshold with f
     const seqTokens = new Map();
     const compactApp = new Context();
     compactApp.provide('sessions', h.app.sessions);
+    compactApp.provide('sessionProjections', h.app.sessionProjections);
     compactApp.provide('llm', {
       resolveModelInfo: async () => ({
         context: { contextWindow },
@@ -1338,6 +1408,61 @@ test('16. AntigravityCompactionEngine applies Orchestrator soft threshold with f
     const caseE = await seedMessages('comp-fallback', [320000]);
     await h.runCommand(caseE.agent, '/orchestrator on workbuddy/gemini-4-carbon@high workbuddy/deepseek-v4.1-flash@low');
     await assert.doesNotReject(() => engine.compactPressure(caseE.agent, header, signal, true));
+
+    // (f) Percentage threshold (50% of 200k = 100k) triggers early compaction at 110k (below native 160k & pressure budget 126k)
+    contextWindow = 200000;
+    const compactCallsBeforeF = compactCalls.length;
+    const caseF = await seedMessages('comp-pct-50', Array(5).fill(22000)); // 110k
+    await h.runCommand(caseF.agent, '/orchestrator on workbuddy/gemini-4-carbon@high workbuddy/deepseek-v4.1-flash@low');
+    await h.runCommand(caseF.agent, '/orchestrator config compact 50%');
+    const resF = await engine.compactPressure(caseF.agent, header, signal, false);
+    assert.ok(resF, '50% soft threshold (100k on 200k window) should trigger compaction at 110k');
+    assert.equal(compactCalls.length, compactCallsBeforeF + 1);
+
+    // (g) Percentage above native thresholdRatio (90% > 80%) falls back to native threshold (110k does not trigger)
+    const caseG = await seedMessages('comp-pct-90', Array(5).fill(22000)); // 110k
+    await h.runCommand(caseG.agent, '/orchestrator on workbuddy/gemini-4-carbon@high workbuddy/deepseek-v4.1-flash@low');
+    await h.runCommand(caseG.agent, '/orchestrator config compact 90%');
+    assert.equal(await engine.compactPressure(caseG.agent, header, signal, false), null);
+
+    // (h) Small window (32k, 10% = 3.2k soft threshold) keeps softRetainTokens < softThreshold without TargetPressureConfigError
+    const smallApp = new Context();
+    smallApp.provide('sessions', h.app.sessions);
+    smallApp.provide('sessionProjections', h.app.sessionProjections);
+    smallApp.provide('llm', {
+      resolveModelInfo: async () => ({
+        context: { contextWindow: 32000 },
+        defaultMaxTokens: 4096,
+      }),
+    });
+    smallApp.provide('tokenMeter', {
+      measure: (sess) => {
+        const nodes = sess.surface.nodes.map((seq) => ({ seq, tokens: seqTokens.get(seq) ?? 2000 }));
+        const totalTokens = nodes.reduce((sum, item) => sum + item.tokens, 0);
+        return { totalTokens, nodes };
+      },
+    });
+    const smallFiber = await smallApp.plugin(AntigravityEngine, { auto: false, headroomTokens: 4096, maxTokens: 4096 });
+    const smallEngine = smallFiber.ctx.get('compaction') ?? smallApp.get('compaction');
+    let smallCompacted = 0;
+    smallEngine.compactRegion = async (start, end, ag) => {
+      smallCompacted += 1;
+      const shadowed = ag.session.surface.nodes.filter((seq) => seq >= start && seq <= end);
+      const ev = ag.session.append('user/message', makeMsg('small summary'), {
+        surfaceOp: { op: 'replace', startSeq: start, endSeq: end },
+        sourceEventSeqs: shadowed,
+      });
+      seqTokens.set(ev.seq, 500);
+      ag.session.append('compaction/summary', { compacted: true });
+      return { shadowedSeqs: shadowed, shadowedRange: { start, end }, shadowedTokenCount: 7500 };
+    };
+    const caseH = await seedMessages('comp-pct-tiny', Array(5).fill(2000)); // 10k > 3.2k
+    await h.runCommand(caseH.agent, '/orchestrator on workbuddy/gemini-4-carbon@high workbuddy/deepseek-v4.1-flash@low');
+    await h.runCommand(caseH.agent, '/orchestrator config compact 10%');
+    const resH = await smallEngine.compactPressure(caseH.agent, header, signal, false);
+    assert.ok(resH, '10% soft threshold on 32k window should safely compact without retain>=threshold conflict');
+    assert.equal(smallCompacted, 1);
+    await smallFiber.dispose();
 
     await engineFiber.dispose();
   } finally {
@@ -1707,6 +1832,70 @@ test('19. host /api/dsh-antigravity/models route and OrchestratorDock model/reas
       if (prevWindow === undefined) delete globalThis.window;
       else globalThis.window = prevWindow;
     }
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('20. edit-fail oscillation triggers friction hand-back without false positives on clean edits', async () => {
+  const h = await createOrchestratorHarness();
+  try {
+    const { session, agent } = await h.registerAgent('oscillation-sess');
+    await h.runCommand(agent, '/orchestrator on workbuddy/gemini-4-carbon@high workbuddy/deepseek-v4.1-flash@low');
+
+    // (a) Normal 3 consecutive edits without failures must NOT trigger friction
+    await h.callOrchestratorTool('orchestrator_handoff_to_executor', { plan: 'Implement feature cleanly' }, agent);
+    for (let i = 1; i <= 3; i += 1) {
+      const ed = await h.dispatchPostExecute(
+        { name: 'edit_file', arguments: { Path: `src/clean-${i}.js` }, agent },
+        { isError: false, value: { path: `src/clean-${i}.js`, replacements: 1 }, content: [{ type: 'text', text: 'ok' }] },
+      );
+      assert.equal(ed.additionalContexts, undefined);
+    }
+    assert.equal(h.readState(session).phase, 'executing');
+
+    // (b) Clean shell pass resets prior single edit->fail cycle so next edit->fail does NOT false-trigger
+    await h.dispatchPostExecute(
+      { name: 'run_command', arguments: { command: 'npm test' }, agent },
+      { isError: false, value: { exitCode: 1 }, content: [{ type: 'text', text: 'Command exited with code 1.' }] },
+    );
+    assert.equal(h.readState(session).phase, 'executing');
+
+    await h.dispatchPostExecute(
+      { name: 'edit_file', arguments: { Path: 'src/osc.js' }, agent },
+      { isError: false, value: { path: 'src/osc.js', replacements: 1 }, content: [{ type: 'text', text: 'ok' }] },
+    );
+    await h.dispatchPostExecute(
+      { name: 'run_command', arguments: { command: 'npm test' }, agent },
+      { isError: false, value: { exitCode: 0 }, content: [{ type: 'text', text: 'Command exited with code 0.' }] },
+    );
+    assert.equal(h.readState(session).phase, 'executing');
+
+    // (c) Two consecutive edit -> fail oscillation cycles trigger friction hand-back to planner
+    await h.dispatchPostExecute(
+      { name: 'edit_file', arguments: { Path: 'src/osc.js' }, agent },
+      { isError: false, value: { path: 'src/osc.js', replacements: 1 }, content: [{ type: 'text', text: 'ok' }] },
+    );
+    const failCycle1 = await h.dispatchPostExecute(
+      { name: 'run_command', arguments: { command: 'npm test' }, agent },
+      { isError: false, value: { exitCode: 1 }, content: [{ type: 'text', text: 'Command exited with code 1.' }] },
+    );
+    assert.equal(failCycle1.additionalContexts, undefined);
+    assert.equal(h.readState(session).phase, 'executing');
+
+    await h.dispatchPostExecute(
+      { name: 'edit_file', arguments: { Path: 'src/osc.js' }, agent },
+      { isError: false, value: { path: 'src/osc.js', replacements: 1 }, content: [{ type: 'text', text: 'ok' }] },
+    );
+    const failCycle2 = await h.dispatchPostExecute(
+      { name: 'run_command', arguments: { command: 'npm test' }, agent },
+      { isError: false, value: { exitCode: 1 }, content: [{ type: 'text', text: 'Command exited with code 1.' }] },
+    );
+    assert.equal(failCycle2.additionalContexts.length, 1);
+    assert.match(failCycle2.additionalContexts[0].content[0].text, /edit-fail oscillation \(2 cycles/);
+    assert.match(failCycle2.additionalContexts[0].content[0].text, /src\/osc\.js/);
+    assert.deepEqual(agent.model.current(), PLANNER_ROUTE);
+    assert.equal(h.readState(session).phase, 'planning');
   } finally {
     await h.cleanup();
   }

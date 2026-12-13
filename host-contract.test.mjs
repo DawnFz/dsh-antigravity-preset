@@ -1,0 +1,208 @@
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { readdir, readFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const packageDir = process.env.AG_PRESET_TEST_DIR ?? dirname(fileURLToPath(import.meta.url));
+const dshInstallDir = process.env.DSH_INSTALL_DIR;
+assert.ok(dshInstallDir, 'DSH_INSTALL_DIR must point to the installed @deepseek-ai/dsh directory');
+const dshScopeDir = dirname(dshInstallDir);
+const host = createRequire(join(dshInstallDir, 'package.json'));
+const yamlMod = host('js-yaml');
+const semver = host('semver');
+
+async function readJsTreeText(dir) {
+  if (!existsSync(dir)) return '';
+  const entries = await readdir(dir, { withFileTypes: true });
+  const parts = [];
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      parts.push(await readJsTreeText(full));
+    } else if (entry.isFile() && /\.(?:m?js|cjs)$/.test(entry.name)) {
+      parts.push(await readFile(full, 'utf8'));
+    }
+  }
+  return parts.join('\n');
+}
+
+function collectEnabledPresetRows(rows, evalDisabled) {
+  const active = [];
+  for (const row of rows ?? []) {
+    if (!row || typeof row !== 'object') continue;
+    const isDisabled = typeof row.disabled === 'string'
+      ? Boolean(evalDisabled(row.disabled))
+      : Boolean(row.disabled);
+    if (isDisabled) continue;
+    active.push(row);
+    if (row.group === true && Array.isArray(row.config)) {
+      active.push(...collectEnabledPresetRows(row.config, evalDisabled));
+    }
+  }
+  return active;
+}
+
+test('1. core host module exports relied upon by dsh-antigravity-preset', () => {
+  const cordis = host('@deepseek-ai/cordis');
+  assert.equal(typeof cordis.Context, 'function');
+
+  const tools = host('@deepseek-ai/dsh-tools');
+  assert.equal(typeof tools.defineTool, 'function');
+  assert.equal(typeof tools.ToolsService, 'function');
+  assert.equal(typeof tools.validateJsonSchemaValue, 'function');
+  assert.equal(typeof tools.ToolsService.prototype.include, 'function');
+
+  const toolsPipeline = host('@deepseek-ai/dsh-tools/pipeline');
+  assert.equal(typeof toolsPipeline.ToolStep, 'function');
+  assert.equal(typeof toolsPipeline.ToolStep.capture, 'function');
+
+  const llm = host('@deepseek-ai/dsh-llm');
+  assert.equal(typeof llm.createUserMessage, 'function');
+  assert.equal(typeof llm.HarnessError, 'function');
+
+  const session = host('@deepseek-ai/dsh-session');
+  assert.equal(typeof session.SessionId, 'function');
+
+  const sessionStore = host('@deepseek-ai/dsh-session-store');
+  assert.equal(typeof sessionStore.Session, 'function');
+  assert.equal(typeof sessionStore.SessionStore, 'function');
+  assert.equal(typeof sessionStore.appendPluginRecord, 'function');
+
+  const sessionDataPersisted = host('@deepseek-ai/dsh-session-data-persisted');
+  assert.ok(sessionDataPersisted && typeof (sessionDataPersisted.default ?? sessionDataPersisted) === 'function');
+
+  const projection = host('@deepseek-ai/dsh-session-projection');
+  assert.equal(typeof projection.SessionProjectionRegistry, 'function');
+
+  const storageDomain = host('@deepseek-ai/dsh-storage-domain');
+  assert.ok(storageDomain && typeof storageDomain === 'object');
+
+  const scope = host('@deepseek-ai/dsh-scope');
+  assert.equal(typeof scope.scopeOf, 'function');
+  assert.equal(typeof scope.scopeChainOf, 'function');
+
+  const brand = host('@deepseek-ai/dsh-brand');
+  assert.equal(typeof brand.brandString, 'function');
+
+  const agentPreset = host('@deepseek-ai/dsh-agent-preset');
+  assert.equal(typeof (agentPreset.default ?? agentPreset), 'function');
+
+  const presetRegistry = host('@deepseek-ai/dsh-agent-preset-registry');
+  assert.equal(typeof presetRegistry.auditRows, 'function');
+  assert.equal(typeof presetRegistry.leakedServices, 'function');
+
+  const nativeRegistryMod = host('@deepseek-ai/dsh-tool-registry-native');
+  assert.equal(typeof (nativeRegistryMod.apply ?? nativeRegistryMod.default), 'function');
+});
+
+test('2. compaction and subagent runtime prototype contracts', () => {
+  const compactionMod = host('@deepseek-ai/dsh-compaction-basic');
+  const BasicCompactionEngine = compactionMod.BasicCompactionEngine ?? compactionMod.default;
+  assert.equal(typeof BasicCompactionEngine, 'function');
+  assert.equal(typeof BasicCompactionEngine.prototype.compactPressure, 'function');
+  assert.equal(typeof BasicCompactionEngine.prototype.summarize, 'function');
+
+  const subagentMod = host('@deepseek-ai/dsh-subagent');
+  const SubagentRuntime = subagentMod.SubagentRuntime;
+  assert.equal(typeof SubagentRuntime, 'function');
+  for (const method of ['startActivation', 'sendMessage', 'interrupt', 'rootOf', 'namesOf', 'getProvider']) {
+    assert.equal(typeof SubagentRuntime.prototype[method], 'function', `SubagentRuntime.prototype.${method} must exist`);
+  }
+  assert.ok('maxActiveSubagents' in SubagentRuntime.prototype, 'SubagentRuntime.prototype.maxActiveSubagents getter must exist');
+});
+
+test('3. cordis.patch.yml enabled host packages resolve and package.json engines.dsh matches host', async () => {
+  const pkg = JSON.parse(await readFile(join(packageDir, 'package.json'), 'utf8'));
+  const dshPkg = JSON.parse(await readFile(join(dshInstallDir, 'package.json'), 'utf8'));
+  assert.ok(pkg.engines?.dsh, 'package.json must declare engines.dsh');
+  assert.equal(
+    semver.satisfies(dshPkg.version, pkg.engines.dsh, { includePrerelease: true }),
+    true,
+    `Host DSH ${dshPkg.version} must satisfy engines.dsh "${pkg.engines.dsh}"`,
+  );
+  assert.equal(
+    semver.satisfies('0.2.5', pkg.engines.dsh, { includePrerelease: true }),
+    false,
+    'Legacy DSH 0.2.x must be rejected by engines.dsh',
+  );
+
+  const patchRaw = await readFile(join(packageDir, 'cordis.patch.yml'), 'utf8');
+  const jsTag = new yamlMod.Type('tag:yaml.org,2002:js', {
+    kind: 'scalar',
+    construct: (data) => data,
+  });
+  const parsed = yamlMod.load(patchRaw, { schema: yamlMod.DEFAULT_SCHEMA.extend([jsTag]) });
+  const presetRow = parsed.find((item) => Array.isArray(item?.insert))?.insert?.find((row) => row.id === 'preset-antigravity');
+  assert.ok(presetRow, 'preset-antigravity must exist in cordis.patch.yml');
+
+  const loaderCtx = {
+    baseUrl: pathToFileURL(join(dshInstallDir, 'package.json')).href,
+    get: () => undefined,
+  };
+  const evalFn = new Function('ctx', 'expr', 'with (ctx) { return eval(expr); }');
+  const evalDisabled = (expr) => evalFn(loaderCtx, expr);
+
+  const activeRows = collectEnabledPresetRows(presetRow.config?.plugins, evalDisabled);
+  const toolDocRow = activeRows.find((r) => r.id === 'tool-document');
+  assert.ok(toolDocRow && toolDocRow.name === '@deepseek-ai/dsh-tool-document' && toolDocRow.disabled === undefined);
+  assert.equal(
+    presetRow.config?.plugins?.some((r) => r.id === 'tool-office'),
+    false,
+    'Removed DSH 0.2 tool-office entry must not exist in cordis.patch.yml',
+  );
+
+  for (const row of activeRows) {
+    if (typeof row.name !== 'string') continue;
+    if (row.name.startsWith('@deepseek-ai/')) {
+      assert.doesNotThrow(
+        () => host.resolve(row.name),
+        `Enabled cordis.patch.yml host plugin "${row.name}" must resolve against DSH host`,
+      );
+    }
+  }
+});
+
+test('4. lifecycle hook names and client UI slot/service contracts exist in DSH bundle', async () => {
+  const toolText = await readJsTreeText(join(dshScopeDir, 'dsh-tools', 'lib'));
+  assert.ok(toolText.includes('tools/pre-execute'), 'dsh-tools must expose tools/pre-execute');
+  assert.ok(toolText.includes('tools/post-execute'), 'dsh-tools must expose tools/post-execute');
+
+  const loopText = await readJsTreeText(join(dshScopeDir, 'dsh-agent-loop', 'lib'));
+  assert.ok(loopText.includes('agent/pre-step'), 'dsh-agent-loop must expose agent/pre-step');
+  assert.ok(loopText.includes('agent/turn-stopping'), 'dsh-agent-loop must expose agent/turn-stopping');
+  assert.ok(loopText.includes('agent/request-error'), 'dsh-agent-loop must expose agent/request-error');
+
+  const sessionStoreText = await readJsTreeText(join(dshScopeDir, 'dsh-session-store', 'lib'));
+  assert.ok(sessionStoreText.includes('session/event'), 'dsh-session-store must emit session/event');
+
+  const approvalText = await readJsTreeText(join(dshScopeDir, 'dsh-user-approval', 'lib'));
+  assert.ok(approvalText.includes('approval/request'), 'dsh-user-approval must dispatch approval/request');
+
+  const clientUiDirs = [
+    'dsh-client-ui-conversation',
+    'dsh-client-ui-chat',
+    'dsh-client-ui-tool',
+    'dsh-client-ui-sidebar-right',
+    'dsh-client-ui-input-trigger',
+  ];
+  const combinedClientUi = (await Promise.all(
+    clientUiDirs.map((dir) => readJsTreeText(join(dshScopeDir, dir, 'lib'))),
+  )).join('\n');
+
+  for (const token of [
+    'conversation.input.dock',
+    'conversation.chat.commandview',
+    'conversation.chat.node',
+    'tool.call.toolview',
+    'sidebar.right.pane.tab',
+    'sidebar.right.pane.tab.title',
+    'sidebarRight',
+    'sidebarRightTabs',
+    'inputTriggers',
+  ]) {
+    assert.ok(combinedClientUi.includes(token), `Client UI contract "${token}" must exist in DSH UI bundles`);
+  }
+});

@@ -3,7 +3,7 @@
  *
  * These are real implementations, not name-mapped wrappers: they call `ctx.fs`
  * and `ctx.shell` themselves rather than forwarding to the harness's own
- * `read`/`write`/`edit`/`pwsh` tools. That is what makes `StartLine`/`EndLine`,
+ * `read`/`write`/`edit`/`pwsh` tools. That is what makes `StartLine`/`LineCount`,
  * byte-offset continuation, enforced-overwrite and the harness's real command
  * outcomes available instead of only renamed.
  *
@@ -23,7 +23,7 @@ import { loadDefineTool, resolveHostModule } from './adapters.js';
 export const name = 'antigravity-tools';
 export const inject = ['tools', 'fs', 'shell', 'shellEnv', 'workingDirectory', 'jobs', 'agents'];
 
-const READ_MAX_LINES = 800;
+const READ_MAX_LINES = 2000;
 const READ_MAX_BYTES = 46_080;
 const READ_SCAN_BYTES = 2 * 1024 * 1024;
 const READ_INITIAL_SCAN_BYTES = 64 * 1024;
@@ -98,7 +98,10 @@ async function locatePage(read, firstLine, skipBytes) {
 
 async function readTextPage(ctx, target, info, args, signal, checkpoints) {
   const firstLine = readInteger(args.StartLine, 'StartLine', 1, 1);
-  const lastLine = readInteger(args.EndLine, 'EndLine', Infinity, firstLine);
+  const lineCount = readInteger(args.LineCount, 'LineCount', Infinity, 1);
+  const lastLine = lineCount === Infinity || firstLine + lineCount - 1 > Number.MAX_SAFE_INTEGER
+    ? Infinity
+    : firstLine + lineCount - 1;
   const skipBytes = readInteger(args.ByteOffset, 'ByteOffset', 0, 0);
   const read = byteReader(ctx, target, signal);
   const prefix = `${target.targetKey}\0${info.version}\0${firstLine}\0`;
@@ -191,7 +194,7 @@ async function readImage(ctx, target, mediaType, exec) {
 
 const READ_DESCRIPTION = `Read a text file or a PNG, JPEG, GIF, or WebP image, using the session working directory for relative paths.
 
-Text reads return at most 800 lines or 46080 source bytes. StartLine and EndLine are 1-based and inclusive. To continue a truncated result, keep the same line range and pass the returned ByteOffset. The offset is measured from the start of that range.`;
+Text reads return at most ${READ_MAX_LINES} lines or ${READ_MAX_BYTES} source bytes per call. StartLine is 1-based and inclusive; LineCount is the maximum number of lines to read starting at StartLine (omit both to read from the beginning). To continue a truncated result, keep the same StartLine and LineCount and pass the returned ByteOffset (measured from StartLine).`;
 
 const ARTIFACT_METADATA = {
   type: 'object', additionalProperties: false,
@@ -385,9 +388,9 @@ export async function apply(ctx) {
     description: READ_DESCRIPTION,
     parameters: {
       Path: { type: 'string', required: true, description: 'Path of the file to read.' },
-      StartLine: { type: 'integer', description: '1-based first line to read (inclusive). Omit to start at the beginning.' },
-      EndLine: { type: 'integer', description: '1-based last line to read (inclusive). Omit to read through the end.' },
-      ByteOffset: { type: 'integer', description: 'Byte offset returned by a previous truncated read of the same line range.' },
+      StartLine: { type: 'integer', description: '1-based first line to read (inclusive). Omit to start at line 1.' },
+      LineCount: { type: 'integer', description: 'Maximum number of lines to read starting from StartLine. Omit to read up to the per-call cap.' },
+      ByteOffset: { type: 'integer', description: 'Byte offset returned by a previous truncated read with the same StartLine. Omit on initial reads.' },
     },
     output: {
       schema: {

@@ -1,6 +1,6 @@
 {
   "name": "dsh-antigravity-preset",
-  "version": "0.8.5",
+  "version": "0.8.6",
   "description": "Google Antigravity 行为规范与工具集，支持双模型 Orchestrator、原生 Swarm 协作与 9 段式压缩。",
   "keywords": [
     "dsh",
@@ -19,6 +19,9 @@
     "url": "https://github.com/DawnFz/dsh-antigravity-preset/issues"
   },
   "type": "module",
+  "engines": {
+    "dsh": "^0.3.0-rc.1"
+  },
   "exports": {
     ".": "./index.js",
     "./prompt": "./prompt-text.js",

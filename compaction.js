@@ -21,7 +21,7 @@ import { readOrchestratorStateFromSession } from './projections.js';
 export const name = 'compaction-antigravity';
 
 /** Services required before instantiating the compaction backend. */
-export const inject = ['llm', 'tokenMeter', 'sessions'];
+export const inject = ['llm', 'tokenMeter', 'sessions', 'sessionProjections'];
 
 const COMPACTION_BASIC_SPECIFIER = '@deepseek-ai/dsh-compaction-basic';
 
@@ -181,9 +181,12 @@ export function createAntigravityCompactionEngineClass(BasicCompactionEngine, lo
       }
 
       const orchState = readOrchestratorStateFromSession(agent?.session);
-      const softThreshold = orchState?.enabled === true ? orchState.compactThresholdTokens : null;
+      const configuredTokens = orchState?.enabled === true ? orchState.compactThresholdTokens : null;
+      const configuredRatio = orchState?.enabled === true ? orchState.compactThresholdRatio : null;
       const target = header?.config;
-      if (typeof softThreshold !== 'number' || softThreshold <= 0 || !target?.provider || !target?.model) {
+      const hasCustomTokens = typeof configuredTokens === 'number' && configuredTokens > 0;
+      const hasCustomRatio = typeof configuredRatio === 'number' && configuredRatio > 0;
+      if ((!hasCustomTokens && !hasCustomRatio) || !target?.provider || !target?.model) {
         return baseCompactPressure.call(this, agent, header, signal, requireBelowThreshold);
       }
 
@@ -198,15 +201,17 @@ export function createAntigravityCompactionEngineClass(BasicCompactionEngine, lo
         ? baseConfig.modelPolicies.find((policy) => policy.provider === target.provider && policy.model === target.model)
         : undefined;
       const baseRatio = baseOverride?.thresholdRatio ?? baseConfig.thresholdRatio ?? 0.8;
-      if (softThreshold >= Math.floor(contextWindow * baseRatio)) {
+      const softThreshold = hasCustomRatio
+        ? Math.floor(contextWindow * configuredRatio)
+        : configuredTokens;
+      if (!Number.isFinite(softThreshold) || softThreshold < 1024 || softThreshold >= Math.floor(contextWindow * baseRatio)) {
         return baseCompactPressure.call(this, agent, header, signal, requireBelowThreshold);
       }
 
       const softRatio = Math.max(0.01, Math.min(baseRatio, (softThreshold + 0.1) / contextWindow));
-      const softRetainTokens = Math.max(
-        4096,
-        Math.min(48000, Math.floor(softThreshold * 0.15), softThreshold - 4096),
-      );
+      const maxRetain = Math.max(0, softThreshold - Math.min(4096, Math.floor(softThreshold * 0.5)));
+      const desiredRetain = Math.min(48000, Math.floor(softThreshold * 0.15));
+      const softRetainTokens = Math.min(maxRetain, Math.max(Math.min(4096, maxRetain), desiredRetain));
       const softPolicies = Array.isArray(baseConfig.modelPolicies)
         ? baseConfig.modelPolicies.map((policy) => {
           const policyCopy = {

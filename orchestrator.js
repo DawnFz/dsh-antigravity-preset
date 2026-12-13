@@ -15,7 +15,7 @@
  * @module dsh-antigravity-preset/orchestrator
  */
 
-import { loadDefineTool, resolveHostModule } from './adapters.js';
+import { loadDefineTool, loadSessionRecordApi, registerConditionalTool, resolveHostModule } from './adapters.js';
 import {
   STORAGE_DOMAIN_NAME,
   acquireDefaultsDomain,
@@ -27,7 +27,9 @@ import {
   writeOrchestratorDefaults,
 } from './llm-routes.js';
 import {
+  MAX_ORCHESTRATOR_COMPACT_RATIO,
   MAX_ORCHESTRATOR_COMPACT_TOKENS,
+  MIN_ORCHESTRATOR_COMPACT_RATIO,
   MIN_ORCHESTRATOR_COMPACT_TOKENS,
   ORCHESTRATOR_EVENTS,
   createOrchestratorProjection,
@@ -81,7 +83,7 @@ const COMMAND_USAGE = [
   '  /orchestrator set planner|executor <route>   Update & save default route',
   '  /orchestrator config auto-review on|off      Toggle post-edit auto-review',
   '  /orchestrator config friction <1-10>         Set consecutive failure threshold',
-  '  /orchestrator config compact <tokens|off>    Set auto-compact threshold (default 300k)',
+  '  /orchestrator config compact <tokens|percent%|off>  Set auto-compact threshold (e.g. 300k, 50%, off)',
   '  /orchestrator phase planning|executing       Manually switch active phase',
 ].join('\n');
 
@@ -98,15 +100,27 @@ function isRootAgent(agent) {
 
 function parseCompactThreshold(raw) {
   const text = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  const minPct = Math.round(MIN_ORCHESTRATOR_COMPACT_RATIO * 100);
+  const maxPct = Math.round(MAX_ORCHESTRATOR_COMPACT_RATIO * 100);
   if (!text) {
-    throw new Error(`Invalid compact threshold. Use <${MIN_ORCHESTRATOR_COMPACT_TOKENS}-${MAX_ORCHESTRATOR_COMPACT_TOKENS}> (e.g. 300k) or off.`);
+    throw new Error(
+      `Invalid compact threshold. Use <${MIN_ORCHESTRATOR_COMPACT_TOKENS}-${MAX_ORCHESTRATOR_COMPACT_TOKENS}> (e.g. 300k), <${minPct}%-${maxPct}%> (e.g. 50%), or off.`,
+    );
   }
   if (text === 'off' || text === 'none' || text === '0' || text === 'disable' || text === 'disabled') {
-    return null;
+    return { tokens: null, ratio: null };
+  }
+  const pctMatch = /^(\d+(?:\.\d+)?)\s*%$/.exec(text);
+  if (pctMatch) {
+    const pct = Number(pctMatch[1]);
+    if (!Number.isFinite(pct) || pct < minPct || pct > maxPct) {
+      throw new Error(`Compact threshold percentage must be between ${minPct}% and ${maxPct}%, or off.`);
+    }
+    return { tokens: null, ratio: Math.round(pct * 100) / 10000 };
   }
   const match = /^(\d+(?:\.\d+)?)\s*([km])?$/.exec(text);
   if (!match) {
-    throw new Error(`Invalid compact threshold "${raw}". Expected e.g. 300k, 250000, 1m, or off.`);
+    throw new Error(`Invalid compact threshold "${raw}". Expected e.g. 300k, 250000, 1m, 50%, or off.`);
   }
   const num = Number(match[1]);
   const unit = match[2];
@@ -117,13 +131,35 @@ function parseCompactThreshold(raw) {
       `Compact threshold must be between ${MIN_ORCHESTRATOR_COMPACT_TOKENS} (64k) and ${MAX_ORCHESTRATOR_COMPACT_TOKENS} (2000k), or off.`,
     );
   }
-  return value;
+  return { tokens: value, ratio: null };
 }
 
-function formatCompactThreshold(tokens) {
+function formatCompactThreshold(tokens, ratio = null) {
+  if (typeof ratio === 'number' && Number.isFinite(ratio)) {
+    const pct = Math.round(ratio * 10000) / 100;
+    return `${pct}%`;
+  }
   if (tokens === null) return 'off';
   if (!Number.isInteger(tokens)) return String(tokens);
   return tokens % 1000 === 0 ? `${tokens / 1000}k` : String(tokens);
+}
+
+function resolveEffectiveCompactConfig(state, savedDefaults) {
+  if (state.enabled) {
+    return {
+      compactThresholdTokens: state.compactThresholdTokens,
+      compactThresholdRatio: state.compactThresholdRatio,
+    };
+  }
+  if (savedDefaults.compactThresholdRatio !== undefined || savedDefaults.compactThresholdTokens !== undefined) {
+    const ratio = savedDefaults.compactThresholdRatio ?? null;
+    const tokens = ratio !== null ? null : (savedDefaults.compactThresholdTokens ?? null);
+    return { compactThresholdTokens: tokens, compactThresholdRatio: ratio };
+  }
+  return {
+    compactThresholdTokens: state.compactThresholdTokens,
+    compactThresholdRatio: state.compactThresholdRatio,
+  };
 }
 
 function buildOrchestratorRuntimeContext(state) {
@@ -218,11 +254,7 @@ function formatStatusReport(state, savedDefaults) {
   const frictionThreshold = state.enabled
     ? state.frictionThreshold
     : (savedDefaults.frictionThreshold ?? state.frictionThreshold);
-  const compactThresholdTokens = state.enabled
-    ? state.compactThresholdTokens
-    : (savedDefaults.compactThresholdTokens !== undefined
-      ? savedDefaults.compactThresholdTokens
-      : state.compactThresholdTokens);
+  const { compactThresholdTokens, compactThresholdRatio } = resolveEffectiveCompactConfig(state, savedDefaults);
 
   const headerLine = state.enabled
     ? `Orchestrator: ON (phase: ${state.phase}) | Planner: ${formatRoute(planner)} | Executor: ${formatRoute(executor)}`
@@ -230,7 +262,7 @@ function formatStatusReport(state, savedDefaults) {
 
   return [
     headerLine,
-    `Auto-review after edits: ${autoReview ? 'on' : 'off'} | Friction threshold: ${frictionThreshold} | Auto-compact: ${formatCompactThreshold(compactThresholdTokens)} | Session handoffs: ${state.handoffCount}`,
+    `Auto-review after edits: ${autoReview ? 'on' : 'off'} | Friction threshold: ${frictionThreshold} | Auto-compact: ${formatCompactThreshold(compactThresholdTokens, compactThresholdRatio)} | Session handoffs: ${state.handoffCount}`,
     ...(state.lastTransition ? [`Last transition: ${state.lastTransition.from} -> ${state.lastTransition.to} (${state.lastTransition.kind}: ${state.lastTransition.reason || 'n/a'})`] : []),
     '',
     COMMAND_USAGE,
@@ -252,7 +284,7 @@ export async function apply(ctx) {
     loadDefineTool(ctx),
     resolveHostModule(ctx, 'zod'),
     resolveHostModule(ctx, '@deepseek-ai/dsh-llm'),
-    resolveHostModule(ctx, '@deepseek-ai/dsh-session').catch(() => ({})),
+    loadSessionRecordApi(ctx),
     resolveHostModule(ctx, '@deepseek-ai/dsh-brand').catch(() => ({ brandString: (s) => s })),
     resolveHostModule(ctx, '@deepseek-ai/dsh-scope').catch(() => ({})),
   ]);
@@ -305,7 +337,15 @@ export async function apply(ctx) {
   const getTracker = (session) => {
     let tracker = frictionBySession.get(session);
     if (!tracker) {
-      tracker = { consecutiveErrors: 0, editCounts: new Map(), recentErrors: [] };
+      tracker = {
+        consecutiveErrors: 0,
+        editCounts: new Map(),
+        recentErrors: [],
+        mutatedSinceLastFailure: false,
+        lastMutatedTarget: null,
+        oscillationCount: 0,
+        oscillationTargets: new Set(),
+      };
       frictionBySession.set(session, tracker);
     }
     return tracker;
@@ -316,6 +356,10 @@ export async function apply(ctx) {
     tracker.consecutiveErrors = 0;
     tracker.editCounts.clear();
     tracker.recentErrors.length = 0;
+    tracker.mutatedSinceLastFailure = false;
+    tracker.lastMutatedTarget = null;
+    tracker.oscillationCount = 0;
+    tracker.oscillationTargets.clear();
   };
 
   async function ensureDefaultsDomain() {
@@ -329,7 +373,7 @@ export async function apply(ctx) {
   function registerClosedTool(definition, options) {
     const tool = defineTool(definition);
     tool.parameters.additionalProperties = false;
-    ctx.tools.register(tool, options);
+    registerConditionalTool(ctx, tool, options?.when);
   }
 
   // ── System Prompt Section (100% static when ON) & Dynamic Runtime Context ───
@@ -535,8 +579,10 @@ export async function apply(ctx) {
         recordEvent(exec.agent.session, ORCHESTRATOR_EVENTS.mutated, {});
       }
       const target = mutationTargetPath(exec.arguments);
+      tracker.mutatedSinceLastFailure = true;
       if (target) {
         tracker.editCounts.set(target, (tracker.editCounts.get(target) ?? 0) + 1);
+        tracker.lastMutatedTarget = target;
       }
     }
 
@@ -545,14 +591,32 @@ export async function apply(ctx) {
       tracker.consecutiveErrors += 1;
       tracker.recentErrors.push({ tool: exec.name, summary });
       if (tracker.recentErrors.length > 4) tracker.recentErrors.shift();
+      if (tracker.mutatedSinceLastFailure) {
+        tracker.oscillationCount += 1;
+        if (tracker.lastMutatedTarget) {
+          tracker.oscillationTargets.add(tracker.lastMutatedTarget);
+        }
+        tracker.mutatedSinceLastFailure = false;
+      }
     } else if (!ORCHESTRATOR_TOOLS.has(exec.name)) {
       tracker.consecutiveErrors = 0;
+      if (SHELL_TOOLS.has(exec.name)) {
+        tracker.oscillationCount = 0;
+        tracker.oscillationTargets.clear();
+        tracker.mutatedSinceLastFailure = false;
+      }
     }
 
     const hotFile = [...tracker.editCounts.entries()].find(([, count]) => count >= HOT_FILE_EDIT_THRESHOLD);
+    const oscillationThreshold = Math.max(2, state.frictionThreshold);
     let frictionReason = null;
     if (tracker.consecutiveErrors >= state.frictionThreshold) {
       frictionReason = `${tracker.consecutiveErrors} consecutive tool failures`;
+    } else if (failed && tracker.oscillationCount >= oscillationThreshold) {
+      const targetsNote = tracker.oscillationTargets.size > 0
+        ? ` on ${[...tracker.oscillationTargets].slice(0, 3).join(', ')}`
+        : '';
+      frictionReason = `edit-fail oscillation (${tracker.oscillationCount} cycles${targetsNote})`;
     } else if (failed && hotFile) {
       frictionReason = `repeated edits (${hotFile[1]}x) to ${hotFile[0]} with ongoing errors`;
     }
@@ -789,11 +853,7 @@ export async function apply(ctx) {
           const frictionThreshold = state.enabled
             ? state.frictionThreshold
             : (saved.frictionThreshold ?? state.frictionThreshold);
-          const compactThresholdTokens = state.enabled
-            ? state.compactThresholdTokens
-            : (saved.compactThresholdTokens !== undefined
-              ? saved.compactThresholdTokens
-              : state.compactThresholdTokens);
+          const { compactThresholdTokens, compactThresholdRatio } = resolveEffectiveCompactConfig(state, saved);
 
           if (plannerSpec !== undefined || executorSpec !== undefined) {
             await writeOrchestratorDefaults(domain, { planner, executor });
@@ -807,6 +867,7 @@ export async function apply(ctx) {
             autoReview,
             frictionThreshold,
             compactThresholdTokens,
+            compactThresholdRatio,
             expectedRoute: planner,
           });
           agent.model.select(planner);
@@ -823,7 +884,7 @@ export async function apply(ctx) {
               `Orchestrator enabled (phase: planning) | Planner: ${formatRoute(planner)} | Executor: ${formatRoute(executor)}`,
               `- Planner: ${formatRoute(planner)}`,
               `- Executor: ${formatRoute(executor)}`,
-              `- Auto-review after edits: ${autoReview ? 'on' : 'off'} | Friction threshold: ${frictionThreshold} | Auto-compact: ${formatCompactThreshold(compactThresholdTokens)}`,
+              `- Auto-review after edits: ${autoReview ? 'on' : 'off'} | Friction threshold: ${frictionThreshold} | Auto-compact: ${formatCompactThreshold(compactThresholdTokens, compactThresholdRatio)}`,
               ...(identicalNote ? [identicalNote] : []),
             ].join('\n'),
           };
@@ -883,19 +944,29 @@ export async function apply(ctx) {
             } catch (error) {
               return { kind: 'error', text: error instanceof Error ? error.message : String(error) };
             }
-            await writeOrchestratorDefaults(domain, { compactThresholdTokens: parsed });
-            if (state.enabled) recordEvent(agent.session, ORCHESTRATOR_EVENTS.config, { compactThresholdTokens: parsed });
-            const display = formatCompactThreshold(parsed);
+            await writeOrchestratorDefaults(domain, {
+              compactThresholdTokens: parsed.tokens,
+              compactThresholdRatio: parsed.ratio,
+            });
+            if (state.enabled) {
+              recordEvent(agent.session, ORCHESTRATOR_EVENTS.config, {
+                compactThresholdTokens: parsed.tokens,
+                compactThresholdRatio: parsed.ratio,
+              });
+            }
+            const display = formatCompactThreshold(parsed.tokens, parsed.ratio);
             return {
               kind: 'success',
-              text: parsed === null
+              text: parsed.tokens === null && parsed.ratio === null
                 ? 'Orchestrator auto-compact override disabled (using native model window threshold).'
-                : `Orchestrator auto-compact threshold set to ${display} (${parsed} tokens).`,
+                : parsed.ratio !== null
+                  ? `Orchestrator auto-compact threshold set to ${display} of active model context window.`
+                  : `Orchestrator auto-compact threshold set to ${display} (${parsed.tokens} tokens).`,
             };
           }
           return {
             kind: 'error',
-            text: 'Usage: /orchestrator config auto-review on|off | friction <1-10> | compact <tokens|off>',
+            text: 'Usage: /orchestrator config auto-review on|off | friction <1-10> | compact <tokens|percent%|off>',
           };
         }
 

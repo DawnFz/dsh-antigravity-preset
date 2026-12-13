@@ -6,7 +6,9 @@
 
 import { resolveHostModule } from './adapters.js';
 import {
+  MAX_ORCHESTRATOR_COMPACT_RATIO,
   MAX_ORCHESTRATOR_COMPACT_TOKENS,
+  MIN_ORCHESTRATOR_COMPACT_RATIO,
   MIN_ORCHESTRATOR_COMPACT_TOKENS,
   normalizeRoute,
 } from './projections.js';
@@ -40,6 +42,11 @@ export function createStorageDomainSpec(zod, { defineDomain, domainTable }) {
     compactThresholdTokens: zod.number().int()
       .min(MIN_ORCHESTRATOR_COMPACT_TOKENS)
       .max(MAX_ORCHESTRATOR_COMPACT_TOKENS)
+      .nullable()
+      .optional(),
+    compactThresholdRatio: zod.number()
+      .min(MIN_ORCHESTRATOR_COMPACT_RATIO)
+      .max(MAX_ORCHESTRATOR_COMPACT_RATIO)
       .nullable()
       .optional(),
     defaultWorktree: zod.boolean().optional(),
@@ -140,6 +147,9 @@ export async function writeOrchestratorDefaults(domain, patch) {
   }
   if (patch.compactThresholdTokens !== undefined) {
     next.compactThresholdTokens = patch.compactThresholdTokens;
+  }
+  if (patch.compactThresholdRatio !== undefined) {
+    next.compactThresholdRatio = patch.compactThresholdRatio;
   }
   if (domain) {
     await domain.table(DEFAULTS_TABLE).put(ORCHESTRATOR_DEFAULTS_KEY, next);

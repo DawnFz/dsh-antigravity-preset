@@ -2,6 +2,25 @@
 
 All notable changes to `dsh-antigravity-preset` are documented in this file.
 
+## [0.8.6] - 2026-12-13
+
+### Added
+- **声明 DSH `^0.3.0-rc.1` 宿主版本要求与契约测试（`package.json` / `host-contract.test.mjs`）**：在 `package.json` 中新增 `"engines": { "dsh": "^0.3.0-rc.1" }` 供插件市场识别宿主兼容性；新增 `host-contract.test.mjs`（4 项测试）校验宿主导出、压缩/子智能体原型、`cordis.patch.yml` 包解析及 UI 槽位服务。
+- **步骤清单胶囊折叠与正文边界自动下沉（`client.js`）**：
+  - 将步骤卡标题升级为浅底圆角胶囊按钮（展示汇总状态图标与完成计数，如 `4/4 步骤`），支持随时点击展开/收起；运行中默认展开，本轮结束后（含正常完成与报错中断）自动折叠为紧凑胶囊，完整保留每轮历史步骤且避免中断续跑时上下叠出两张大清单。
+  - 连续工具调用与思考期间步骤卡保持稳定不跳动，避免切分下方实时状态条；仅在模型输出可见正文后自动下沉到正文正下方、后续工具调用上方，且不越过最终答复（同时兼容历史会话分页回放）。
+- **Orchestrator 百分比软自动压缩与反复改错回退护栏（`orchestrator.js` / `llm-routes.js` / `projections.js` / `compaction.js`）**：`/orchestrator config compact` 扩展支持 `<tokens|percent%|off>`（`10%`–`95%`）并持久化保存，按当前模型上下文窗口动态换算软压缩阈值并自适应保护小窗口尾部保留量；摩擦检测新增同一文件反复编辑失败震荡识别，触发后自动退回规划模型重规划。
+- **Swarm 未合并提交保护、看板查询与星网双环布局优化（`swarm.js` / `swarm-worktree.js` / `client.js`）**：
+  - `kill` 与 `/swarm off` 新增未合并提交保护，默认拒绝删除存在未合并提交的工作树（需先 `land` 合并或显式传入 `force: true`）；`land` 合并结果返回目标分支名。
+  - `swarm(action="board", limit?)` 支持按需查询最近 `1`–`50` 条消息（默认 `20`，单条裁剪 160 字符）；`swarm(action="status")` 透出配置上限、宿主并发上限与实际生效上限（`configuredMaxWorkers` / `hostMaxActiveSubagents` / `effectiveMaxWorkers`）。
+  - 星网关系图升级为**同心双环布局与静默节点折叠**：默认折叠无通信关联的已终止历史成员，将活跃成员紧凑排布于内环、有通信记录的已终止成员错位排布于外环，并在画布右上角提供 `仅活跃 / 默认 / 全部` 筛选切换；`/swarm <task>` 任务标题与 `SwarmDock` 状态条统一按 35 字符截断并固定右侧统计区防挤压。
+
+### Changed & Fixed
+- **适配 DSH `0.3.0-rc.1` 基线变更（`cordis.patch.yml` / `adapters.js` / `focus.js` / `compaction.js` / `orchestrator.js` / `swarm.js`）**：将宿主已移除的 `tool-office` 替换为 `tool-document`（`@deepseek-ai/dsh-tool-document`）；会话记录读写统一接入 `@deepseek-ai/dsh-session-store`；条件工具改用 `ctx.tools.include(...)` 动态控制可见性；为压缩引擎补齐 `sessionProjections` 依赖。
+- **`read_file` 参数重构与行数上限提升（`tools.js` / `prompt-text.js` / `README*.md`）**：以 `LineCount` 替代易填反的 `EndLine`，单次读取上限由 `800` 行提升至 `2000` 行（保留 `46080` 字节硬上限与 `ByteOffset` 续读）。
+- **Swarm 并发派发与权限边界加固（`swarm.js`）**：Swarm 开启期间同步拦截 `workflow` 绕过；加固 `verifier` / `monitor` 只读权限；严格校验 `fork` 目标并在回退时给出明确提示；并发派生增加同步槽位预留防超限；关闭释放前等待子智能体进入空闲状态。
+- **单元测试扩展至 65 项**：`host-contract.test.mjs`（4 项）、`tools.test.mjs`（17 项）、`orchestrator.test.mjs`（19 项）、`swarm.test.mjs`（25 项）。
+
 ## [0.8.5] - 2026-12-06
 
 ### Added

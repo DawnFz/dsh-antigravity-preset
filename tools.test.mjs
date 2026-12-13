@@ -106,7 +106,7 @@ async function call(name, args, execution = exec()) {
 test('registers exactly the requested tools with closed original signatures', async () => {
   const keys = Object.fromEntries([...definitions].map(([name, def]) => [name, Object.keys(def.parameters.properties)]));
   assert.deepEqual(keys, {
-    read_file: ['Path', 'StartLine', 'EndLine', 'ByteOffset'],
+    read_file: ['Path', 'StartLine', 'LineCount', 'ByteOffset'],
     write_file: ['Path', 'Content', 'Overwrite', 'Append', 'ArtifactMetadata'],
     edit_file: ['Path', 'Target', 'Replacement', 'ArtifactMetadata'],
     run_command: ['command', 'summary', 'waitMs', 'isDaemon', 'notificationTimeoutSeconds'],
@@ -117,30 +117,31 @@ test('registers exactly the requested tools with closed original signatures', as
   await assert.rejects(call('run_command', { command: 'exit 0', BypassSandbox: true }), { code: 'INVALID_ARGS' });
 });
 
-test('inclusive line ranges stop on EndLine and clip to EOF', async () => {
+test('line count ranges stop after LineCount lines and clip to EOF', async () => {
   await writeFile(join(root, 'range.txt'), 'first\nsecond\nthird');
-  const picked = await call('read_file', { Path: 'range.txt', StartLine: 2, EndLine: 2 });
+  const picked = await call('read_file', { Path: 'range.txt', StartLine: 2, LineCount: 1 });
   assert.match(picked.value.content, /2: second$/);
   assert.equal(picked.value.truncated, false);
   assert.equal(picked.meta.path, join(root, 'range.txt'));
-  assert.match((await call('read_file', { Path: 'range.txt', StartLine: 2, EndLine: 50 })).value.content, /2: second\n3: third$/);
-  await assert.rejects(call('read_file', { Path: 'range.txt', StartLine: 3, EndLine: 2 }), /EndLine/);
+  assert.match((await call('read_file', { Path: 'range.txt', StartLine: 2, LineCount: 50 })).value.content, /2: second\n3: third$/);
+  await assert.rejects(call('read_file', { Path: 'range.txt', StartLine: 2, LineCount: 0 }), /LineCount/);
+  await assert.rejects(call('read_file', { Path: 'range.txt', StartLine: 2, EndLine: 3 }), { code: 'INVALID_ARGS' });
 });
 
-test('800-line pagination uses raw CRLF offsets relative to StartLine and resumes with absolute numbering', async () => {
-  const rows = Array.from({ length: 1900 }, (_, i) => `row ${i + 1}`);
+test('2000-line pagination uses raw CRLF offsets relative to StartLine and resumes with absolute numbering', async () => {
+  const rows = Array.from({ length: 2600 }, (_, i) => `row ${i + 1}`);
   await writeFile(join(root, 'crlf.txt'), `${rows.join('\r\n')}\r\n`);
-  const args = { Path: 'crlf.txt', StartLine: 101, EndLine: 1300 };
+  const args = { Path: 'crlf.txt', StartLine: 101, LineCount: 2400 };
   const page = (await call('read_file', args)).value;
-  assert.equal(page.content.match(/^\d+: /gm).length, 800);
-  assert.equal(page.byteOffset, Buffer.byteLength(`${rows.slice(100, 900).join('\r\n')}\r\n`));
+  assert.equal(page.content.match(/^\d+: /gm).length, 2000);
+  assert.equal(page.byteOffset, Buffer.byteLength(`${rows.slice(100, 2100).join('\r\n')}\r\n`));
   const marker = rangeReads.length;
   const next = (await call('read_file', { ...args, ByteOffset: page.byteOffset })).value;
-  assert.match(next.content, /\n901: row 901\n/);
-  assert.match(next.content, /1300: row 1300$/);
-  assert.doesNotMatch(next.content, /1301:/);
+  assert.match(next.content, /\n2101: row 2101\n/);
+  assert.match(next.content, /2500: row 2500$/);
+  assert.doesNotMatch(next.content, /2501:/);
   assert.equal(next.truncated, false);
-  assert.deepEqual(rangeReads.slice(marker).map((read) => read.offset), [Buffer.byteLength(`${rows.slice(0, 900).join('\r\n')}\r\n`)]);
+  assert.deepEqual(rangeReads.slice(marker).map((read) => read.offset), [Buffer.byteLength(`${rows.slice(0, 2100).join('\r\n')}\r\n`)]);
 });
 
 test('long UTF-8 lines keep a byte-exact cursor and an unnumbered continuation fragment', async () => {
@@ -273,7 +274,7 @@ test('caller cancellation stops and removes the in-progress command', async () =
   assert.equal(app.jobs.list().length, 0);
 });
 
-async function loadClient() {
+async function loadClient(react = {}) {
   let client, definition;
   const slots = new Map();
   const locales = new Map();
@@ -282,7 +283,7 @@ async function loadClient() {
   assert.equal(client.id, 'dsh-antigravity-preset');
   client.factory((name) => {
     assert.equal(name, 'react');
-    return {};
+    return react;
   }).apply({
     effect: (callback) => callback(), locale: { register: (name, value) => locales.set(name, value) },
     uiConversation: { events: { register(value) { definition = value; } } },
@@ -309,37 +310,289 @@ test('five-status checklist is persisted and the Web module contributes one repl
   assert.ok(slots.has(`conversation.chat.node:${definition.kind}`));
   assert.match(script, /prefers-reduced-motion: reduce/);
 
-  const startCall = (id, seq, turn = 3) => ({ type: 'tool/call', seq, data: { turn, callId: id, name: 'update_steps' } });
-  const finishCall = (id, seq, meta, isError = false) => ({ type: 'tool/result', seq, data: { turn: 3, message: { source: { callId: id }, isError }, meta } });
-  const start = { event: startCall('a', 10), location: { kind: 'step', step: { step: 1 }, turn: { turn: 3 } } };
+  const startTurn = (seq, turn = 3) => ({ type: 'turn/start', seq, data: { turn } });
+  const startStep = (seq, step = 1, turn = 3) => ({ type: 'step/start', seq, data: { turn, step } });
+  const startCall = (id, seq, turn = 3, name = 'update_steps') => ({ type: 'tool/call', seq, data: { turn, callId: id, name } });
+  const finishCall = (id, seq, meta, isError = false, turn = 3) => ({
+    type: 'tool/result', seq, data: { turn, message: { source: { callId: id }, isError }, meta },
+  });
+  const assistantMsg = (seq, content, turn = 3) => ({ type: 'assistant/message', seq, data: { turn, message: { content } } });
+  const endTurn = (seq, turn = 3) => ({ type: 'turn/end', seq, data: { turn } });
+
+  const turnLocation = { kind: 'turn', turn: { turn: 3 } };
+  const stepLocation = (step) => ({ kind: 'step', step: { step }, turn: { turn: 3 } });
+  const start = { event: startTurn(8), location: turnLocation };
   const context = { start, key: 'antigravity-steps:3', id: '3', state: definition.start({}, start) };
   const push = (event) => { context.state = definition.update(context, { event }); };
-  assert.equal(definition.match['tool/call'](start.event).id, '3');
-  assert.equal(definition.match['tool/call'](startCall('a', 30, 4)).id, '4');
-  assert.equal(definition.match['tool/call']({ data: { name: 'some-other-tool' } }), null);
+
+  const plain = (value) => (value && typeof value === 'object' ? { ...value } : value);
+  assert.deepEqual(plain(definition.match['turn/start'](start.event)), { id: '3', role: 'start' });
+  assert.deepEqual(plain(definition.match['turn/start'](startTurn(30, 4))), { id: '4', role: 'start' });
+  assert.deepEqual(plain(definition.match['step/start'](startStep(9))), { id: '3', role: 'update' });
+  assert.deepEqual(plain(definition.match['tool/call'](startCall('a', 11))), { id: '3', role: 'update' });
+  assert.equal(definition.match['tool/call'](startCall('f1', 10, 3, 'update_focus')), null);
+  assert.equal(definition.match['tool/call']({ data: { turn: 3, name: 'some-other-tool' } }), null);
+  assert.deepEqual(plain(definition.match['assistant/message'](assistantMsg(10, [{ type: 'text', text: 'Intro' }]))), { id: '3', role: 'update' });
+  assert.equal(definition.match['assistant/message'](assistantMsg(10, [{ type: 'reasoning', text: 'Thinking' }])), null);
+  assert.equal(definition.match['assistant/message'](assistantMsg(10, [{ type: 'tool-call', id: 'tc0', name: 'read_file' }])), null);
+  assert.equal(definition.match['assistant/message'](assistantMsg(10, [{ type: 'text', text: '   \n' }])), null);
+  assert.deepEqual(plain(definition.match['turn/end'](endTurn(41))), { id: '3', role: 'update' });
+
+  const success = finishCall('a', 13, result.meta);
+  assert.deepEqual(plain(definition.match['tool/result'](success)), { id: '3', role: 'update' });
+  assert.equal(definition.match['tool/result'](finishCall('a', 13, result.meta, true)), null);
+  assert.equal(definition.match['tool/result'](finishCall('a', 13, { steps: [] })), null);
+  assert.equal(definition.match['tool/result'](finishCall('a', 13, { steps: [{ title: 'invalid', status: 'unknown' }] })), null);
+
+  const proseWithTool = assistantMsg(22, [
+    { type: 'text', text: 'Phase 1 complete.' },
+    { type: 'tool-call', id: 'tc1', name: 'run_command' },
+  ]);
+  const textOnlyProse = assistantMsg(30, [{ type: 'text', text: 'Waiting for follow-up.' }]);
+  assert.equal(definition.publication({ event: startTurn(8) }), 'none');
+  assert.equal(definition.publication({ event: startCall('a', 11) }), 'none');
+  assert.equal(definition.publication({ event: textOnlyProse }), 'none');
+  assert.equal(definition.publication({ event: proseWithTool }), 'immediate');
+  assert.equal(definition.publication({ event: success }), 'immediate');
+  assert.equal(definition.publication({ event: startStep(9) }), 'immediate');
+  assert.equal(definition.publication({ event: endTurn(41) }), 'immediate');
+
+  // Pre-steps silence (including intro prose before first update_steps result)
+  assert.equal(definition.buildViewNode(context), null);
+  push(startStep(9));
+  push(assistantMsg(10, [{ type: 'text', text: 'Intro' }, { type: 'tool-call', id: 'tc0', name: 'update_steps' }]));
+  push(startCall('a', 11));
+  push(finishCall('other-tool', 12, result.meta));
   assert.equal(definition.buildViewNode(context), null);
 
-  const success = finishCall('a', 11, result.meta);
-  assert.equal(definition.match['tool/result'](success).id, '3');
-  assert.equal(definition.match['tool/result'](finishCall('a', 11, result.meta, true)), null);
-  assert.equal(definition.match['tool/result'](finishCall('a', 11, { steps: [{ title: 'invalid', status: 'unknown' }] })), null);
-  push(finishCall('other-tool', 11, result.meta));
-  assert.equal(definition.buildViewNode(context), null);
+  // Pure tool/thinking steps stay pinned without splitting the live status bar
   push(success);
   const live = definition.buildViewNode(context);
   assert.equal(live.groupTree, 'turn');
+  assert.equal(live.anchorSeq, 13);
   assert.equal(live.data.running, true);
   assert.deepEqual(live.data.steps, steps);
 
-  push(startCall('b', 12));
-  push(finishCall('b', 13, { steps: [steps[2]] }));
+  push(startStep(15, 2));
+  push(assistantMsg(16, [
+    { type: 'reasoning', text: 'Still checking' },
+    { type: 'tool-call', id: 'tc-steps-2', name: 'update_steps' },
+  ]));
+  push(startCall('b', 17));
+  push(finishCall('b', 18, { steps: [steps[2]] }));
+  push(startStep(20, 3));
   const latest = definition.buildViewNode(context);
   assert.equal(latest.key, live.key);
-  assert.equal(latest.anchorSeq, 11);
+  assert.equal(latest.anchorSeq, 13);
   assert.deepEqual(latest.data.steps, [steps[2]]);
-  push({ type: 'turn/end', seq: 14, data: { turn: 3 } });
-  assert.equal(definition.buildViewNode(context).data.running, false);
-  assert.equal(definition.start({}, { event: startCall('c', 30, 4) }).steps, null);
+
+  // Prose + tool-call moves card directly below prose (seq + 0.01) and above tool calls (seq + 1+)
+  push(proseWithTool);
+  const afterProse = definition.buildViewNode(context);
+  assert.equal(afterProse.key, live.key);
+  assert.equal(afterProse.anchorSeq, 22.01);
+
+  push(startStep(25, 4));
+  push(startCall('c', 26));
+  push(finishCall('c', 27, { steps }));
+  const afterToolUpdate = definition.buildViewNode(context);
+  assert.equal(afterToolUpdate.anchorSeq, 22.01);
+  assert.deepEqual(afterToolUpdate.data.steps, steps);
+
+  // Text-only prose defers move until a subsequent step starts (stays above final reply on turn/end)
+  push(textOnlyProse);
+  assert.equal(definition.buildViewNode(context).anchorSeq, 22.01);
+  push(startStep(32, 5));
+  assert.equal(definition.buildViewNode(context).anchorSeq, 30.01);
+
+  push(assistantMsg(40, [{ type: 'text', text: 'All done.' }]));
+  assert.equal(definition.buildViewNode(context).anchorSeq, 30.01);
+  push(endTurn(41));
+  const finished = definition.buildViewNode(context);
+  assert.equal(finished.data.running, false);
+  assert.equal(finished.anchorSeq, 30.01);
+
+  push(assistantMsg(42, [{ type: 'text', text: 'Stray' }, { type: 'tool-call', id: 'tc-stray', name: 'read_file' }]));
+  push(startStep(43, 6));
+  assert.equal(definition.buildViewNode(context).anchorSeq, 30.01);
+
+  const partialNode = definition.buildViewNode({
+    key: 'antigravity-steps:9',
+    id: '9',
+    matches: [
+      { event: startCall('p1', 100, 9), location: stepLocation(1) },
+      { event: finishCall('p1', 101, result.meta, false, 9), location: stepLocation(1) },
+      {
+        event: assistantMsg(105, [{ type: 'text', text: 'Mid-turn update' }, { type: 'tool-call', id: 'p-tc', name: 'read_file' }], 9),
+        location: stepLocation(2),
+      },
+      { event: endTurn(110, 9), location: stepLocation(2) },
+    ],
+  });
+  assert.equal(partialNode.key, 'antigravity-steps:9');
+  assert.equal(partialNode.anchorSeq, 105.01);
+  assert.equal(partialNode.data.running, false);
+  assert.deepEqual(partialNode.data.steps, steps);
+  assert.deepEqual(partialNode.location, stepLocation(1));
+
+  const freshTurn = definition.start({}, { event: startTurn(30, 4), location: { kind: 'turn', turn: { turn: 4 } } });
+  assert.equal(freshTurn.steps, null);
+  assert.equal(freshTurn.anchorSeq, null);
+});
+
+test('StepsList renders compact capsule toggle and auto-collapses when turn ends', async () => {
+  const states = [];
+  const effects = [];
+  let stateCursor = 0;
+  let effectCursor = 0;
+  let pendingEffects = [];
+  let dirty = false;
+
+  const h = (type, props, ...children) => {
+    const flat = children.flat(Infinity).filter((c) => c !== null && c !== undefined && c !== false);
+    if (typeof type === 'function') return type({ ...(props || {}), children: flat });
+    return { type, props: props || {}, children: flat };
+  };
+  const react = {
+    createElement: h,
+    useState(init) {
+      const idx = stateCursor++;
+      if (!(idx in states)) states[idx] = typeof init === 'function' ? init() : init;
+      return [states[idx], (updater) => {
+        const next = typeof updater === 'function' ? updater(states[idx]) : updater;
+        if (!Object.is(states[idx], next)) {
+          states[idx] = next;
+          dirty = true;
+        }
+      }];
+    },
+    useEffect(fn, deps) {
+      const idx = effectCursor++;
+      const prev = effects[idx];
+      const changed = !prev || !deps || deps.some((d, i) => !Object.is(d, prev.deps?.[i]));
+      if (changed) {
+        pendingEffects.push(() => {
+          effects[idx] = { deps };
+          fn();
+        });
+      }
+    },
+    useRef: (init) => ({ current: init }),
+  };
+
+  const { slots, locales } = await loadClient(react);
+  const { component: StepsList, options } = slots.get('conversation.chat.node:antigravity-steps');
+  const dict = locales.get(options.locale).zh;
+  const t = (key) => dict[key] ?? key;
+
+  const findAll = (node, pred, out = []) => {
+    if (!node || typeof node !== 'object') return out;
+    if (pred(node)) out.push(node);
+    for (const child of node.children || []) findAll(child, pred, out);
+    return out;
+  };
+  const textOf = (node) => {
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (!node || typeof node !== 'object') return '';
+    return (node.children || []).map(textOf).join('');
+  };
+
+  const renderWith = (data) => {
+    let tree;
+    for (let pass = 0; pass < 4; pass++) {
+      stateCursor = 0;
+      effectCursor = 0;
+      pendingEffects = [];
+      dirty = false;
+      tree = StepsList({ node: { data }, t });
+      for (const runEffect of pendingEffects) runEffect();
+      if (!dirty) break;
+    }
+    return tree;
+  };
+
+  const runningSteps = [
+    { title: 'Done step', status: 'done' },
+    { title: 'Active step', status: 'in_progress' },
+    { title: 'Pending step', status: 'pending' },
+    { title: 'Skipped step', status: 'skipped' },
+    { title: 'Failed step', status: 'failed' },
+  ];
+
+  // 1. running: true defaults to expanded with 1/5 count and in_progress icon
+  let tree = renderWith({ steps: runningSteps, running: true });
+  let pill = findAll(tree, (n) => n.type === 'button' && String(n.props.className).includes('antigravity-steps-pill'))[0];
+  assert.equal(pill.props['aria-expanded'], true);
+  assert.equal(pill.props['data-state'], 'in_progress');
+  assert.equal(pill.props.title, dict.collapse);
+  assert.match(textOf(pill), /1\/5.*步骤/);
+  assert.equal(findAll(tree, (n) => n.type === 'ol').length, 1);
+  assert.equal(findAll(tree, (n) => n.type === 'li').length, 5);
+
+  // 2. Manual toggle collapses list while running, then re-expands to leave non-null override before turn/end
+  pill.props.onClick();
+  tree = renderWith({ steps: runningSteps, running: true });
+  pill = findAll(tree, (n) => n.type === 'button' && String(n.props.className).includes('antigravity-steps-pill'))[0];
+  assert.equal(pill.props['aria-expanded'], false);
+  assert.equal(pill.props.title, dict.expand);
+  assert.equal(findAll(tree, (n) => n.type === 'ol').length, 0);
+
+  pill.props.onClick();
+  tree = renderWith({ steps: runningSteps, running: true });
+  assert.equal(findAll(tree, (n) => n.type === 'ol').length, 1);
+
+  // 3a. Interrupted/incomplete turn (running: true -> false with in_progress step) auto-collapses & shows paused pill
+  const interruptedSteps = [
+    ...Array.from({ length: 3 }, (_, i) => ({ title: `Done ${i + 1}`, status: 'done' })),
+    { title: 'Interrupted step', status: 'in_progress' },
+    ...Array.from({ length: 4 }, (_, i) => ({ title: `Todo ${i + 5}`, status: 'pending' })),
+  ];
+  tree = renderWith({ steps: interruptedSteps, running: false });
+  pill = findAll(tree, (n) => n.type === 'button' && String(n.props.className).includes('antigravity-steps-pill'))[0];
+  assert.equal(pill.props['aria-expanded'], false);
+  assert.equal(pill.props['data-state'], 'paused');
+  assert.match(textOf(pill), /3\/8/);
+  assert.equal(findAll(tree, (n) => n.type === 'ol').length, 0);
+
+  // 4. Clicking historical collapsed pill expands paused items, clicking again collapses
+  pill.props.onClick();
+  tree = renderWith({ steps: interruptedSteps, running: false });
+  pill = findAll(tree, (n) => n.type === 'button' && String(n.props.className).includes('antigravity-steps-pill'))[0];
+  assert.equal(pill.props['aria-expanded'], true);
+  assert.equal(findAll(tree, (n) => n.type === 'ol').length, 1);
+  assert.ok(findAll(tree, (n) => n.type === 'li').some((li) => textOf(li).includes(dict.paused)));
+
+  pill.props.onClick();
+  tree = renderWith({ steps: interruptedSteps, running: false });
+  assert.equal(findAll(tree, (n) => n.type === 'ol').length, 0);
+
+  // 3b. Failed turn shows failed state and collapsed pill
+  tree = renderWith({
+    steps: [{ title: 'Done 1', status: 'done' }, { title: 'Broken', status: 'failed' }],
+    running: false,
+  });
+  pill = findAll(tree, (n) => n.type === 'button' && String(n.props.className).includes('antigravity-steps-pill'))[0];
+  assert.equal(pill.props['aria-expanded'], false);
+  assert.equal(pill.props['data-state'], 'failed');
+
+  // 3c. Completed turn (done + skipped / all done) shows done state and 4/4 count
+  tree = renderWith({
+    steps: Array.from({ length: 4 }, (_, i) => ({ title: `Step ${i + 1}`, status: 'done' })),
+    running: false,
+  });
+  pill = findAll(tree, (n) => n.type === 'button' && String(n.props.className).includes('antigravity-steps-pill'))[0];
+  assert.equal(pill.props['aria-expanded'], false);
+  assert.equal(pill.props['data-state'], 'done');
+  assert.match(textOf(pill), /4\/4/);
+  assert.equal(findAll(tree, (n) => n.type === 'ol').length, 0);
+
+  tree = renderWith({
+    steps: [{ title: 'Done 1', status: 'done' }, { title: 'Optional', status: 'skipped' }],
+    running: false,
+  });
+  pill = findAll(tree, (n) => n.type === 'button' && String(n.props.className).includes('antigravity-steps-pill'))[0];
+  assert.equal(pill.props['data-state'], 'done');
+  assert.match(textOf(pill), /1\/2/);
 });
 
 test('client registers all Antigravity tool rows with localized action titles', async () => {
@@ -379,7 +632,7 @@ test('20 MiB three-line lookup reads only one bounded page and benchmarks the ac
   fixture.write('one\ntwo\nthree\n');
   for (let i = 99; i < fixture.length; i += 100) fixture[i] = 10;
   await writeFile(join(root, Path), fixture);
-  const args = { Path, StartLine: 1, EndLine: 3 };
+  const args = { Path, StartLine: 1, LineCount: 3 };
   const start = rangeReads.length;
   const result = await call('read_file', args);
   assert.match(result.value.content, /1: one\n2: two\n3: three$/);

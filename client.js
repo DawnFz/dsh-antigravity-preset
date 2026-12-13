@@ -58,10 +58,12 @@ window.__ModuleLoader__.load({
     const en = {
       title: 'Steps', pending: 'Not started', in_progress: 'In progress',
       paused: 'In progress when the turn ended', done: 'Done', skipped: 'Skipped', failed: 'Failed',
+      expand: 'Expand steps', collapse: 'Collapse steps',
     };
     const zh = {
       title: '步骤', pending: '未开始', in_progress: '进行中',
       paused: '本轮结束时仍在进行中', done: '已完成', skipped: '已跳过', failed: '失败',
+      expand: '展开步骤列表', collapse: '收起步骤列表',
     };
     const statuses = new Set(['pending', 'in_progress', 'done', 'skipped', 'failed']);
     const marks = {
@@ -73,8 +75,14 @@ window.__ModuleLoader__.load({
     };
     const styles = `
 .antigravity-steps { color:var(--dsw-alias-label-primary); min-width:0; width:100%; font-size:.8125rem; }
-.antigravity-steps-summary { display:flex; align-items:center; gap:8px; margin:0 0 6px 2px; color:var(--dsw-alias-label-secondary); font-size:.75rem; }
+.antigravity-steps-pill { display:inline-flex; align-items:center; gap:6px; margin:0; padding:3px 9px 3px 8px; border:1px solid transparent; border-radius:8px; background:var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.08)); color:var(--dsw-alias-label-secondary); font:inherit; font-size:.75rem; font-weight:500; line-height:1.4; cursor:pointer; white-space:nowrap; transition:background .12s ease, color .12s ease; }
+.antigravity-steps-pill[aria-expanded="true"] { margin-bottom:6px; }
+.antigravity-steps-pill:hover { background:var(--dsw-alias-interactive-bg-press, rgba(127,127,127,.14)); color:var(--dsw-alias-label-primary); }
+.antigravity-steps-pill:focus-visible { outline:2px solid var(--dsw-alias-border-focus, #3b82f6); outline-offset:1px; }
+.antigravity-steps-pill .antigravity-step-icon { width:13px; height:13px; margin-top:0; flex:none; }
 .antigravity-steps-count { font-variant-numeric:tabular-nums; }
+.antigravity-steps-chevron { width:11px; height:11px; flex:none; opacity:.65; transition:transform .14s ease; }
+.antigravity-steps-pill[aria-expanded="true"] .antigravity-steps-chevron { transform:rotate(90deg); }
 .antigravity-steps-list { border:1px solid var(--dsw-alias-border-l2); border-radius:10px; background:var(--dsw-alias-bg-layer-1); list-style:none; margin:0; padding:5px 11px; }
 .antigravity-step { position:relative; display:grid; grid-template-columns:14px minmax(0,1fr); gap:8px; align-items:start; padding:3px 0; line-height:1.45; }
 .antigravity-step-title { overflow-wrap:anywhere; }
@@ -84,7 +92,7 @@ window.__ModuleLoader__.load({
 .antigravity-step-spin { transform-origin:8px 8px; animation:antigravity-step-spin .85s linear infinite; }
 .antigravity-step-state { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
 @keyframes antigravity-step-spin { to { transform:rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .antigravity-step-spin { animation:none; } }
+@media (prefers-reduced-motion: reduce) { .antigravity-step-spin { animation:none; } .antigravity-steps-chevron { transition:none; } }
 `;
 
     function StepIcon({ status }) {
@@ -100,21 +108,45 @@ window.__ModuleLoader__.load({
 
     function StepsList({ node, t }) {
       const { steps, running } = node.data;
+      const [override, setOverride] = useState(null);
+      useEffect(() => { setOverride(null); }, [running]);
+      const expanded = override ?? Boolean(running);
       const done = steps.filter(step => step.status === 'done').length;
-      return h('section', { className: 'antigravity-steps', 'aria-label': t('title') },
+      const hasFailed = steps.some(step => step.status === 'failed');
+      const hasInProgress = steps.some(step => step.status === 'in_progress');
+      const allCompleted = steps.length > 0 && steps.every(step => step.status === 'done' || step.status === 'skipped');
+      const summaryStatus = running
+        ? (hasInProgress ? 'in_progress' : hasFailed ? 'failed' : allCompleted ? 'done' : 'pending')
+        : (allCompleted ? 'done' : hasFailed ? 'failed' : hasInProgress ? 'paused' : 'pending');
+      return h('section', { className: 'antigravity-steps', 'data-expanded': expanded ? 'true' : 'false', 'aria-label': t('title') },
         h('style', null, styles),
-        h('div', { className: 'antigravity-steps-summary', role: 'status' },
-          h('span', null, t('title')),
-          h('span', { className: 'antigravity-steps-count' }, `${done}/${steps.length}`)),
-        h('ol', { className: 'antigravity-steps-list', role: 'list' },
-          steps.map((step, index) => {
-            const mark = step.status === 'in_progress' && !running ? 'paused' : step.status;
-            const label = t(mark);
-            return h('li', { key: index, className: 'antigravity-step', 'data-status': step.status },
-              h(StepIcon, { status: mark }),
-              h('span', { className: 'antigravity-step-title', title: label }, step.title),
-              h('span', { className: 'antigravity-step-state' }, label));
-          })));
+        h('button', {
+          type: 'button',
+          className: 'antigravity-steps-pill',
+          'data-state': summaryStatus,
+          'aria-expanded': expanded,
+          title: expanded ? t('collapse') : t('expand'),
+          onClick: () => setOverride(prev => !(prev ?? Boolean(running))),
+        },
+        h(StepIcon, { status: summaryStatus }),
+        h('span', { className: 'antigravity-steps-count' }, `${done}/${steps.length}`),
+        h('span', { className: 'antigravity-steps-label' }, t('title')),
+        h('svg', {
+          className: 'antigravity-steps-chevron', viewBox: '0 0 16 16', fill: 'none',
+          stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round', strokeLinejoin: 'round',
+          'aria-hidden': true, focusable: 'false',
+        }, h('path', { d: 'M6 4.5 9.5 8 6 11.5' }))),
+        expanded
+          ? h('ol', { className: 'antigravity-steps-list', role: 'list' },
+            steps.map((step, index) => {
+              const mark = step.status === 'in_progress' && !running ? 'paused' : step.status;
+              const label = t(mark);
+              return h('li', { key: index, className: 'antigravity-step', 'data-status': step.status },
+                h(StepIcon, { status: mark }),
+                h('span', { className: 'antigravity-step-title', title: label }, step.title),
+                h('span', { className: 'antigravity-step-state' }, label));
+            }))
+          : null);
     }
 
     const toolStyles = `
@@ -258,38 +290,117 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
         body);
     }
 
-    const stepsDefinition = {
-      kind,
-      target: 'chat',
-      match: {
-        'tool/call': ({ data }) => data.name === 'update_steps' ? { id: String(data.turn), role: 'start' } : null,
-        'tool/result': ({ data }) => {
-          const steps = data.meta?.steps;
-          return !data.message.isError && Array.isArray(steps) && steps.length <= 12 && steps.every(step =>
-            typeof step?.title === 'string' && statuses.has(step.status))
-            ? { id: String(data.turn), role: 'update' } : null;
-        },
-        'turn/end': ({ data }) => ({ id: String(data.turn), role: 'update' }),
-      },
-      start: (_context, { event }) => ({ pending: [event.data.callId], steps: null, anchorSeq: null, running: true }),
-      update({ state }, { event }) {
-        if (event.type === 'tool/call') return { ...state, pending: [...state.pending, event.data.callId] };
-        if (event.type === 'turn/end') return { ...state, running: false };
-        const { callId } = event.data.message.source;
+    const initialStepsState = () => ({ pending: [], steps: null, anchorSeq: null, pendingTextAnchor: null, running: true });
+    const advanceStepsAnchor = (current, seq) => (typeof seq === 'number'
+      ? (current === null ? seq : Math.max(current, seq))
+      : current);
+    const inspectAssistantContent = (content) => {
+      if (!Array.isArray(content)) return { hasReply: false, hasToolCall: false };
+      let hasReply = false;
+      let hasToolCall = false;
+      for (const block of content) {
+        if (!block || typeof block !== 'object') continue;
+        if (block.type === 'tool-call') {
+          hasToolCall = true;
+        } else if (block.type === 'reasoning') {
+          continue;
+        } else if (block.type === 'text') {
+          if (typeof block.text === 'string' && block.text.trim() !== '') hasReply = true;
+        } else {
+          hasReply = true;
+        }
+      }
+      return { hasReply, hasToolCall };
+    };
+    const reduceStepsEvent = (state, event) => {
+      if (!event) return state;
+      if (event.type === 'turn/start') return state;
+      if (event.type === 'tool/call') {
+        if (event.data?.name !== 'update_steps') return state;
+        const callId = event.data.callId;
+        return state.pending.includes(callId) ? state : { ...state, pending: [...state.pending, callId] };
+      }
+      if (event.type === 'assistant/message') {
+        if (!state.steps?.length || !state.running || typeof event.seq !== 'number') return state;
+        const { hasReply, hasToolCall } = inspectAssistantContent(event.data?.message?.content);
+        if (!hasReply) return state;
+        const nextAnchor = event.seq + 0.01;
+        if (hasToolCall) {
+          const anchorSeq = advanceStepsAnchor(state.anchorSeq, nextAnchor);
+          return anchorSeq === state.anchorSeq && state.pendingTextAnchor === null
+            ? state
+            : { ...state, anchorSeq, pendingTextAnchor: null };
+        }
+        const pendingTextAnchor = advanceStepsAnchor(state.pendingTextAnchor, nextAnchor);
+        return pendingTextAnchor === state.pendingTextAnchor ? state : { ...state, pendingTextAnchor };
+      }
+      if (event.type === 'step/start') {
+        if (!state.steps?.length || !state.running || state.pendingTextAnchor === null) return state;
+        const anchorSeq = advanceStepsAnchor(state.anchorSeq, state.pendingTextAnchor);
+        return { ...state, anchorSeq, pendingTextAnchor: null };
+      }
+      if (event.type === 'turn/end') {
+        return state.running || state.pendingTextAnchor !== null
+          ? { ...state, running: false, pendingTextAnchor: null }
+          : state;
+      }
+      if (event.type === 'tool/result') {
+        const callId = event.data?.message?.source?.callId;
         if (!state.pending.includes(callId)) return state;
         return {
           pending: state.pending.filter(id => id !== callId),
           steps: event.data.meta.steps,
           anchorSeq: state.anchorSeq ?? event.seq,
+          pendingTextAnchor: state.pendingTextAnchor,
           running: state.running,
         };
+      }
+      return state;
+    };
+
+    const stepsDefinition = {
+      kind,
+      target: 'chat',
+      match: {
+        'turn/start': ({ data }) => (typeof data?.turn === 'number' ? { id: String(data.turn), role: 'start' } : null),
+        'step/start': ({ data }) => (typeof data?.turn === 'number' ? { id: String(data.turn), role: 'update' } : null),
+        'assistant/message': ({ data }) => (typeof data?.turn === 'number' && inspectAssistantContent(data?.message?.content).hasReply
+          ? { id: String(data.turn), role: 'update' }
+          : null),
+        'tool/call': ({ data }) => (data?.name === 'update_steps' && typeof data?.turn === 'number'
+          ? { id: String(data.turn), role: 'update' }
+          : null),
+        'tool/result': ({ data }) => {
+          const steps = data?.meta?.steps;
+          return typeof data?.turn === 'number' && !data?.message?.isError
+            && Array.isArray(steps) && steps.length > 0 && steps.length <= 12
+            && steps.every(step => typeof step?.title === 'string' && statuses.has(step.status))
+            ? { id: String(data.turn), role: 'update' }
+            : null;
+        },
+        'turn/end': ({ data }) => (typeof data?.turn === 'number' ? { id: String(data.turn), role: 'update' } : null),
       },
-      publication: ({ event }) => event.type === 'tool/call' ? 'none' : 'immediate',
-      buildViewNode({ state, start, key, id }) {
-        if (!state?.steps?.length) return null;
+      start: (_context, { event }) => reduceStepsEvent(initialStepsState(), event),
+      update: ({ state }, { event }) => reduceStepsEvent(state, event),
+      publication: ({ event }) => {
+        if (event.type === 'turn/start' || event.type === 'tool/call') return 'none';
+        if (event.type === 'assistant/message') {
+          return inspectAssistantContent(event.data?.message?.content).hasToolCall ? 'immediate' : 'none';
+        }
+        return 'immediate';
+      },
+      buildViewNode(context) {
+        let state = context.state;
+        if (state === undefined && Array.isArray(context.matches) && context.matches.length > 0) {
+          state = initialStepsState();
+          for (const match of context.matches) state = reduceStepsEvent(state, match.event);
+        }
+        if (!state?.steps?.length || state.anchorSeq === null) return null;
+        const location = context.start?.location ?? context.matches?.[0]?.location;
+        if (!location) return null;
         return {
-          key, id, kind, target: 'chat', anchorSeq: state.anchorSeq,
-          location: start.location, visibility: 'visible', groupTree: 'turn',
+          key: context.key, id: context.id, kind, target: 'chat', anchorSeq: state.anchorSeq,
+          location, visibility: 'visible', groupTree: 'turn',
           data: { steps: state.steps, running: state.running },
         };
       },
@@ -443,6 +554,9 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
 .antigravity-orch-cmd-summary { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .antigravity-orch-cmd[data-state="error"] .antigravity-orch-cmd-summary { color:var(--dsw-alias-state-error-primary, #e5484d); }
 .antigravity-swarm-badge { display:inline-flex; align-items:center; gap:6px; padding:2px 8px; border-radius:999px; font-size:12px; font-weight:500; line-height:18px; white-space:nowrap; flex:none; background:rgba(139,92,246,.12); color:#7c3aed; }
+.antigravity-swarm-dock-badge { flex:0 1 auto; min-width:0; max-width:min(380px, 60%); overflow:hidden; }
+.antigravity-swarm-badge-text { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.antigravity-swarm-dock-stats { flex:0 0 auto; white-space:nowrap; font-size:12.5px; color:var(--dsw-alias-label-tertiary); }
 .antigravity-swarm-dot { width:6px; height:6px; border-radius:50%; flex:none; background:#8b5cf6; }
 .antigravity-swarm-panel { display:flex; flex-direction:column; height:100%; min-height:0; color:var(--dsw-alias-label-primary); font-size:13px; background:var(--dsw-alias-bg-base); }
 .antigravity-swarm-head { padding:12px 14px 10px; border-bottom:1px solid var(--dsw-alias-border-l1); display:flex; flex-direction:column; gap:8px; flex:none; }
@@ -549,6 +663,10 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
 .antigravity-swarm-graph-tools { position:absolute; top:8px; right:8px; display:inline-flex; align-items:center; gap:2px; padding:3px; border-radius:8px; border:1px solid var(--dsw-alias-border-l1); background:var(--dsw-alias-bg-base, rgba(255,255,255,.9)); backdrop-filter:blur(6px); z-index:2; }
 .antigravity-swarm-graph-btn { border:none; border-radius:5px; background:transparent; color:var(--dsw-alias-label-primary); font:inherit; font-size:11.5px; font-weight:500; min-width:24px; height:24px; padding:0 6px; cursor:pointer; display:inline-flex; align-items:center; justify-content:center; font-variant-numeric:tabular-nums; }
 .antigravity-swarm-graph-btn:hover { background:var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.12)); }
+.antigravity-swarm-graph-filters { position:absolute; top:40px; right:8px; display:inline-flex; align-items:center; gap:2px; padding:3px; border-radius:8px; border:1px solid var(--dsw-alias-border-l1); background:var(--dsw-alias-bg-base, rgba(255,255,255,.9)); backdrop-filter:blur(6px); z-index:2; }
+.antigravity-swarm-filter-btn { border:none; border-radius:5px; background:transparent; color:var(--dsw-alias-label-secondary); font:inherit; font-size:11px; font-weight:500; height:22px; padding:0 6px; cursor:pointer; display:inline-flex; align-items:center; justify-content:center; white-space:nowrap; transition:background .12s ease, color .12s ease; }
+.antigravity-swarm-filter-btn:hover { background:var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.12)); color:var(--dsw-alias-label-primary); }
+.antigravity-swarm-filter-btn[data-active="true"] { background:rgba(139,92,246,.14); color:#7c3aed; font-weight:600; }
 .antigravity-swarm-graph-legend { position:absolute; left:8px; bottom:8px; display:flex; flex-wrap:wrap; align-items:center; gap:8px; padding:4px 8px; border-radius:7px; border:1px solid var(--dsw-alias-border-l1); background:var(--dsw-alias-bg-base, rgba(255,255,255,.9)); font-size:10.5px; color:var(--dsw-alias-label-secondary); pointer-events:none; }
 .antigravity-swarm-legend-item { display:inline-flex; align-items:center; gap:4px; }
 `;
@@ -616,6 +734,13 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       layoutIndentedTip: 'Indented Tree + Arc Rail',
       layoutRadial: 'Radial',
       layoutRadialTip: 'Hub-and-Spoke Radial Ellipse',
+      filterGroup: 'Member filter',
+      filterActive: 'Active',
+      filterDefault: 'Default',
+      filterAll: 'All',
+      filterActiveTip: 'Show active members only',
+      filterDefaultTip: 'Hide oldest terminated members with no links',
+      filterAllTip: 'Show all members',
       mentionEdge: 'mentions',
       oneWayEdge: 'One-way',
       twoWayEdge: 'Two-way',
@@ -683,6 +808,13 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       layoutIndentedTip: '缩进树 + 通信轨',
       layoutRadial: '星网',
       layoutRadialTip: '中心星网椭圆',
+      filterGroup: '成员筛选',
+      filterActive: '仅活跃',
+      filterDefault: '默认',
+      filterAll: '全部',
+      filterActiveTip: '仅显示活跃成员',
+      filterDefaultTip: '默认隐藏无连线的最旧已终止成员',
+      filterAllTip: '显示全部成员',
       mentionEdge: '提及通信',
       oneWayEdge: '单向通信',
       twoWayEdge: '双向通信',
@@ -1285,6 +1417,12 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       };
     }
 
+    function clipDisplayTitle(raw, max = 35) {
+      const text = String(raw ?? '').replace(/\s+/g, ' ').trim();
+      if (text.length <= max) return text;
+      return `${text.slice(0, max)}...`;
+    }
+
     function createSwarmDock(getRemoteRunner, openSwarmTab) {
       return function SwarmDock({ sessionId, useSession, useProjection, t }) {
         const state = typeof useProjection === 'function' ? useProjection('antigravitySwarm') : null;
@@ -1305,17 +1443,20 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
         const activeCount = members.filter((m) => m.state !== 'killed').length;
         const workingCount = members.filter((m) => m.state === 'working').length;
         const pendingApprovals = (state?.approvals ?? []).filter((a) => a.status === 'pending').length;
-        const label = state?.title ? `${t('badge')} · ${state.title}` : t('badge');
+        const fullTitle = typeof state?.title === 'string' ? state.title.trim() : '';
+        const fullLabel = fullTitle ? `${t('badge')} · ${fullTitle}` : t('badge');
+        const displayTitle = fullTitle ? clipDisplayTitle(fullTitle, 35) : '';
+        const label = displayTitle ? `${t('badge')} · ${displayTitle}` : t('badge');
         const statsLine = `${workingCount} ${t('working')} · ${activeCount} ${t('members')} · ${state?.totalPosts ?? 0} ${t('posts')}`;
 
         return h('div', { className: 'antigravity-orch-dock' },
           h('style', null, orchStyles),
-          enabled && h('div', { className: 'antigravity-orch-bar', title: label },
+          enabled && h('div', { className: 'antigravity-orch-bar', title: fullLabel },
             h('div', { className: 'antigravity-orch-meta' },
-              h('span', { className: 'antigravity-swarm-badge' },
+              h('span', { className: 'antigravity-swarm-badge antigravity-swarm-dock-badge', title: fullLabel },
                 h('span', { className: 'antigravity-swarm-dot', 'aria-hidden': true }),
-                h('span', null, label)),
-              h('span', { className: 'antigravity-orch-route', title: statsLine }, statsLine),
+                h('span', { className: 'antigravity-swarm-badge-text' }, label)),
+              h('span', { className: 'antigravity-swarm-dock-stats', title: statsLine }, statsLine),
               pendingApprovals > 0 && h('span', { className: 'antigravity-orch-pill' }, `${pendingApprovals} ${t('approvalsPending')}`)),
             h('div', { className: 'antigravity-orch-actions' },
               typeof openSwarmTab === 'function' && sessionId && h('button', {
@@ -1463,6 +1604,83 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       return {
         forwardD: quadStr(-1, false),
         reverseD: quadStr(1, true),
+      };
+    }
+
+    function filterSwarmForGraph(swarm, filterMode = 'default') {
+      const members = Object.values(swarm?.members ?? {});
+      const posts = Array.isArray(swarm?.posts) ? swarm.posts : [];
+      const memberMap = new Map(members.map((m) => [m.name, m]));
+      const parentOf = new Map();
+      for (const m of members) {
+        parentOf.set(m.name, m.parent && m.parent !== m.name && memberMap.has(m.parent) ? m.parent : 'coordinator');
+      }
+
+      const validIds = new Set(['coordinator', ...memberMap.keys()]);
+      const commNodeIds = new Set();
+      for (const p of posts) {
+        if (!validIds.has(p.from)) continue;
+        for (const target of p.to ?? []) {
+          if (!validIds.has(target) || p.from === target) continue;
+          commNodeIds.add(p.from);
+          commNodeIds.add(target);
+        }
+      }
+
+      const protectedFromDefault = new Set();
+      const markAncestors = (name, targetSet) => {
+        let cur = name;
+        const seen = new Set();
+        while (cur && cur !== 'coordinator' && !seen.has(cur)) {
+          seen.add(cur);
+          targetSet.add(cur);
+          cur = parentOf.get(cur);
+        }
+      };
+
+      let activeCount = 0;
+      let killedCount = 0;
+      for (const m of members) {
+        const isKilled = m.state === 'killed';
+        if (isKilled) killedCount += 1;
+        else activeCount += 1;
+        if (!isKilled || commNodeIds.has(m.name)) {
+          markAncestors(m.name, protectedFromDefault);
+        }
+      }
+
+      const silentKilledIds = new Set();
+      for (const m of members) {
+        if (m.state === 'killed' && !commNodeIds.has(m.name) && !protectedFromDefault.has(m.name)) {
+          silentKilledIds.add(m.name);
+        }
+      }
+
+      const keptIds = new Set();
+      if (filterMode === 'active') {
+        for (const m of members) {
+          if (m.state !== 'killed') markAncestors(m.name, keptIds);
+        }
+      } else if (filterMode === 'all') {
+        for (const m of members) keptIds.add(m.name);
+      } else {
+        for (const m of members) {
+          if (!silentKilledIds.has(m.name)) keptIds.add(m.name);
+        }
+      }
+
+      const filteredMembers = {};
+      for (const m of members) {
+        if (keptIds.has(m.name)) filteredMembers[m.name] = m;
+      }
+
+      return {
+        filteredSwarm: swarm ? { ...swarm, members: filteredMembers } : swarm,
+        totalMembers: members.length,
+        activeCount,
+        killedCount,
+        silentKilledCount: silentKilledIds.size,
+        hiddenCount: members.length - keptIds.size,
       };
     }
 
@@ -1635,46 +1853,19 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
     function computeRadialGraphLayout(topo) {
       const nodeW = 148;
       const nodeH = 50;
-      const { members, treeChildren, depthOf, span, maxDepth, hierarchyPairs, commPairKeys, commSpecs, makeNode } = topo;
+      const { memberMap, treeChildren, depthOf, span, maxDepth, commSpecs, makeNode } = topo;
       const positions = new Map();
       const topKids = treeChildren.get('coordinator') ?? [];
 
-      if (members.length === 0) {
+      if (topo.members.length === 0) {
         positions.set('coordinator', makeNode('coordinator', 210, 150));
         return { mode: 'radial', width: 420, height: 300, nodeW, nodeH, positions, hierPaths: [], commPaths: [] };
       }
 
-      if (members.length === 1 && topKids.length === 1) {
+      if (topo.members.length === 1 && topKids.length === 1) {
         positions.set('coordinator', makeNode('coordinator', 210, 96));
         positions.set(topKids[0], makeNode(topKids[0], 210, 214));
       } else {
-        const angleOf = new Map([['coordinator', 0]]);
-        const assignWedges = (parentId, wStart, wEnd) => {
-          const kids = treeChildren.get(parentId) ?? [];
-          if (kids.length === 0) return;
-          if (kids.length === 1) {
-            const k = kids[0];
-            angleOf.set(k, (wStart + wEnd) / 2);
-            assignWedges(k, wStart, wEnd);
-            return;
-          }
-          let totalW = 0;
-          for (const k of kids) totalW += Math.max(1, span.get(k) || 1);
-          let cursor = wStart;
-          for (const k of kids) {
-            const share = ((Math.max(1, span.get(k) || 1)) / totalW) * (wEnd - wStart);
-            const mid = cursor + share / 2;
-            angleOf.set(k, mid);
-            assignWedges(k, cursor, cursor + share);
-            cursor += share;
-          }
-        };
-        assignWedges('coordinator', -Math.PI / 2, -Math.PI / 2 + Math.PI * 2);
-
-        const nodesByDepth = [];
-        for (let d = 0; d <= maxDepth; d += 1) nodesByDepth.push([]);
-        for (const [id, d] of depthOf.entries()) nodesByDepth[d].push(id);
-
         const rawPts = new Map([['coordinator', { x: 0, y: 0 }]]);
         const placedList = [{ x: 0, y: 0 }];
         const gapW = nodeW + 14;
@@ -1693,29 +1884,127 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
           return false;
         };
 
-        let prevRx = 0;
-        let prevRy = 0;
-        for (let d = 1; d <= maxDepth; d += 1) {
-          const ids = nodesByDepth[d];
-          if (!ids || ids.length === 0) continue;
-          let rx = d === 1 ? 148 : prevRx + 148;
-          let ry = d === 1 ? 174 : prevRy + 128;
+        const placeRing = (ids, startRx, startRy, angleOfMap, angleOffset = 0) => {
+          let rx = startRx;
+          let ry = startRy;
           let ringPts = [];
-          for (let iter = 0; iter < 80; iter += 1) {
-            ringPts = ids.map((id) => {
-              const ang = angleOf.get(id) || 0;
+          for (let iter = 0; iter < 100; iter += 1) {
+            ringPts = ids.map((id, i) => {
+              const ang = angleOfMap ? (angleOfMap.get(id) || 0) : (-Math.PI / 2 + angleOffset + (i / ids.length) * Math.PI * 2);
               return { id, x: rx * Math.cos(ang), y: ry * Math.sin(ang) };
             });
             if (!collidesWithAny(ringPts)) break;
             rx += 14;
-            ry += 16;
+            ry += 14;
           }
           for (const pt of ringPts) {
             rawPts.set(pt.id, { x: pt.x, y: pt.y });
             placedList.push({ x: pt.x, y: pt.y });
           }
-          prevRx = rx;
-          prevRy = ry;
+          return { rx, ry };
+        };
+
+        const chunkArray = (list, firstCap, nextCap) => {
+          const out = [];
+          let idx = 0;
+          while (idx < list.length) {
+            const cap = out.length === 0 ? firstCap : nextCap;
+            out.push(list.slice(idx, idx + cap));
+            idx += cap;
+          }
+          return out;
+        };
+
+        if (maxDepth === 1 && topKids.length > 5) {
+          const workingKids = [];
+          const otherActiveKids = [];
+          const killedKids = [];
+          for (const id of topKids) {
+            const st = memberMap.get(id)?.state;
+            if (st === 'killed') killedKids.push(id);
+            else if (st === 'working') workingKids.push(id);
+            else otherActiveKids.push(id);
+          }
+          const activeKids = [...workingKids, ...otherActiveKids];
+          const rings = [
+            ...chunkArray(activeKids, 8, 12),
+            ...chunkArray(killedKids, 12, 16),
+          ];
+          let prevRx = 0;
+          let prevRy = 0;
+          for (let r = 0; r < rings.length; r += 1) {
+            const ringIds = rings[r];
+            if (ringIds.length === 0) continue;
+            const startRx = r === 0 ? 165 : prevRx + 152;
+            const startRy = r === 0 ? 145 : prevRy + 126;
+            const angleOffset = r % 2 === 1 ? Math.PI / ringIds.length : 0;
+            const placed = placeRing(ringIds, startRx, startRy, null, angleOffset);
+            prevRx = placed.rx;
+            prevRy = placed.ry;
+          }
+        } else {
+          const leafKilledTop = maxDepth >= 2 && topKids.length >= 8
+            ? topKids.filter((id) => memberMap.get(id)?.state === 'killed' && (treeChildren.get(id)?.length ?? 0) === 0)
+            : [];
+          const leafKilledSet = new Set(leafKilledTop);
+          const getRadialKids = (parentId) => {
+            const kids = treeChildren.get(parentId) ?? [];
+            return parentId === 'coordinator' && leafKilledSet.size > 0
+              ? kids.filter((id) => !leafKilledSet.has(id))
+              : kids;
+          };
+
+          const angleOf = new Map([['coordinator', 0]]);
+          const assignWedges = (parentId, wStart, wEnd) => {
+            const kids = getRadialKids(parentId);
+            if (kids.length === 0) return;
+            if (kids.length === 1) {
+              const k = kids[0];
+              angleOf.set(k, (wStart + wEnd) / 2);
+              assignWedges(k, wStart, wEnd);
+              return;
+            }
+            let totalW = 0;
+            for (const k of kids) totalW += Math.max(1, span.get(k) || 1);
+            let cursor = wStart;
+            for (const k of kids) {
+              const share = ((Math.max(1, span.get(k) || 1)) / totalW) * (wEnd - wStart);
+              const mid = cursor + share / 2;
+              angleOf.set(k, mid);
+              assignWedges(k, cursor, cursor + share);
+              cursor += share;
+            }
+          };
+          assignWedges('coordinator', -Math.PI / 2, -Math.PI / 2 + Math.PI * 2);
+
+          const nodesByDepth = [];
+          for (let d = 0; d <= maxDepth; d += 1) nodesByDepth.push([]);
+          for (const [id, d] of depthOf.entries()) {
+            if (d === 1 && leafKilledSet.has(id)) continue;
+            nodesByDepth[d].push(id);
+          }
+
+          let prevRx = 0;
+          let prevRy = 0;
+          for (let d = 1; d <= maxDepth; d += 1) {
+            const ids = nodesByDepth[d];
+            if (!ids || ids.length === 0) continue;
+            const startRx = d === 1 ? 148 : prevRx + 148;
+            const startRy = d === 1 ? 174 : prevRy + 128;
+            const placed = placeRing(ids, startRx, startRy, angleOf);
+            prevRx = placed.rx;
+            prevRy = placed.ry;
+          }
+
+          if (leafKilledTop.length > 0) {
+            const outerRings = chunkArray(leafKilledTop, 12, 16);
+            for (let r = 0; r < outerRings.length; r += 1) {
+              const ringIds = outerRings[r];
+              const placed = placeRing(ringIds, prevRx + 152, prevRy + 126, null, Math.PI / ringIds.length);
+              prevRx = placed.rx;
+              prevRy = placed.ry;
+            }
+          }
         }
 
         let minX = Infinity;
@@ -2119,8 +2408,10 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       const useHookEffect = typeof reactMod?.useEffect === 'function' ? reactMod.useEffect : () => {};
 
       const [layoutMode, setLayoutMode] = useHookState(() => readSavedSwarmLayout());
+      const [graphFilter, setGraphFilter] = useHookState('default');
       const [stageSize, setStageSize] = useHookState({ width: 360, height: 480 });
-      const layout = computeSwarmGraphLayout(swarm, t, layoutMode);
+      const filterInfo = filterSwarmForGraph(swarm, graphFilter);
+      const layout = computeSwarmGraphLayout(filterInfo.filteredSwarm, t, layoutMode);
       const { width, height, nodeW, nodeH, positions, hierPaths, commPaths } = layout;
       const focusView = computeSwarmFocusView(layout, stageSize.width, stageSize.height);
 
@@ -2167,7 +2458,7 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
         if (!userAdjustedRef.current) {
           setView(focusView);
         }
-      }, [layoutMode, width, height, stageSize.width, stageSize.height]);
+      }, [layoutMode, graphFilter, width, height, stageSize.width, stageSize.height]);
 
       const zoomAtSvgPoint = (factor, ux, uy) => {
         userAdjustedRef.current = true;
@@ -2195,8 +2486,16 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
         if (!SWARM_GRAPH_LAYOUTS.includes(nextMode)) return;
         saveSwarmLayout(nextMode);
         userAdjustedRef.current = false;
-        const nextLayout = computeSwarmGraphLayout(swarm, t, nextMode);
+        const nextLayout = computeSwarmGraphLayout(filterInfo.filteredSwarm, t, nextMode);
         setLayoutMode(nextMode);
+        setView(computeSwarmFocusView(nextLayout, stageSize.width, stageSize.height));
+      };
+      const selectFilter = (nextFilter) => {
+        if (nextFilter !== 'active' && nextFilter !== 'default' && nextFilter !== 'all') return;
+        userAdjustedRef.current = false;
+        const nextInfo = filterSwarmForGraph(swarm, nextFilter);
+        const nextLayout = computeSwarmGraphLayout(nextInfo.filteredSwarm, t, layoutMode);
+        setGraphFilter(nextFilter);
         setView(computeSwarmFocusView(nextLayout, stageSize.width, stageSize.height));
       };
 
@@ -2247,7 +2546,11 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       const handleMouseDown = (e) => {
         if (e.button !== 0) return;
         if (e.target && typeof e.target.closest === 'function') {
-          if (e.target.closest('.antigravity-swarm-graph-tools') || e.target.closest('.antigravity-swarm-graph-layouts')) {
+          if (
+            e.target.closest('.antigravity-swarm-graph-tools')
+            || e.target.closest('.antigravity-swarm-graph-layouts')
+            || e.target.closest('.antigravity-swarm-graph-filters')
+          ) {
             return;
           }
         }
@@ -2276,6 +2579,18 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
         { id: 'horizontal', labelKey: 'layoutHorizontal', tipKey: 'layoutHorizontalTip' },
         { id: 'indented', labelKey: 'layoutIndented', tipKey: 'layoutIndentedTip' },
       ];
+      const filterChoices = filterInfo.killedCount > 0
+        ? (filterInfo.silentKilledCount > 0
+          ? [
+            { id: 'active', label: `${t('filterActive')} (${filterInfo.activeCount})`, tip: t('filterActiveTip'), active: graphFilter === 'active' },
+            { id: 'default', label: `${t('filterDefault')} (-${filterInfo.silentKilledCount})`, tip: `${t('filterDefaultTip')} (${filterInfo.silentKilledCount})`, active: graphFilter === 'default' },
+            { id: 'all', label: `${t('filterAll')} (${filterInfo.totalMembers})`, tip: t('filterAllTip'), active: graphFilter === 'all' },
+          ]
+          : [
+            { id: 'active', label: `${t('filterActive')} (${filterInfo.activeCount})`, tip: t('filterActiveTip'), active: graphFilter === 'active' },
+            { id: 'all', label: `${t('filterAll')} (${filterInfo.totalMembers})`, tip: t('filterAllTip'), active: graphFilter !== 'active' },
+          ])
+        : [];
       const fitFrameGlyph = h('svg', {
         width: 13, height: 13, viewBox: '0 0 16 16', fill: 'none',
         stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round',
@@ -2427,6 +2742,17 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
           title: t('fitView'),
           onClick: fitAllView,
         }, fitFrameGlyph)),
+      filterChoices.length > 0 && h('div', { className: 'antigravity-swarm-graph-filters', role: 'group', 'aria-label': t('filterGroup') },
+        filterChoices.map((fc) => h('button', {
+          key: fc.id,
+          type: 'button',
+          className: 'antigravity-swarm-filter-btn',
+          'data-filter': fc.id,
+          'data-active': fc.active ? 'true' : undefined,
+          'aria-pressed': fc.active ? 'true' : 'false',
+          title: fc.tip,
+          onClick: () => selectFilter(fc.id),
+        }, fc.label))),
       h('div', { className: 'antigravity-swarm-graph-legend' },
         h('span', { className: 'antigravity-swarm-legend-item' },
           h('span', { className: 'antigravity-swarm-state-dot', 'data-state': 'working' }),
@@ -2554,7 +2880,7 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
           h('style', null, orchStyles),
           h('div', { className: 'antigravity-swarm-head' },
             h('div', { className: 'antigravity-swarm-title-row' },
-              h('span', { className: 'antigravity-swarm-title' }, swarm?.title || t('panelTitle')),
+              h('span', { className: 'antigravity-swarm-title', title: swarm?.title || t('panelTitle') }, swarm?.title || t('panelTitle')),
               h('span', { className: 'antigravity-swarm-badge' },
                 h('span', { className: 'antigravity-swarm-dot', 'aria-hidden': true }),
                 swarm?.enabled ? t('on') : t('off'))),

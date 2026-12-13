@@ -29,7 +29,7 @@
   </tr>
 </table>
 
-**Google Antigravity Agent Mode Plugin** for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) (`v0.8.5`).
+**Google Antigravity Agent Mode Plugin** for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) (`v0.8.6`, requires DSH `^0.3.0-rc.1`).
 
 Integrates Antigravity's native behavioral directives, low-level file/shell/checklist tools, and 9-section continuation compaction into DSH, alongside opt-in **dual-model Orchestrator** (`Planner <-> Executor <-> Reviewer`) and **native no-sidecar Swarm** multi-agent coordination — while fully honoring DSH sandboxing, approvals, job lifecycles, and V4 JSONL session persistence.
 
@@ -88,7 +88,7 @@ flowchart LR
 
 | Tool | Scope | Behavior |
 | --- | --- | --- |
-| `read_file` | Core (`tools.js`) | Bounded line ranges via `StartLine` / `EndLine` (800 lines or 46,080 source bytes max per page, resumable via `ByteOffset`) and PNG / JPEG / GIF / WebP image routing |
+| `read_file` | Core (`tools.js`) | Bounded line ranges via `StartLine` / `LineCount` (2,000 lines or 46,080 source bytes max per page, resumable via `ByteOffset`) and PNG / JPEG / GIF / WebP image routing |
 | `write_file` | Core (`tools.js`) | Auto-creates parent directories, protects existing files unless `Overwrite: true` or `Append: true` |
 | `edit_file` | Core (`tools.js`) | Literal match-all replacement with count reporting (empty replacement deletes target text) |
 | `run_command` | Core (`tools.js`) | Fresh shell per invocation (PowerShell backend on Windows), requiring only `command` (optional `summary`, `waitMs` default `10000`, `isDaemon`, `notificationTimeoutSeconds`) and detaching to DSH background jobs |
@@ -123,7 +123,7 @@ Enable via `/orchestrator on [<planner>] <executor>` (on a fresh setup with no s
 | `/orchestrator set planner\|executor <route>` | `/orchestrator set planner deepseek-official/deepseek-reasoner` | Update and persist default Planner or Executor route into `storageDomain` (hot-switches immediately if currently in that role) |
 | `/orchestrator config auto-review on\|off` | `/orchestrator config auto-review off` | Toggle automatic read-only `reviewing` pass after Executor modifies files (persisted, default `on`) |
 | `/orchestrator config friction <1-10>` | `/orchestrator config friction 3` | Configure consecutive tool-failure threshold that triggers automatic hand-back to Planner (persisted, default `2`) |
-| `/orchestrator config compact <tokens\|off>` | `/orchestrator config compact 300k`<br>`/orchestrator config compact 250000`<br>`/orchestrator config compact off` | Set Orchestrator soft auto-compaction threshold (`64k`–`2000k`, default `300k`, accepts `k`/`m` suffix) or `off` to follow the native 80% window; limits cross-model prefill cost while keeping active plans intact via verbatim `<active_plan>` recovery |
+| `/orchestrator config compact <tokens\|percent%\|off>` | `/orchestrator config compact 300k`<br>`/orchestrator config compact 60%`<br>`/orchestrator config compact off` | Set Orchestrator soft auto-compaction threshold (`64k`–`2000k` tokens, default `300k`; or `10%`–`95%` window ratio scaling dynamically per model) or `off` to follow the native 80% window; keeps active plans intact via verbatim `<active_plan>` recovery |
 | `/orchestrator phase planning\|executing` | `/orchestrator phase executing` | Manually switch the active phase and select its matching Planner/Executor model route |
 
 ---
@@ -169,18 +169,18 @@ Right-sidebar **`Swarm`** panel features:
 
 ## Testing
 
-All **54 automated unit tests** live in the GitHub source repository (omitted from the slim npm runtime tarball) and run against the bundled DSH Node/Electron host modules (`tools.test.mjs`: 16, `orchestrator.test.mjs`: 18, `swarm.test.mjs`: 20):
+All **65 automated unit tests** live in the GitHub source repository (omitted from the slim npm runtime tarball) and run against the bundled DSH Node/Electron host modules (`host-contract.test.mjs`: 4, `tools.test.mjs`: 17, `orchestrator.test.mjs`: 19, `swarm.test.mjs`: 25):
 
 ```powershell
 # 1. Syntax & manifest check
 Get-ChildItem *.js | ForEach-Object { node --check $_.FullName }
 node -e "JSON.parse(require('fs').readFileSync('package.json', 'utf8'))"
 
-# 2. Run all 54 tests on Windows using DSH's Electron Node runtime (pipe to Out-String)
+# 2. Run all 65 tests on Windows using DSH's Electron Node runtime (pipe to Out-String)
 $env:ELECTRON_RUN_AS_NODE = "1"
 $env:DSH_INSTALL_DIR = "<DSH_INSTALL_ROOT>\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh"
 $env:AG_PRESET_TEST_DIR = (Get-Location).Path
-& "<DSH_INSTALL_ROOT>\DeepSeek Harness.exe" --test tools.test.mjs orchestrator.test.mjs swarm.test.mjs | Out-String
+& "<DSH_INSTALL_ROOT>\DeepSeek Harness.exe" --test host-contract.test.mjs tools.test.mjs orchestrator.test.mjs swarm.test.mjs | Out-String
 ```
 
 ---

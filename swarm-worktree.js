@@ -93,6 +93,46 @@ export async function getWorktreeDirtyFiles(worktreePath) {
     .filter((line) => line.length > 0);
 }
 
+async function getCurrentBranchName(repoRoot) {
+  try {
+    const { stdout } = await execFileAsync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+      cwd: repoRoot,
+      windowsHide: true,
+    });
+    const trimmed = stdout.trim();
+    return trimmed || 'HEAD';
+  } catch {
+    return 'HEAD';
+  }
+}
+
+/**
+ * Count commits on `branch` that have not yet been merged into the root repository `HEAD`.
+ * Returns `0` when the branch is absent, already merged, or outside containment.
+ * @param options - `{ repoRoot?, worktreePath?, branch }`.
+ * @returns number of commits ahead of root `HEAD`.
+ */
+export async function getWorktreeAheadCommits({ repoRoot, worktreePath, branch }) {
+  const targetBranch = typeof branch === 'string' ? branch.trim() : '';
+  if (!targetBranch) return 0;
+  const resolvedWorktree = worktreePath ? resolve(worktreePath) : null;
+  const effectiveRoot = repoRoot
+    ? resolve(repoRoot)
+    : (resolvedWorktree ? await findGitRepoRoot(dirname(dirname(dirname(resolvedWorktree)))) : null);
+  if (!effectiveRoot || (resolvedWorktree && !isContainedWorktreePath(effectiveRoot, resolvedWorktree))) {
+    return 0;
+  }
+  try {
+    const { stdout } = await execFileAsync('git', ['rev-list', '--count', `HEAD..${targetBranch}`], {
+      cwd: effectiveRoot,
+      windowsHide: true,
+    });
+    return Number.parseInt(stdout.trim(), 10) || 0;
+  } catch {
+    return 0;
+  }
+}
+
 /**
  * Create an isolated git worktree under `<repoRoot>/.agents/worktrees/<workerName>`.
  * @param options - `{ cwd, workerName, mode }`.
@@ -128,10 +168,10 @@ export async function createWorkerWorktree({ cwd, workerName, mode = 'worktree' 
 
 /**
  * Safely remove a Swarm worker's `.agents/worktrees/<worker>` directory and prune git state.
- * Defaults to `force = false` so uncommitted worktree changes are never destroyed without explicit opt-in.
+ * Defaults to `force = false` so uncommitted or unmerged worktree changes are never destroyed without explicit opt-in.
  * Uses lowercase `git branch -d` so unmerged commits stay preserved on the branch.
  * @param options - `{ repoRoot?, worktreePath, branch?, force? }`.
- * @returns `{ removed: boolean, dirty?: boolean, files?: string[], error?: string }`.
+ * @returns `{ removed: boolean, dirty?: boolean, files?: string[], unmerged?: boolean, aheadCommits?: number, branch?: string, error?: string }`.
  */
 export async function removeWorkerWorktree({ repoRoot, worktreePath, branch, force = false }) {
   if (!worktreePath) return { removed: true };
@@ -160,6 +200,20 @@ export async function removeWorkerWorktree({ repoRoot, worktreePath, branch, for
         dirty: true,
         files: dirtyFiles,
         error: `Worktree "${resolvedWorktree}" has ${dirtyFiles.length} uncommitted change(s). Commit and land changes first or pass force=true to discard.`,
+      };
+    }
+    const aheadCommits = await getWorktreeAheadCommits({
+      repoRoot: effectiveRoot,
+      worktreePath: resolvedWorktree,
+      branch,
+    });
+    if (aheadCommits > 0) {
+      return {
+        removed: false,
+        unmerged: true,
+        aheadCommits,
+        branch: branch.trim(),
+        error: `Worktree "${resolvedWorktree}" has ${aheadCommits} unmerged commit(s) on "${branch.trim()}" ahead of HEAD. Run swarm(action="land") first or pass force=true to discard.`,
       };
     }
     try {
@@ -202,7 +256,7 @@ export async function removeWorkerWorktree({ repoRoot, worktreePath, branch, for
  * Verify cleanliness and merge a Swarm worker's committed worktree branch into the root repository.
  * Aborts cleanly without leaving conflict markers if merge fails.
  * @param options - `{ repoRoot?, worktreePath?, branch, strategy? }`.
- * @returns `{ landed: boolean, commits?: number, branch?: string, strategy?: string, dirty?: boolean, rootDirty?: boolean, conflict?: boolean, files?: string[], error?: string }`.
+ * @returns `{ landed: boolean, commits?: number, branch?: string, targetBranch?: string, strategy?: string, dirty?: boolean, rootDirty?: boolean, conflict?: boolean, files?: string[], error?: string }`.
  */
 export async function landWorkerWorktree({ repoRoot, worktreePath, branch, strategy = 'auto' }) {
   const targetBranch = typeof branch === 'string' ? branch.trim() : '';
@@ -253,6 +307,7 @@ export async function landWorkerWorktree({ repoRoot, worktreePath, branch, strat
     };
   }
 
+  const targetHead = await getCurrentBranchName(effectiveRoot);
   const { stdout: aheadOut } = await execFileAsync('git', ['rev-list', '--count', `HEAD..${targetBranch}`], {
     cwd: effectiveRoot,
     windowsHide: true,
@@ -263,6 +318,7 @@ export async function landWorkerWorktree({ repoRoot, worktreePath, branch, strat
       landed: true,
       commits: 0,
       branch: targetBranch,
+      targetBranch: targetHead,
       strategy: 'noop',
     };
   }
@@ -282,6 +338,7 @@ export async function landWorkerWorktree({ repoRoot, worktreePath, branch, strat
       landed: true,
       commits,
       branch: targetBranch,
+      targetBranch: targetHead,
       strategy,
     };
   } catch (error) {
