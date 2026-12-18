@@ -154,6 +154,7 @@ window.__ModuleLoader__.load({
 .antigravity-tool-line { display:flex; align-items:center; min-width:0; min-height:calc(24px + var(--dsh-content-font-delta,0px)); line-height:calc(24px + var(--dsh-content-font-delta,0px)); }
 .antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect { color:inherit; font:inherit; border:0; padding:0; background:none; text-align:start; }
 .antigravity-tool-trigger { display:flex; align-items:center; min-width:0; }
+.antigravity-tool-line[data-target] > .antigravity-tool-trigger { flex:none; }
 button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect,.antigravity-tool-line[data-expandable=true] { cursor:pointer; }
 .antigravity-tool-line:hover { color:var(--dsw-alias-label-primary); }
 .antigravity-tool[data-state=preparing] .antigravity-tool-icon,.antigravity-tool[data-state=running] .antigravity-tool-icon { animation:antigravity-tool-running 1.4s ease-in-out infinite alternate; }
@@ -274,7 +275,7 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       }
       return h('div', { className: 'antigravity-tool', 'data-state': state, 'data-tool': toolName },
         h('style', null, toolStyles),
-        h('div', { className: 'antigravity-tool-line', 'data-expandable': expandable || undefined, onClick: expandable ? toggle : undefined },
+        h('div', { className: 'antigravity-tool-line', 'data-expandable': expandable || undefined, 'data-target': target ? 'true' : undefined, onClick: expandable ? toggle : undefined },
           h(expandable ? 'button' : 'span', { className: 'antigravity-tool-trigger', ...trigger },
             toolIcon(toolIcons[toolName], 'antigravity-tool-glyph'),
             expandable && toolIcon(open ? 'm4.5 6 3.5 3.5L11.5 6' : 'M6 4.5 9.5 8 6 11.5', 'antigravity-tool-chevron'),
