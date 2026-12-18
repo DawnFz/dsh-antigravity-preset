@@ -624,6 +624,60 @@ test('client registers all Antigravity tool rows with localized action titles', 
     assert.equal(dictionary.zh[options.key], labels[index]);
     assert.match(dictionary.en[options.key], /^[A-Z][a-z]+(?: [a-z]+)+$/u);
   }
+
+  const react = {
+    createElement: (type, props, ...children) => ({
+      type,
+      props: props ?? {},
+      children: children.flat(Infinity).filter((child) => child !== null && child !== undefined && child !== false),
+    }),
+  };
+  const client = await loadClient(react);
+  const ToolCallRow = client.slots.get('tool.call.toolview:read_file').component;
+  const dictionary = client.locales.get('antigravity-tool-rows').zh;
+  const findAll = (node, predicate, out = []) => {
+    if (!node || typeof node !== 'object') return out;
+    if (predicate(node)) out.push(node);
+    for (const child of node.children || []) findAll(child, predicate, out);
+    return out;
+  };
+  const lineOf = (row) => findAll(row, (node) => node.props?.className === 'antigravity-tool-line')[0];
+  const renderRow = (toolName, args, { isError = false, text = 'ok' } = {}) => ToolCallRow({
+    toolName,
+    phase: 'result',
+    block: {
+      args: {
+        complete: (key) => Object.hasOwn(args, key),
+        text: (key) => args[key] ?? '',
+        textPrefix: (key) => args[key] ?? '',
+        value: () => undefined,
+      },
+      content: [{ type: 'text', text }],
+      isError,
+    },
+    openFile: () => {},
+    inspect: null,
+    useDisclosure: () => ({ expanded: false, toggle: () => {} }),
+    t: (key) => dictionary[key] ?? key,
+  });
+
+  // File-target rows give their shrinkable path button a sibling; keep the fixed trigger
+  // unshrinkable only there, so summaries that live inside the trigger still ellipsize.
+  assert.match(client.script, /\.antigravity-tool-trigger \{ display:flex; align-items:center; min-width:0; \}/u);
+  assert.match(client.script, /\.antigravity-tool-line\[data-target\] > \.antigravity-tool-trigger \{ flex:none; \}/u);
+  for (const toolName of ['read_file', 'write_file', 'edit_file']) {
+    const row = renderRow(toolName, { Path: 'C:\\Users\\admin\\Desktop\\' + 'long-path-segment\\'.repeat(8) + 'file.ts' });
+    assert.equal(lineOf(row).props['data-target'], 'true');
+    assert.equal(findAll(row, (node) => String(node.props?.className).includes('antigravity-tool-path')).length, 1);
+  }
+  const commandRow = renderRow('run_command', {
+    command: 'echo hi',
+    summary: 'A command summary long enough to require ellipsis '.repeat(4),
+  });
+  assert.equal(lineOf(commandRow).props['data-target'], undefined);
+  assert.equal(findAll(commandRow, (node) => node.props?.className === 'antigravity-tool-summary' && node.type === 'span').length, 1);
+  const errorRow = renderRow('read_file', { Path: 'C:\\Users\\admin\\Desktop\\a.ts' }, { isError: true, text: 'ENOENT' });
+  assert.equal(lineOf(errorRow).props['data-target'], undefined);
 });
 
 test('20 MiB three-line lookup reads only one bounded page and benchmarks the actual providers', async (t) => {
