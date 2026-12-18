@@ -2,18 +2,22 @@
 
 All notable changes to `dsh-antigravity-preset` are documented in this file.
 
-## [Unreleased]
+## [0.8.7] - 2026-12-18
 
 ### Added
 - **`edit_file` 多块原子编辑与重复替换控制（`tools.js` / `tools.test.mjs`）**：
   - 新增 `AllowMultiple`（默认 `false`）：为 `true` 时替换每个 `Target` 的全部出现项，并对 `Edits` 中每个 `Target` 生效；默认多匹配时返回 `FS_AMBIGUOUS_EDIT` 并提示补充上下文或启用 `AllowMultiple`。
-  - 新增 `Edits: [{ Target, Replacement }]`（1–50 项），与单块 `Target`/`Replacement` 互斥。所有 `Target` 在调用前的 LF 归一化文件快照上定位；跨编辑重叠、未找到、空目标或默认多匹配会一次列明全部失败项且不写入。全部通过后以一次版本受保护的宿主 `editText` 整文件提交，复用宿主的行尾恢复、大小边界、原子发布与策略处理；空 `Replacement` 删除匹配文本，结果报告替换总数，展示卡片为每项生成一条 diff。
-- **工具参数前置归一化（`tool-params.js`）**：新增 `normalizeToolArguments` / `withNormalizedArguments` / `commandArgumentForGuard`，在 `defineTool` 校验前按封闭白名单归一化六个核心工具及其嵌套字段（`ArtifactMetadata`、`Edits[]`、`Steps[]`）；支持规范字段大小写回退与既有别名，冲突和未知字段仍拒绝，不修改调用方入参快照或 enum/自由文本。
+  - 新增 `Edits: [{ Target, Replacement }]`（1–50 项），与单块 `Target`/`Replacement` 互斥。所有 `Target` 在调用前的 LF 归一化文件快照上定位；跨编辑重叠、未找到、空目标或默认多匹配会一次列明全部失败项且不写入。全部通过后以一次版本受保护的宿主 `editText` 整文件提交，复用宿主的行尾恢复、大小边界、原子发布与策略处理；空 `Replacement` 删除匹配文本，结果报告替换总数，展示卡片为每项生成一条 diff。（[PR #2](https://github.com/DawnFz/dsh-antigravity-preset/pull/2)）
+- **工具参数前置归一化（`tool-params.js` / `package.json`）**：新增 `normalizeToolArguments` / `withNormalizedArguments` / `commandArgumentForGuard`，在 `defineTool` 校验前按封闭白名单归一化六个核心工具及其嵌套字段（`ArtifactMetadata`、`Edits[]`、`Steps[]`）；支持规范字段大小写回退与既有别名，冲突和未知字段仍拒绝，不修改调用方入参快照或 enum/自由文本。打包清单 `files` 同步加入 `tool-params.js`。（[PR #2](https://github.com/DawnFz/dsh-antigravity-preset/pull/2)）
 
 ### Changed
-- **六个核心工具的规范入参统一为 PascalCase（`tools.js` / `focus.js` / `tool-params.js` / `README*.md`）**：`run_command` 使用 `Command` / `Summary` / `WaitMs` / `IsDaemon` / `NotificationTimeoutSeconds`，`update_steps` 输入使用 `Steps[].Title/Status`，`update_focus` 使用 `Focus`；`read_file` / `write_file` 及其嵌套字段同样支持归一化回退。兼容规则：规范字段匹配大小写不敏感；`read_file` 接受 `Count` / `Limit` → `LineCount`；`run_command` 接受 `CommandLine` → `Command`、`ToolSummary` / `description` → `Summary`（仅展示摘要）、`WaitMsBeforeAsync` → `WaitMs`。不同值的冲突写法整次拒绝，相同值去重接受；`timeoutMs`、`workdir`、旧 `EndLine`、`justification`、`LineRange`、`BypassSandbox` 等不支持字段不做猜测映射，仍按未知参数拒绝。输出形状不变（`update_steps` 仍为小写 `{ steps: [{ title, status }] }`，`update_focus` 仍为 `{ focus }`）；会话记录保留原始参数，客户端工具行与 Orchestrator / Swarm 只读命令护栏同步识别新旧拼写。
-- **`edit_file` 单块替换默认要求唯一匹配（`tools.js` / `tools.test.mjs`）**：不再默认替换全部匹配项；`Target` 恰好出现一次才成功，需要替换全部出现项时显式传入 `AllowMultiple: true`。
-- **单元测试扩展至 71 项**：`host-contract.test.mjs`（4 项）、`tools.test.mjs`（22 项）、`orchestrator.test.mjs`（20 项）、`swarm.test.mjs`（25 项）。
+- **六个核心工具的规范入参统一为 PascalCase（`tools.js` / `focus.js` / `tool-params.js` / `README*.md`）**：`run_command` 使用 `Command` / `Summary` / `WaitMs` / `IsDaemon` / `NotificationTimeoutSeconds`，`update_steps` 输入使用 `Steps[].Title/Status`，`update_focus` 使用 `Focus`；`read_file` / `write_file` 及其嵌套字段同样支持归一化回退。兼容规则：规范字段匹配大小写不敏感；`read_file` 接受 `Count` / `Limit` → `LineCount`；`run_command` 接受 `CommandLine` → `Command`、`ToolSummary` / `description` → `Summary`（仅展示摘要）、`WaitMsBeforeAsync` → `WaitMs`。不同值的冲突写法整次拒绝，相同值去重接受；`timeoutMs`、`workdir`、旧 `EndLine`、`justification`、`LineRange`、`BypassSandbox` 等不支持字段不做猜测映射，仍按未知参数拒绝。输出形状不变（`update_steps` 仍为小写 `{ steps: [{ title, status }] }`，`update_focus` 仍为 `{ focus }`）；会话记录保留原始参数，客户端工具行与 Orchestrator / Swarm 只读命令护栏同步识别新旧拼写。（[PR #2](https://github.com/DawnFz/dsh-antigravity-preset/pull/2)）
+- **`edit_file` 单块替换默认要求唯一匹配（`tools.js` / `tools.test.mjs`）**：不再默认替换全部匹配项；`Target` 恰好出现一次才成功，需要替换全部出现项时显式传入 `AllowMultiple: true`。（[PR #2](https://github.com/DawnFz/dsh-antigravity-preset/pull/2)）
+- **补充「工具参数契约」文档（`README.md` / `README.en.md`）**：更新六个核心工具的参数说明，新增规范字段、大小写/别名回退、冲突与未知字段拒绝以及稳定输出形状的说明。（[PR #2](https://github.com/DawnFz/dsh-antigravity-preset/pull/2)）
+- **单元测试扩展至 71 项**：`host-contract.test.mjs`（4 项）、`tools.test.mjs`（22 项）、`orchestrator.test.mjs`（20 项）、`swarm.test.mjs`（25 项）。（[PR #2](https://github.com/DawnFz/dsh-antigravity-preset/pull/2)）
+
+### Fixed
+- **文件工具行长路径布局修复（`client.js` / `tools.test.mjs`）**：`read_file` / `write_file` / `edit_file` 的目标路径过长时，工具行触发按钮不再被 flex 压缩，标签文字不再覆盖分隔圆点、路径不再左移贴到标签；仅带文件目标的行（`data-target`）固定 trigger，`run_command` 与失败/准备状态行保持原有收缩与省略行为。（[PR #1](https://github.com/DawnFz/dsh-antigravity-preset/pull/1)）
 
 ## [0.8.6] - 2026-12-13
 
