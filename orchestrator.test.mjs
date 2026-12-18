@@ -630,7 +630,9 @@ test('5 & 6. read-only hard guard in planning/reviewing and handoff to executor'
     assert.equal((await h.dispatchPreExecute({ name: 'write_file', arguments: { Path: 'a.js' }, agent })).kind, 'deny');
     assert.equal((await h.dispatchPreExecute({ name: 'edit_file', arguments: { Path: 'a.js' }, agent })).kind, 'deny');
     assert.equal((await h.dispatchPreExecute({ name: 'read_file', arguments: { Path: 'a.js' }, agent })).kind, 'allow');
-    assert.equal((await h.dispatchPreExecute({ name: 'run_command', arguments: { command: 'git status' }, agent })).kind, 'allow');
+    for (const args of [{ command: 'git status' }, { Command: 'git status' }, { CommandLine: 'git status' }]) {
+      assert.equal((await h.dispatchPreExecute({ name: 'run_command', arguments: args, agent })).kind, 'allow');
+    }
 
     // Handoff transitions to executing and selects executor model without drifting system prompt
     const handoff = await h.callOrchestratorTool(
@@ -931,7 +933,7 @@ test('13. focus.js writes ignorable V4 plugin records that survive JSONL cold re
     const tool = app.tools.get('update_focus', agent);
     assert.ok(tool, 'update_focus tool should be registered');
     await tool.execute(
-      { focus: 'Verifying checkout validation' },
+      { Focus: 'Verifying checkout validation' },
       { callId: 'focus-c1', rootCallId: 'focus-c1', agent, signal: new AbortController().signal },
     );
     assert.equal(focusProjectionHandle.stateOf(session), 'Verifying checkout validation');
@@ -1499,8 +1501,10 @@ test('17. read-only guard blocks shell/side-effect/subagent mutations and fast_t
       'node -e "require(\'fs\').writeFileSync(\'x.txt\', \'1\')"',
       'powershell -Command "Remove-Item a.txt"',
     ]) {
-      const res = await h.dispatchPreExecute({ name: 'run_command', arguments: { command: unsafeCmd }, agent });
-      assert.equal(res.kind, 'deny', `Expected mutating command to be denied: ${unsafeCmd}`);
+      for (const args of [{ command: unsafeCmd }, { Command: unsafeCmd }, { CommandLine: unsafeCmd }]) {
+        const res = await h.dispatchPreExecute({ name: 'run_command', arguments: args, agent });
+        assert.equal(res.kind, 'deny', `Expected mutating command to be denied: ${unsafeCmd}`);
+      }
     }
 
     for (const sideTool of [

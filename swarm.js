@@ -13,6 +13,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { loadDefineTool, loadSessionRecordApi, registerConditionalTool, resolveHostModule } from './adapters.js';
+import { commandArgumentForGuard } from './tool-params.js';
 import {
   STORAGE_DOMAIN_NAME,
   acquireDefaultsDomain,
@@ -568,7 +569,7 @@ export async function apply(ctx, config = {}) {
           };
         }
         if (SHELL_TOOLS.has(exec.name)) {
-          const cmd = exec.arguments?.command ?? exec.arguments?.CommandLine ?? exec.arguments?.script ?? '';
+          const cmd = commandArgumentForGuard(exec.name, exec.arguments);
           const mutationReason = findShellMutationReason(cmd);
           if (mutationReason) {
             return {

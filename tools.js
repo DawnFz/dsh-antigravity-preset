@@ -19,6 +19,7 @@
 import { basename, extname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { loadDefineTool, resolveHostModule } from './adapters.js';
+import { withNormalizedArguments } from './tool-params.js';
 
 export const name = 'antigravity-tools';
 export const inject = ['tools', 'fs', 'shell', 'shellEnv', 'workingDirectory', 'jobs', 'agents'];
@@ -208,9 +209,80 @@ const ARTIFACT_METADATA = {
 
 const WRITE_DESCRIPTION = `Create or write a text file, making parent directories as needed. To replace an existing file, set Overwrite. Use Append to add text to an existing file or create a new one. Do not set both Append and Overwrite.`;
 
-const EDIT_DESCRIPTION = `Replace a single continuous block of literal text in a file. Target must match exactly, including whitespace. All matches are replaced; use a longer Target to make a match unique. An empty Replacement deletes the matched text.`;
+const EDIT_DESCRIPTION = `Use this tool to edit an existing file. Follow these rules:
+1. For one change, set Target and Replacement. To change several separate places in the same file, set Edits to a list of {Target, Replacement} pairs instead and make them all in one call. Every Target is located in the file as it is before this call, so edits must not overlap. If any edit fails, none are applied and every failing edit is reported.
+2. Target must exactly match existing file text, including whitespace. Replacement must be a complete drop-in replacement for the Target. An empty Replacement deletes the Target. No line numbers are needed.
+3. Target must appear exactly once in the file. If it appears multiple times, the edit fails: add surrounding context to make it unique, or set AllowMultiple to true to replace every occurrence. AllowMultiple applies to each Target in Edits as well.`;
 
-const RUN_COMMAND_DESCRIPTION = `Run a command in a fresh shell in the session working directory. Working directory and environment changes do not persist between calls. After waitMs (default 10000 ms, range 500-10000) a command that is still running continues as a background job, with a completion notice. Use the returned job ID with job_output or job_kill if needed.`;
+const MAX_EDIT_ENTRIES = 50;
+const normalizeNewlines = (text) => text.replaceAll('\r\n', '\n');
+
+function literalOccurrences(content, target) {
+  const starts = [];
+  for (let from = 0; ;) {
+    const at = content.indexOf(target, from);
+    if (at === -1) return starts;
+    starts.push(at);
+    from = at + target.length;
+  }
+}
+
+/**
+ * Validate every edit against the pre-call snapshot before any write.
+ * Overlap is an error across different edits, while all occurrences of one
+ * target under AllowMultiple are inherently disjoint.
+ */
+function planMultiEdit(original, edits, allowMultiple) {
+  const spans = [];
+  const failures = [];
+  edits.forEach((edit, index) => {
+    const target = normalizeNewlines(edit.Target);
+    if (target.length === 0) {
+      failures.push({ index, reason: 'Target must not be empty' });
+      return;
+    }
+    const starts = literalOccurrences(original, target);
+    if (starts.length === 0) {
+      failures.push({ index, reason: 'Target was not found in the file' });
+      return;
+    }
+    if (starts.length > 1 && !allowMultiple) {
+      failures.push({
+        index,
+        reason: `Target appears ${starts.length} times in the file; add surrounding context to make it unique, or set AllowMultiple to true to replace every occurrence`,
+      });
+      return;
+    }
+    const replacement = normalizeNewlines(edit.Replacement);
+    for (const start of starts) spans.push({ edit: index, start, end: start + target.length, replacement });
+  });
+
+  spans.sort((left, right) => left.start - right.start || right.end - left.end);
+  const overlaps = new Map();
+  const mark = (a, b) => {
+    if (a === b) return;
+    if (!overlaps.has(a)) overlaps.set(a, new Set());
+    if (!overlaps.has(b)) overlaps.set(b, new Set());
+    overlaps.get(a).add(b);
+    overlaps.get(b).add(a);
+  };
+  let furthest = null;
+  for (const span of spans) {
+    if (furthest !== null && span.start < furthest.end) mark(span.edit, furthest.edit);
+    if (furthest === null || span.end > furthest.end) furthest = span;
+  }
+  for (const [index, others] of overlaps) {
+    const list = [...others].sort((a, b) => a - b).map((other) => `edit ${other + 1}`).join(', ');
+    failures.push({ index, reason: `Target overlaps ${list}` });
+  }
+  if (failures.length > 0) {
+    failures.sort((a, b) => a.index - b.index);
+    throw new Error(`edit_file failed; no edits were applied:\n${failures.map(({ index, reason }) => `- edit ${index + 1}: ${reason}`).join('\n')}`);
+  }
+  return spans;
+}
+
+const RUN_COMMAND_DESCRIPTION = `Run a command in a fresh shell in the session working directory. Working directory and environment changes do not persist between calls. After WaitMs (default 10000 ms, range 500-10000) a command that is still running continues as a background job, with a completion notice. Use the returned job ID with job_output or job_kill if needed.`;
 
 function deriveCommandSummary(command, summary) {
   if (typeof summary === 'string' && summary.trim()) return summary.trim();
@@ -237,20 +309,20 @@ function commandOutput(stdout, stderr, spillPaths, lossy) {
 const liveJob = (view) => view.status === 'running' || view.status === 'stopping';
 
 async function runCommand(ctx, args, exec, policy, createUserMessage) {
-  if (typeof args.command !== 'string' || !args.command.trim()) {
-    throw new Error('command must not be blank');
+  if (typeof args.Command !== 'string' || !args.Command.trim()) {
+    throw new Error('Command must not be blank');
   }
-  const label = deriveCommandSummary(args.command, args.summary);
-  const waitMs = Math.max(500, Math.min(10000, readInteger(args.waitMs, 'waitMs', 10000, 0)));
-  const noticeSeconds = readInteger(args.notificationTimeoutSeconds, 'notificationTimeoutSeconds', undefined, 0);
-  if (noticeSeconds !== undefined && (args.isDaemon || noticeSeconds > 2_147_483)) {
-    throw new Error('notificationTimeoutSeconds must be within the supported timer range and omitted for daemon commands');
+  const label = deriveCommandSummary(args.Command, args.Summary);
+  const waitMs = Math.max(500, Math.min(10000, readInteger(args.WaitMs, 'WaitMs', 10000, 0)));
+  const noticeSeconds = readInteger(args.NotificationTimeoutSeconds, 'NotificationTimeoutSeconds', undefined, 0);
+  if (noticeSeconds !== undefined && (args.IsDaemon || noticeSeconds > 2_147_483)) {
+    throw new Error('NotificationTimeoutSeconds must be within the supported timer range and omitted for daemon commands');
   }
   const agent = exec.agent;
   const owner = agent?.id;
   const workdir = agent === undefined ? undefined : await ctx.workingDirectory.ensure(agent, exec.signal);
   const spec = ctx.shell.resolve({
-    command: args.command, workdir, timeoutMs: waitMs, onExpiry: 'none',
+    command: args.Command, workdir, timeoutMs: waitMs, onExpiry: 'none',
     dshEnv: ctx.shellEnv.collect(exec), sandboxPolicy: policy,
   });
   const jobs = ctx.jobs;
@@ -344,7 +416,7 @@ export async function apply(ctx) {
     loadDefineTool(ctx), resolveHostModule(ctx, '@deepseek-ai/dsh-llm'),
   ]);
   function register(definition) {
-    const tool = defineTool(definition);
+    const tool = withNormalizedArguments(defineTool(definition));
     tool.parameters.additionalProperties = false;
     ctx.tools.register(tool);
   }
@@ -501,8 +573,20 @@ export async function apply(ctx) {
     description: EDIT_DESCRIPTION,
     parameters: {
       Path: { type: 'string', required: true, description: 'Path of the file to edit.' },
-      Target: { type: 'string', required: true, description: 'Exact existing text to replace, including whitespace.' },
-      Replacement: { type: 'string', required: true, description: 'Complete replacement for Target. Use an empty string to delete the match.' },
+      Target: { type: 'string', description: 'Exact existing text to replace, including whitespace. It must appear exactly once unless AllowMultiple is true. Required unless Edits is set.' },
+      Replacement: { type: 'string', description: 'Complete replacement for Target; an empty string deletes the match. Required with Target unless Edits is set.' },
+      Edits: {
+        type: 'array',
+        description: 'Several edits to make in this file in one call, instead of Target and Replacement. Every Target is located in the file as it is before this call, so edits must not overlap. If any edit fails, none are applied and every failing edit is reported.',
+        items: {
+          type: 'object', additionalProperties: false,
+          properties: {
+            Target: { type: 'string', required: true, description: 'Exact existing text to replace, including whitespace. It must appear exactly once unless AllowMultiple is true.' },
+            Replacement: { type: 'string', required: true, description: 'Complete replacement for Target; an empty string deletes the match.' },
+          },
+        },
+      },
+      AllowMultiple: { type: 'boolean', description: 'If true, every occurrence of Target is replaced. If false (the default), the edit fails when Target appears more than once; add surrounding context to make it unique. Applies to each Target in Edits as well.' },
       ArtifactMetadata: ARTIFACT_METADATA,
     },
     output: {
@@ -518,35 +602,86 @@ export async function apply(ctx) {
       presentationMeta: (_args, value) => ({ path: value.path }),
     },
     async execute(args, exec) {
-      if (args.Target.length === 0) throw new Error('Target must not be empty');
+      const hasEdits = args.Edits !== undefined;
+      const hasSingle = args.Target !== undefined || args.Replacement !== undefined;
+      if (hasEdits && hasSingle) throw new Error('edit_file accepts either Edits or Target and Replacement, not both');
+      if (!hasEdits && (args.Target === undefined || args.Replacement === undefined)) {
+        throw new Error('edit_file requires Target and Replacement unless Edits is set');
+      }
+      if (hasEdits && args.Edits.length === 0) throw new Error('Edits must contain at least one edit');
+      if (hasEdits && args.Edits.length > MAX_EDIT_ENTRIES) throw new Error(`Edits accepts at most ${MAX_EDIT_ENTRIES} edits`);
+      if (!hasEdits && args.Target.length === 0) throw new Error('Target must not be empty');
+
       const target = await resolveTarget(ctx, args.Path, exec);
       const policy = fileMutationPolicy(exec);
       const intent = await ctx.waterfall('fs/edit-intent', target, exec, () => undefined);
-      const outcome = await ctx.fs.editText(target, {
-        oldString: args.Target, newString: args.Replacement, replaceAll: true,
-      }, intent, exec.signal, policy);
-      const search = args.Target.replaceAll('\r\n', '\n');
+      const allowMultiple = args.AllowMultiple === true;
       let replacements = 0;
-      for (let offset = outcome.before.indexOf(search); offset !== -1; offset = outcome.before.indexOf(search, offset + search.length)) {
-        replacements++;
+      let outcome;
+      if (hasEdits) {
+        // Every edit is matched against the LF-normalized pre-call snapshot.
+        // The final text is committed through one version-guarded editText
+        // call (oldString is the whole snapshot), so host version guards,
+        // line-ending restoration, bounds, atomic publication and policy stay on the same seam.
+        const original = normalizeNewlines(await ctx.fs.readText(target, exec.signal));
+        const spans = planMultiEdit(original, args.Edits, allowMultiple);
+        const parts = [];
+        let cursor = 0;
+        for (const span of spans) {
+          parts.push(original.slice(cursor, span.start), span.replacement);
+          cursor = span.end;
+        }
+        parts.push(original.slice(cursor));
+        outcome = await ctx.fs.editText(target, {
+          oldString: original, newString: parts.join(''), replaceAll: false,
+        }, intent, exec.signal, policy);
+        replacements = spans.length;
+      } else {
+        try {
+          outcome = await ctx.fs.editText(target, {
+            oldString: args.Target, newString: args.Replacement, replaceAll: allowMultiple,
+          }, intent, exec.signal, policy);
+        } catch (error) {
+          if (error?.code === 'FS_AMBIGUOUS_EDIT') {
+            const count = /matched (\d+) times/u.exec(error.message)?.[1];
+            const wrapped = new Error(`Target appears ${count ?? 'multiple'} times in ${args.Path}; add surrounding context to make it unique, or set AllowMultiple to true to replace every occurrence`, { cause: error });
+            wrapped.code = error.code;
+            throw wrapped;
+          }
+          throw error;
+        }
+        const search = normalizeNewlines(args.Target);
+        for (let offset = outcome.before.indexOf(search); offset !== -1; offset = outcome.before.indexOf(search, offset + search.length)) {
+          replacements++;
+        }
       }
       ctx.emit('fs/observed', target, { kind: 'present', version: outcome.version }, exec);
       const path = ctx.fs.processPath(target);
       stageArtifact(args.ArtifactMetadata, path, exec);
       return { path, replacements };
     },
-    presentCall: (args) => ({ card: 'diff', title: `Edit ${args.Path}`, locations: [{ path: args.Path }], diffs: [{ path: args.Path, oldText: args.Target, newText: args.Replacement }] }),
+    presentCall: (args) => {
+      const edits = Array.isArray(args.Edits)
+        ? args.Edits
+        : args.Target !== undefined || args.Replacement !== undefined
+          ? [{ Target: args.Target ?? '', Replacement: args.Replacement ?? '' }]
+          : [];
+      return {
+        card: 'diff', title: `Edit ${args.Path}`, locations: [{ path: args.Path }],
+        diffs: edits.map((edit) => ({ path: args.Path, oldText: edit.Target ?? '', newText: edit.Replacement ?? '' })),
+      };
+    },
   });
 
   register({
     name: 'run_command',
     description: RUN_COMMAND_DESCRIPTION,
     parameters: {
-      command: { type: 'string', required: true, description: 'The exact command line string to execute.' },
-      summary: { type: 'string', description: "Optional brief 2-5 word summary of the command (e.g. 'Git status check'). Defaults to the first line of command." },
-      waitMs: { type: 'integer', description: 'Milliseconds to wait before continuing in the background (500 to 10000, default 10000).' },
-      isDaemon: { type: 'boolean', description: 'True for support processes meant to run indefinitely, such as dev servers or watchers.' },
-      notificationTimeoutSeconds: { type: 'integer', description: 'Notify if still running this many seconds after the initial wait. Omit for daemons.' },
+      Command: { type: 'string', required: true, description: 'The exact command line string to execute.' },
+      Summary: { type: 'string', description: "Optional brief 2-5 word summary of the command (e.g. 'Git status check'). Defaults to the first line of Command." },
+      WaitMs: { type: 'integer', description: 'Milliseconds to wait before continuing in the background (500 to 10000, default 10000).' },
+      IsDaemon: { type: 'boolean', description: 'True for support processes meant to run indefinitely, such as dev servers or watchers.' },
+      NotificationTimeoutSeconds: { type: 'integer', description: 'Notify if still running this many seconds after the initial wait. Omit for daemons.' },
     },
     output: {
       schema: {
@@ -575,10 +710,20 @@ export async function apply(ctx) {
       });
       return runCommand(ctx, args, exec, policy, createUserMessage);
     },
-    presentCall: (args) => ({ card: 'terminal', title: args.command, description: deriveCommandSummary(args.command, args.summary) }),
+    presentCall: (args) => ({ card: 'terminal', title: args.Command, description: deriveCommandSummary(args.Command, args.Summary) }),
   });
 
   const stepItems = {
+    type: 'array', required: true, description: 'The complete step list, replacing the previous list. At most 12 steps.',
+    items: {
+      type: 'object', additionalProperties: false,
+      properties: {
+        Title: { type: 'string', required: true, description: 'Short imperative step title.' },
+        Status: { type: 'string', required: true, enum: ['pending', 'in_progress', 'done', 'skipped', 'failed'] },
+      },
+    },
+  };
+  const stepOutputItems = {
     type: 'array', required: true, description: 'The complete step list, replacing the previous list. At most 12 steps.',
     items: {
       type: 'object', additionalProperties: false,
@@ -591,16 +736,16 @@ export async function apply(ctx) {
   register({
     name: 'update_steps',
     description: UPDATE_STEPS_DESCRIPTION,
-    parameters: { steps: stepItems },
+    parameters: { Steps: stepItems },
     output: {
-      schema: { type: 'object', additionalProperties: false, properties: { steps: stepItems } },
+      schema: { type: 'object', additionalProperties: false, properties: { steps: stepOutputItems } },
       render: () => [{ type: 'text', text: 'OK' }],
       presentationMeta: (_args, value) => ({ steps: value.steps }),
     },
     async execute(args) {
-      if (args.steps.length > 12) throw new Error('update_steps accepts at most 12 steps');
-      return { steps: args.steps.map(({ title, status }) => ({ title, status })) };
+      if (args.Steps.length > 12) throw new Error('update_steps accepts at most 12 steps');
+      return { steps: args.Steps.map(({ Title, Status }) => ({ title: Title, status: Status })) };
     },
-    presentCall: (args) => ({ card: 'generic', title: 'Update steps', kind: 'other', rawInput: args.steps }),
+    presentCall: (args) => ({ card: 'generic', title: 'Update steps', kind: 'other', rawInput: args.Steps }),
   });
 }
