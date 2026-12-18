@@ -18,6 +18,7 @@
  */
 
 import { loadSessionRecordApi, resolveHostModule } from './adapters.js';
+import { withNormalizedArguments } from './tool-params.js';
 
 /** Cordis plugin name. */
 export const name = 'tool-focus';
@@ -75,11 +76,11 @@ export async function apply(ctx) {
     stateVersion: 1,
   });
 
-  ctx.tools.register(defineTool({
+  const tool = withNormalizedArguments(defineTool({
     name: 'update_focus',
     description: DESCRIPTION,
     parameters: {
-      focus: {
+      Focus: {
         type: 'string',
         required: true,
         description: 'One short line naming the current phase of the work, in plain words the user would use.',
@@ -96,9 +97,9 @@ export async function apply(ctx) {
       render: (_args, value) => [{ type: 'text', text: `Focus: ${value.focus}` }],
     },
     execute(args, exec) {
-      const focus = typeof args.focus === 'string' ? args.focus.trim() : '';
+      const focus = typeof args.Focus === 'string' ? args.Focus.trim() : '';
       if (focus.length === 0) {
-        throw new Error('update_focus requires a non-empty `focus`');
+        throw new Error('update_focus requires a non-empty `Focus`');
       }
       if (!exec.agent) {
         throw new Error('update_focus requires an owning agent session');
@@ -110,6 +111,7 @@ export async function apply(ctx) {
       }
       return Promise.resolve({ focus });
     },
-    presentCall: (args) => ({ card: 'generic', title: 'Update focus', kind: 'other', rawInput: args.focus }),
+    presentCall: (args) => ({ card: 'generic', title: 'Update focus', kind: 'other', rawInput: args.Focus }),
   }));
+  ctx.tools.register(tool);
 }

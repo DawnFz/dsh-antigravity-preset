@@ -198,6 +198,24 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       return args.complete(key) && value?.trim() ? value : '';
     }
 
+    // Logged model arguments are never rewritten; read the canonical PascalCase
+    // field plus legacy aliases accepted by the host tool normalizer.
+    function firstCompleteText(args, keys) {
+      for (const key of keys) {
+        const value = completeText(args, key);
+        if (value) return value;
+      }
+      return '';
+    }
+
+    function firstTextPrefix(args, keys, limit) {
+      for (const key of keys) {
+        const value = args.textPrefix(key, limit);
+        if (value) return value;
+      }
+      return '';
+    }
+
     function firstLine(text) {
       return text.trimStart().split(/\r?\n|\r/u, 1)[0].trimEnd();
     }
@@ -211,15 +229,15 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       const settled = phase === 'result';
       const command = toolName === 'run_command';
       const file = toolName === 'read_file' || toolName === 'write_file' || toolName === 'edit_file';
-      const path = file ? completeText(args, 'Path') : '';
-      const commandSummary = command ? (completeText(args, 'summary') || completeText(args, 'toolSummary')) : '';
-      const argSummary = (key) => firstLine(completeText(args, key) || (phase === 'preparing' ? '' : args.textPrefix(key, 200) ?? ''));
+      const path = file ? firstCompleteText(args, ['Path', 'path']) : '';
+      const commandSummary = command ? firstCompleteText(args, ['Summary', 'summary', 'ToolSummary', 'toolSummary', 'description']) : '';
+      const argSummary = (...keys) => firstLine(keys.map((key) => completeText(args, key) || (phase === 'preparing' ? '' : args.textPrefix(key, 200) ?? '')).find(Boolean) ?? '');
       const swarmAction = toolName === 'swarm' ? argSummary('action') : '';
       const swarmTarget = toolName === 'swarm' ? (argSummary('name') || argSummary('title')) : '';
       const base = command
-        ? firstLine(commandSummary || (phase === 'preparing' ? '' : (args.textPrefix('command', 400) || args.textPrefix('CommandLine', 400) || '')))
+        ? firstLine(commandSummary || (phase === 'preparing' ? '' : firstTextPrefix(args, ['Command', 'command', 'CommandLine', 'commandLine'], 400)))
         : file ? path
-        : toolName === 'update_focus' ? argSummary('focus')
+        : toolName === 'update_focus' ? argSummary('Focus', 'focus')
         : toolName === 'orchestrator_handoff_to_executor' ? argSummary('plan')
         : toolName === 'orchestrator_request_replan' ? argSummary('reason')
         : toolName === 'swarm' ? (swarmTarget ? `${swarmAction} · ${swarmTarget}` : swarmAction)
@@ -256,7 +274,7 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       const trigger = expandable ? { type: 'button', 'aria-expanded': open } : {};
       const openTarget = target ? (event) => {
         event.stopPropagation();
-        const line = toolName === 'read_file' ? block.args.value('StartLine') : undefined;
+        const line = toolName === 'read_file' ? (block.args.value('StartLine') ?? block.args.value('startLine')) : undefined;
         if (Number.isSafeInteger(line) && line > 0) openFile(target, { line });
         else openFile(target);
       } : undefined;
@@ -264,7 +282,7 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
         h('div', { className: 'antigravity-tool-heading' }, title), h('pre', null, text));
       let body = null;
       if (open) {
-        const command = toolName === 'run_command' ? (completeText(block.args, 'command') || completeText(block.args, 'CommandLine')) : '';
+        const command = toolName === 'run_command' ? firstCompleteText(block.args, ['Command', 'command', 'CommandLine', 'commandLine']) : '';
         const output = phase === 'result' ? block.content.map(item =>
           item.type === 'text' ? item.text : JSON.stringify(item, null, 2)).join('\n')
           || (block.error ? `${block.error.name}: ${block.error.code}` : '') : '';

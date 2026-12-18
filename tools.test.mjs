@@ -11,6 +11,7 @@ import { runInNewContext } from 'node:vm';
 const packageDir = process.env.AG_PRESET_TEST_DIR ?? dirname(fileURLToPath(import.meta.url));
 const host = createRequire(join(process.env.DSH_INSTALL_DIR, 'package.json'));
 const { apply } = await import(pathToFileURL(join(packageDir, 'tools.js')).href);
+const { normalizeToolArguments, commandArgumentForGuard } = await import(pathToFileURL(join(packageDir, 'tool-params.js')).href);
 const { assertSupportedJsonSchema, validateJsonSchemaValue } = host('@deepseek-ai/dsh-tools');
 const { Context } = host('@deepseek-ai/cordis');
 const root = await mkdtemp(join(tmpdir(), 'ag-preset-test-'));
@@ -103,18 +104,93 @@ async function call(name, args, execution = exec()) {
   return { value: detached, rendered: tool.output.render(args, detached), meta };
 }
 
-test('registers exactly the requested tools with closed original signatures', async () => {
+test('registers the six tools with closed PascalCase signatures and closed edit grants', async () => {
   const keys = Object.fromEntries([...definitions].map(([name, def]) => [name, Object.keys(def.parameters.properties)]));
   assert.deepEqual(keys, {
     read_file: ['Path', 'StartLine', 'LineCount', 'ByteOffset'],
     write_file: ['Path', 'Content', 'Overwrite', 'Append', 'ArtifactMetadata'],
-    edit_file: ['Path', 'Target', 'Replacement', 'ArtifactMetadata'],
-    run_command: ['command', 'summary', 'waitMs', 'isDaemon', 'notificationTimeoutSeconds'],
-    update_steps: ['steps'],
+    edit_file: ['Path', 'Target', 'Replacement', 'Edits', 'AllowMultiple', 'ArtifactMetadata'],
+    run_command: ['Command', 'Summary', 'WaitMs', 'IsDaemon', 'NotificationTimeoutSeconds'],
+    update_steps: ['Steps'],
   });
   assert.ok([...definitions.values()].every((tool) => tool.parameters.additionalProperties === false));
+  const edit = definitions.get('edit_file').parameters;
+  assert.deepEqual(edit.required, ['Path']);
+  assert.equal(edit.properties.Edits.items.additionalProperties, false);
+  assert.deepEqual(edit.properties.Edits.items.required, ['Target', 'Replacement']);
+  assert.equal(definitions.get('run_command').parameters.required[0], 'Command');
+  assert.equal(definitions.get('update_steps').parameters.properties.Steps.items.additionalProperties, false);
   await assert.rejects(call('read_file', { Path: 'not-needed', StartLine: 1.5 }), { code: 'INVALID_ARGS' });
-  await assert.rejects(call('run_command', { command: 'exit 0', BypassSandbox: true }), { code: 'INVALID_ARGS' });
+  await assert.rejects(call('run_command', { Command: 'exit 0', BypassSandbox: true }), { code: 'INVALID_ARGS' });
+  await assert.rejects(call('run_command', { Command: 'exit 0', timeoutMs: 1000 }), { code: 'INVALID_ARGS' });
+  await assert.rejects(call('edit_file', { Path: 'unused.txt', Target: 'x', Replacement: 'y', timeout: 1 }), { code: 'INVALID_ARGS' });
+});
+
+test('canonical PascalCase calls and lowercase or legacy aliases execute through the same tools', async () => {
+  // Pure normalization: current lowercase fields, old names, synonyms and nested keys.
+  assert.deepEqual(normalizeToolArguments('run_command', {
+    command: 'echo ok', ToolSummary: 'Friendly name', WaitMsBeforeAsync: 1000,
+    isDaemon: false, notificationTimeoutSeconds: 5,
+  }), {
+    Command: 'echo ok', Summary: 'Friendly name', WaitMs: 1000, IsDaemon: false, NotificationTimeoutSeconds: 5,
+  });
+  assert.deepEqual(normalizeToolArguments('edit_file', {
+    path: 'a.js', edits: [{ target: 'old', replacement: 'new' }], artifactmetadata: { summary: 's', userfacing: true, requestfeedback: false },
+  }), {
+    Path: 'a.js', Edits: [{ Target: 'old', Replacement: 'new' }], ArtifactMetadata: { Summary: 's', UserFacing: true, RequestFeedback: false },
+  });
+  assert.deepEqual(normalizeToolArguments('update_steps', { steps: [{ Title: 'A', status: 'done' }] }), { Steps: [{ Title: 'A', Status: 'done' }] });
+  assert.deepEqual(normalizeToolArguments('update_focus', { focus: 'Checking' }), { Focus: 'Checking' });
+  assert.deepEqual(normalizeToolArguments('read_file', { PATH: 'a', count: 2, LIMIT: 2, startline: 3, byteoffset: 0 }), {
+    Path: 'a', LineCount: 2, StartLine: 3, ByteOffset: 0,
+  });
+  assert.deepEqual(normalizeToolArguments('read_file', { Path: 'a', Count: 2, count: 2 }), { Path: 'a', LineCount: 2 });
+  assert.deepEqual(normalizeToolArguments('edit_file', {
+    path: 'a.js', edits: [{ target: 'old', replacement: 'new' }], Edits: [{ Target: 'old', Replacement: 'new' }],
+  }), { Path: 'a.js', Edits: [{ Target: 'old', Replacement: 'new' }] });
+  assert.throws(() => normalizeToolArguments('edit_file', {
+    Path: 'a.js', edits: [{ target: 'old', replacement: 'new' }], Edits: [{ Target: 'newer', Replacement: 'new' }],
+  }), /Conflicting edit_file arguments: "edits" and "Edits" both specify Edits/);
+  assert.throws(() => normalizeToolArguments('read_file', { Path: 'a', Count: 2, limit: 3 }), /Conflicting read_file arguments: "Count" and "limit" both specify LineCount/);
+  assert.throws(() => normalizeToolArguments('edit_file', { Path: 'a', Target: 'x', target: 'y', Replacement: 'z' }), /Conflicting edit_file arguments: "Target" and "target"/);
+  assert.equal(commandArgumentForGuard('run_command', { CommandLine: 'rm -rf tmp' }), 'rm -rf tmp');
+  assert.equal(commandArgumentForGuard('pwsh', { command: 'rm -rf tmp' }), 'rm -rf tmp');
+  assert.equal(commandArgumentForGuard('run_command', { Command: 'echo a', command: 'echo b' }), '');
+
+  await writeFile(join(root, 'alias.txt'), 'line1\nline2\nline3\n');
+  const lowerRead = await call('read_file', { path: 'alias.txt', startLine: 2, lineCount: 1, byteOffset: 0 });
+  assert.equal(lowerRead.value.content, 'Showing lines 2-2\n\n2: line2');
+  const synonymRead = await call('read_file', { Path: 'alias.txt', Count: 1, Limit: 1 });
+  assert.equal(synonymRead.value.content, 'Showing lines 1-1\n\n1: line1');
+  await assert.rejects(call('read_file', { Path: 'alias.txt', Count: 1, limit: 2 }), /Conflicting read_file arguments/);
+
+  await call('write_file', { path: 'alias-write.txt', content: 'hello\r\n' });
+  assert.equal(await readFile(join(root, 'alias-write.txt'), 'utf8'), 'hello\r\n');
+
+  // Canonical new schema spelling.
+  const canonical = await call('run_command', {
+    Command: "[Console]::Out.WriteLine('canonical')", Summary: 'Canonical command', WaitMs: 5000, IsDaemon: false,
+  });
+  assert.equal(canonical.value.exitCode, 0);
+  assert.match(canonical.value.output, /canonical/);
+  // Legacy Antigravity names and lowerCamel spellings continue to run.
+  const legacy = await call('run_command', {
+    CommandLine: "[Console]::Out.WriteLine('legacy')", description: 'Legacy command', WaitMsBeforeAsync: 5000, IsDaemon: false,
+  });
+  assert.equal(legacy.value.exitCode, 0);
+  assert.match(legacy.value.output, /legacy/);
+  const pres = definitions.get('run_command').presentCall({
+    CommandLine: "[Console]::Out.WriteLine('legacy')", ToolSummary: 'Legacy command',
+  });
+  assert.equal(pres.title, "[Console]::Out.WriteLine('legacy')");
+  assert.equal(pres.description, 'Legacy command');
+  await assert.rejects(call('run_command', { Command: 'exit 0', workdir: 'C:\\' }), { code: 'INVALID_ARGS' });
+
+  const steps = [{ Title: 'First', Status: 'done' }, { Title: 'Second', Status: 'in_progress' }];
+  const updated = await call('update_steps', { Steps: steps });
+  assert.deepEqual(updated.value.steps, [{ title: 'First', status: 'done' }, { title: 'Second', status: 'in_progress' }]);
+  const mixed = await call('update_steps', { steps: [{ title: 'Legacy title', Status: 'pending' }] });
+  assert.deepEqual(mixed.meta.steps, [{ title: 'Legacy title', status: 'pending' }]);
 });
 
 test('line count ranges stop after LineCount lines and clip to EOF', async () => {
@@ -207,19 +283,148 @@ test('creates parent directories, protects existing files, and only reads data f
   assert.equal((await call('write_file', { Path: 'created-by-append.txt', Content: 'data', Append: true })).value.operation, 'create');
 });
 
-test('edit replaces all literal instances, reports count, and honors stale policy', async () => {
+test('edit_file requires a unique Target by default, supports AllowMultiple and aliases, and honors stale policy', async () => {
   const Path = 'repeated.txt';
-  await writeFile(join(root, Path), 'find\r\nfind\r\nend');
-  const result = await call('edit_file', { Path, Target: 'find', Replacement: '$&' });
+  const full = join(root, Path);
+  await writeFile(full, 'find\r\nfind\r\nend');
+  await assert.rejects(call('edit_file', { Path, Target: 'find', Replacement: '$&' }), (error) => {
+    assert.equal(error.code, 'FS_AMBIGUOUS_EDIT');
+    assert.match(error.message, /Target appears 2 times/);
+    assert.match(error.message, /AllowMultiple to true/);
+    assert.doesNotMatch(error.message, /replace_all/);
+    return true;
+  });
+  assert.equal(await readFile(full, 'utf8'), 'find\r\nfind\r\nend', 'ambiguous default must not write');
+
+  const result = await call('edit_file', { Path, Target: 'find', Replacement: '$&', AllowMultiple: true });
   assert.equal(result.value.replacements, 2);
-  assert.equal(result.meta.path, join(root, Path));
+  assert.equal(result.meta.path, full);
   assert.match(result.rendered[0].text, /Made 2 replacements/);
-  assert.equal(await readFile(join(root, Path), 'utf8'), '$&\r\n$&\r\nend');
+  assert.equal(await readFile(full, 'utf8'), '$&\r\n$&\r\nend');
+
+  // Lowercase aliases for both the canonical fields and the new switch.
+  const alias = await call('edit_file', { path: Path, target: '$&', replacement: 'one', allowmultiple: true });
+  assert.equal(alias.value.replacements, 2);
+  assert.equal(await readFile(full, 'utf8'), 'one\r\none\r\nend');
+
+  const unique = await call('edit_file', { Path, target: 'end', Replacement: 'END' });
+  assert.equal(unique.value.replacements, 1);
+  assert.equal(await readFile(full, 'utf8'), 'one\r\none\r\nEND');
+
   state.intent = { version: 'stale' };
-  try { await assert.rejects(call('edit_file', { Path, Target: '$&', Replacement: '' }), { code: 'FS_STALE_VERSION' }); }
+  try { await assert.rejects(call('edit_file', { Path, Target: 'END', Replacement: '' }), { code: 'FS_STALE_VERSION' }); }
   finally { state.intent = undefined; }
   await assert.rejects(call('edit_file', { Path, Target: 'absent', Replacement: '' }), { code: 'FS_EDIT_NOT_FOUND' });
   assert.ok(observed.some(([name, , value]) => name === 'fs/observed' && value.kind === 'present'));
+});
+
+test('edit_file Edits applies non-overlapping snapshot edits once, reports count, and preserves CRLF', async () => {
+  const Path = 'multi.txt';
+  const full = join(root, Path);
+  await writeFile(full, 'alpha\r\nbeta\r\ngamma\r\nomega\r\n');
+  const args = {
+    path: Path,
+    edits: [
+      { target: 'alpha\nbeta', replacement: 'A\nB' },
+      { Target: 'gamma', Replacement: 'G' },
+      { Target: 'omega', replacement: '' },
+    ],
+    allowMultiple: false,
+  };
+  const result = await call('edit_file', args);
+  assert.equal(result.value.replacements, 3);
+  assert.equal(result.meta.path, full);
+  assert.match(result.rendered[0].text, /Made 3 replacements/);
+  assert.equal(await readFile(full, 'utf8'), 'A\r\nB\r\nG\r\n\r\n');
+  const pres = definitions.get('edit_file').presentCall(args);
+  assert.equal(pres.card, 'diff');
+  assert.equal(pres.diffs.length, 3);
+  assert.deepEqual(pres.diffs.map((d) => [d.oldText, d.newText]), [
+    ['alpha\nbeta', 'A\nB'], ['gamma', 'G'], ['omega', ''],
+  ]);
+});
+
+test('edit_file Edits is all-or-nothing, reports every failing edit, and honors stale intent', async () => {
+  const Path = 'atomic.txt';
+  const full = join(root, Path);
+  const original = 'one\ntwo\ntwo\nthree\n';
+  await writeFile(full, original);
+  await assert.rejects(call('edit_file', {
+    Path,
+    Edits: [
+      { Target: 'one', Replacement: 'ONE' },
+      { Target: 'missing', Replacement: 'X' },
+      { Target: 'two', Replacement: 'TWO' },
+      { Target: '', Replacement: 'X' },
+    ],
+  }), (error) => {
+    assert.match(error.message, /no edits were applied/);
+    assert.match(error.message, /edit 2: Target was not found/);
+    assert.match(error.message, /edit 3: Target appears 2 times.*AllowMultiple to true/);
+    assert.match(error.message, /edit 4: Target must not be empty/);
+    assert.doesNotMatch(error.message, /edit 1:/);
+    return true;
+  });
+  assert.equal(await readFile(full, 'utf8'), original);
+
+  state.intent = { version: 'stale' };
+  try {
+    await assert.rejects(call('edit_file', {
+      Path, Edits: [{ Target: 'one', Replacement: 'ONE' }, { Target: 'three', Replacement: 'THREE' }],
+    }), { code: 'FS_STALE_VERSION' });
+  } finally { state.intent = undefined; }
+  assert.equal(await readFile(full, 'utf8'), original);
+});
+
+test('edit_file Edits rejects overlaps and matches every Target against the pre-call snapshot', async () => {
+  const Path = 'overlap.txt';
+  const full = join(root, Path);
+  await writeFile(full, 'abcdef\n');
+  await assert.rejects(call('edit_file', {
+    Path,
+    Edits: [{ Target: 'abcd', Replacement: 'X' }, { Target: 'cdef', Replacement: 'Y' }],
+  }), (error) => {
+    assert.match(error.message, /edit 1: Target overlaps edit 2/);
+    assert.match(error.message, /edit 2: Target overlaps edit 1/);
+    return true;
+  });
+  assert.equal(await readFile(full, 'utf8'), 'abcdef\n');
+
+  // Adjacent edits are not overlapping and both apply.
+  const adjacent = await call('edit_file', {
+    Path, Edits: [{ Target: 'abc', Replacement: 'ABC' }, { Target: 'def', Replacement: 'DEF' }],
+  });
+  assert.equal(adjacent.value.replacements, 2);
+  assert.equal(await readFile(full, 'utf8'), 'ABCDEF\n');
+
+  // The second Target exists only after applying the first, so it must fail.
+  await writeFile(full, 'foo\n');
+  await assert.rejects(call('edit_file', {
+    Path, Edits: [{ Target: 'foo', Replacement: 'bar' }, { Target: 'bar', Replacement: 'baz' }],
+  }), /edit 2: Target was not found/);
+  assert.equal(await readFile(full, 'utf8'), 'foo\n');
+});
+
+test('edit_file Edits honors AllowMultiple per Target and validates its shape', async () => {
+  const Path = 'multi-allow.txt';
+  const full = join(root, Path);
+  await writeFile(full, 'x x\nx y\n');
+  await assert.rejects(call('edit_file', { Path, Edits: [{ Target: 'x', Replacement: 'Z' }] }), /Target appears 3 times/);
+  assert.equal(await readFile(full, 'utf8'), 'x x\nx y\n');
+  const result = await call('edit_file', {
+    Path, AllowMultiple: true, Edits: [{ Target: 'x', Replacement: 'Z' }, { Target: 'y', Replacement: 'Y' }],
+  });
+  assert.equal(result.value.replacements, 4);
+  assert.equal(await readFile(full, 'utf8'), 'Z Z\nZ Y\n');
+
+  await assert.rejects(call('edit_file', { Path, Target: 'Z', Replacement: 'Q', Edits: [{ Target: 'Q', Replacement: 'R' }] }), /either Edits or Target and Replacement/);
+  await assert.rejects(call('edit_file', { Path, Target: 'Z' }), /requires Target and Replacement/);
+  await assert.rejects(call('edit_file', { Path, Replacement: 'Q' }), /requires Target and Replacement/);
+  await assert.rejects(call('edit_file', { Path, Edits: [] }), /at least one edit/);
+  await assert.rejects(call('edit_file', { Path, Edits: [{ Target: 'Z' }] }), { code: 'INVALID_ARGS' });
+  const many = Array.from({ length: 51 }, (_, i) => ({ Target: `missing-${i}`, Replacement: '' }));
+  await assert.rejects(call('edit_file', { Path, Edits: many }), /at most 50 edits/);
+  assert.equal(await readFile(full, 'utf8'), 'Z Z\nZ Y\n');
 });
 
 test('an explicitly user-facing artifact is staged only for successful tool results', async () => {
@@ -678,6 +883,83 @@ test('client registers all Antigravity tool rows with localized action titles', 
   assert.equal(findAll(commandRow, (node) => node.props?.className === 'antigravity-tool-summary' && node.type === 'span').length, 1);
   const errorRow = renderRow('read_file', { Path: 'C:\\Users\\admin\\Desktop\\a.ts' }, { isError: true, text: 'ENOENT' });
   assert.equal(lineOf(errorRow).props['data-target'], undefined);
+});
+
+test('client tool rows accept canonical PascalCase arguments and legacy lowercase aliases', async () => {
+  const react = {
+    createElement: (type, props, ...children) => ({
+      type,
+      props: props ?? {},
+      children: children.flat(Infinity).filter((child) => child !== null && child !== undefined && child !== false),
+    }),
+  };
+  const client = await loadClient(react);
+  const ToolCallRow = client.slots.get('tool.call.toolview:read_file').component;
+  const dictionary = client.locales.get('antigravity-tool-rows').zh;
+  const findAll = (node, predicate, out = []) => {
+    if (!node || typeof node !== 'object') return out;
+    if (predicate(node)) out.push(node);
+    for (const child of node.children || []) findAll(child, predicate, out);
+    return out;
+  };
+  const textOf = (node) => (typeof node === 'string' ? node : (node?.children ?? []).map(textOf).join(''));
+  const lineOf = (row) => findAll(row, (node) => node.props?.className === 'antigravity-tool-line')[0];
+  let openedLine;
+  const renderRow = (toolName, args, { isError = false, text = 'ok' } = {}) => ToolCallRow({
+    toolName,
+    phase: 'result',
+    block: {
+      args: {
+        complete: (key) => Object.hasOwn(args, key),
+        text: (key) => args[key] ?? '',
+        textPrefix: (key) => args[key] ?? '',
+        value: (key) => args[key],
+      },
+      content: [{ type: 'text', text }],
+      isError,
+    },
+    openFile: (target, options) => { openedLine = { target, options }; },
+    inspect: null,
+    useDisclosure: () => ({ expanded: false, toggle: () => {} }),
+    t: (key) => dictionary[key] ?? key,
+  });
+
+  const longPath = 'C:\\Users\\admin\\Desktop\\' + 'long-path-segment\\'.repeat(8) + 'file.ts';
+  for (const toolName of ['read_file', 'write_file', 'edit_file']) {
+    for (const args of [{ Path: longPath }, { path: longPath }]) {
+      const row = renderRow(toolName, args);
+      const pathNode = findAll(row, (node) => String(node.props?.className).includes('antigravity-tool-path'));
+      assert.equal(pathNode.length, 1);
+      assert.equal(pathNode[0].props.title, longPath);
+    }
+  }
+  const summaryText = 'A command summary long enough to require ellipsis '.repeat(4);
+  for (const args of [
+    { command: 'echo hi', summary: summaryText },
+    { Command: 'echo hi', Summary: summaryText },
+    { CommandLine: 'echo hi', toolSummary: summaryText },
+  ]) {
+    const commandRow = renderRow('run_command', args);
+    assert.equal(lineOf(commandRow).props['data-target'], undefined);
+    const summaryNodes = findAll(commandRow, (node) => node.props?.className === 'antigravity-tool-summary' && node.type === 'span');
+    assert.equal(summaryNodes.length, 1);
+    assert.ok(textOf(summaryNodes[0]).startsWith('A command summary'));
+  }
+  for (const args of [{ Focus: 'Tracing PascalCase rows' }, { focus: 'Tracing PascalCase rows' }]) {
+    const focusRow = renderRow('update_focus', args);
+    const summaryNodes = findAll(focusRow, (node) => node.props?.className === 'antigravity-tool-summary' && node.type === 'span');
+    assert.equal(textOf(summaryNodes[0]), 'Tracing PascalCase rows');
+  }
+  const readWithLine = renderRow('read_file', { Path: longPath, StartLine: 7 });
+  openedLine = undefined;
+  findAll(readWithLine, (node) => String(node.props?.className).includes('antigravity-tool-path'))[0].props.onClick({ stopPropagation() {} });
+  assert.equal(openedLine.target, longPath);
+  assert.equal(openedLine.options.line, 7);
+  const readWithAliasLine = renderRow('read_file', { path: longPath, startLine: 9 });
+  openedLine = undefined;
+  findAll(readWithAliasLine, (node) => String(node.props?.className).includes('antigravity-tool-path'))[0].props.onClick({ stopPropagation() {} });
+  assert.equal(openedLine.target, longPath);
+  assert.equal(openedLine.options.line, 9);
 });
 
 test('20 MiB three-line lookup reads only one bounded page and benchmarks the actual providers', async (t) => {

@@ -56,6 +56,7 @@
     "projections.js",
     "llm-routes.js",
     "adapters.js",
+    "tool-params.js",
     "tools.js",
     "cordis.patch.yml",
     "skills/*/SKILL.md",

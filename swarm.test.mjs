@@ -1537,14 +1537,18 @@ test('15. verifier and monitor roles enforce read-only tools while keeping antig
     // Verifier and monitor are read-only for edit/write, mutating shell, workflow/side-effect tools, and mutating swarm actions
     for (const roAgent of [qaAgent, monAgent]) {
       assert.equal((await h.dispatchPreExecute({ name: 'edit_file', arguments: { Path: 'a.js' }, agent: roAgent })).kind, 'deny');
-      assert.equal((await h.dispatchPreExecute({ name: 'run_command', arguments: { command: 'rm -rf tmp' }, agent: roAgent })).kind, 'deny');
+      for (const args of [{ command: 'rm -rf tmp' }, { Command: 'rm -rf tmp' }, { CommandLine: 'rm -rf tmp' }]) {
+        assert.equal((await h.dispatchPreExecute({ name: 'run_command', arguments: args, agent: roAgent })).kind, 'deny');
+      }
       assert.equal((await h.dispatchPreExecute({ name: 'workflow', arguments: {}, agent: roAgent })).kind, 'deny');
       assert.equal((await h.dispatchPreExecute({ name: 'schedule_create', arguments: {}, agent: roAgent })).kind, 'deny');
       assert.equal((await h.dispatchPreExecute({ name: 'swarm', arguments: { action: 'add', name: 'x', brief: 'y' }, agent: roAgent })).kind, 'deny');
       assert.equal((await h.dispatchPreExecute({ name: 'swarm', arguments: { action: 'land', name: 'x' }, agent: roAgent })).kind, 'deny');
       assert.equal((await h.dispatchPreExecute({ name: 'swarm', arguments: { action: 'kill', name: 'x' }, agent: roAgent })).kind, 'deny');
       assert.equal((await h.dispatchPreExecute({ name: 'read_file', arguments: { Path: 'a.js' }, agent: roAgent })).kind, 'allow');
-      assert.equal((await h.dispatchPreExecute({ name: 'run_command', arguments: { command: 'npm test' }, agent: roAgent })).kind, 'allow');
+      for (const args of [{ command: 'npm test' }, { Command: 'npm test' }, { CommandLine: 'npm test' }]) {
+        assert.equal((await h.dispatchPreExecute({ name: 'run_command', arguments: args, agent: roAgent })).kind, 'allow');
+      }
       assert.equal((await h.dispatchPreExecute({ name: 'swarm', arguments: { action: 'board' }, agent: roAgent })).kind, 'allow');
       assert.equal((await h.dispatchPreExecute({ name: 'swarm', arguments: { action: 'status' }, agent: roAgent })).kind, 'allow');
 
