@@ -104,14 +104,23 @@ flowchart LR
 | --- | --- | --- |
 | `read_file` | 基础工具 (`tools.js`) | 按 `StartLine` / `LineCount` 读取文件（单页上限 2,000 行或 46,080 字节，支持 `ByteOffset` 续读），支持 PNG / JPEG / GIF / WebP 图片路由 |
 | `write_file` | 基础工具 (`tools.js`) | 自动建父目录，默认防覆盖；显式 `Overwrite` 替换或 `Append` 追加 |
-| `edit_file` | 基础工具 (`tools.js`) | 精确字面替换全部匹配项并报告次数（空 `Replacement` 即删除） |
-| `run_command` | 基础工具 (`tools.js`) | 新会话 shell 执行（Windows 为 PowerShell 后端），仅需必填 `command`（可选 `summary`、`waitMs` 默认 `10000`、`isDaemon`、`notificationTimeoutSeconds`），超时转入后台并由 DSH `job_*` 管理 |
-| `update_steps` | 基础工具 (`tools.js`) | 提交最多 12 项完整步骤清单（5 种状态），渲染独立 Web 卡片且不随工具折叠 |
-| `update_focus` | 焦点工具 (`focus.js`) | 输出当前任务阶段的一线实时焦点摘要，支持 JSONL V4 持久化与每轮重置 |
+| `edit_file` | 基础工具 (`tools.js`) | 精确字面替换并报告替换总数：默认 `Target` 必须唯一，`AllowMultiple: true` 时替换全部出现项；`Edits: [{ Target, Replacement }]` 基于调用前快照原子提交同一文件的多块不重叠编辑，任一失败则全部不应用并报告每个失败项（空 `Replacement` 即删除） |
+| `run_command` | 基础工具 (`tools.js`) | 新会话 shell 执行（Windows 为 PowerShell 后端），必填 `Command`（可选 `Summary`、`WaitMs` 默认 `10000`、`IsDaemon`、`NotificationTimeoutSeconds`），超时转入后台并由 DSH `job_*` 管理 |
+| `update_steps` | 基础工具 (`tools.js`) | 以 `Steps: [{ Title, Status }]` 提交最多 12 项完整步骤清单（5 种状态），渲染独立 Web 卡片且不随工具折叠 |
+| `update_focus` | 焦点工具 (`focus.js`) | 通过 `Focus` 提交当前任务阶段的一线实时焦点摘要，支持 JSONL V4 持久化与每轮重置 |
 | `orchestrator_handoff_to_executor` | Orchestrator (`orchestrator.js`) | 规划完成后携带 `plan`、`replan_triggers` 或 `fast_track` 交接至执行模型 |
 | `orchestrator_request_replan` | Orchestrator (`orchestrator.js`) | 执行遇阻时携带 `reason` 显式退回规划模型 |
 | `swarm` | Swarm (`swarm.js`) | 成员生成（单个 / `n` / `tasks`，支持 `worker`/`verifier`/`monitor` 角色）、状态/模型列表、等待/暂停态冷恢复换模、分支 `land` 合并与安全 `kill` |
 | `swarm_post` | Swarm (`swarm.js`) | 发布看板消息，按 `@worker` / `@all` / `@coordinator` 定向或广播唤醒 |
+
+### 工具参数契约
+
+六个核心工具的输入参数统一使用 PascalCase（`ArtifactMetadata`、`Edits`、`Steps` 的嵌套字段同样如此），对外 schema 仅声明规范名。执行前会在 schema 校验前做一次仅限白名单的兼容归一化，会话记录仍保留模型传入的原始参数：
+
+- **大小写回退**：规范字段匹配不区分大小写，例如 `path`、`linecount`、`allowmultiple`、`Edits` 内的 `target` 均可使用。
+- **语义别名**：`read_file` 接受 `Count` / `Limit` → `LineCount`；`run_command` 接受 `CommandLine` → `Command`、`ToolSummary` / `description` → `Summary`（仅作为展示摘要）、`WaitMsBeforeAsync` → `WaitMs`。别名同样不区分大小写。
+- **冲突与未知字段**：不同写法指向同一规范字段但值不同时整次拒绝，相同值去重接受；未列出的字段不会被猜测映射，仍按未知参数拒绝。例如 `timeoutMs`（总超时，不等于首轮等待 `WaitMs`）、`workdir`、旧 `EndLine`、`justification`、`LineRange`、`BypassSandbox` 均不接受。
+- **输出形状不变**：`update_steps` 仍输出小写 `{ steps: [{ title, status }] }`，`update_focus` 仍输出 `{ focus }`；客户端工具行以及 Orchestrator / Swarm 的只读命令护栏同步识别新旧拼写。
 
 ---
 

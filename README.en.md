@@ -90,14 +90,23 @@ flowchart LR
 | --- | --- | --- |
 | `read_file` | Core (`tools.js`) | Bounded line ranges via `StartLine` / `LineCount` (2,000 lines or 46,080 source bytes max per page, resumable via `ByteOffset`) and PNG / JPEG / GIF / WebP image routing |
 | `write_file` | Core (`tools.js`) | Auto-creates parent directories, protects existing files unless `Overwrite: true` or `Append: true` |
-| `edit_file` | Core (`tools.js`) | Literal match-all replacement with count reporting (empty replacement deletes target text) |
-| `run_command` | Core (`tools.js`) | Fresh shell per invocation (PowerShell backend on Windows), requiring only `command` (optional `summary`, `waitMs` default `10000`, `isDaemon`, `notificationTimeoutSeconds`) and detaching to DSH background jobs |
-| `update_steps` | Core (`tools.js`) | Up to 12 imperative steps with 5 states rendered as a persistent checklist card |
-| `update_focus` | Focus (`focus.js`) | Concise live phase status line backed by V4 ignorable session records |
+| `edit_file` | Core (`tools.js`) | Literal replacement with total count reporting: `Target` must be unique by default, while `AllowMultiple: true` replaces every occurrence. `Edits: [{ Target, Replacement }]` applies non-overlapping edits to one file against the pre-call snapshot; if any edit fails, none are applied and every failing edit is reported (an empty `Replacement` deletes text) |
+| `run_command` | Core (`tools.js`) | Fresh shell per invocation (PowerShell backend on Windows), requiring `Command` (optional `Summary`, `WaitMs` default `10000`, `IsDaemon`, `NotificationTimeoutSeconds`) and detaching to DSH background jobs |
+| `update_steps` | Core (`tools.js`) | Submits up to 12 imperative steps as `Steps: [{ Title, Status }]` with 5 states, rendered as a persistent checklist card |
+| `update_focus` | Focus (`focus.js`) | Submits a concise live phase status line via `Focus`, backed by V4 ignorable session records |
 | `orchestrator_handoff_to_executor` | Orchestrator | Transfers a verified plan, `replan_triggers`, or `fast_track` from Planner to Executor |
 | `orchestrator_request_replan` | Orchestrator | Hands control back from Executor to Planner with diagnostic `reason` |
 | `swarm` | Swarm | Spawns workers (`add`, `n`, `tasks`, `role`), lists routes/status, switches models (including waiting/paused cold restores), `land`s branches, and safely `kill`s finished workers |
 | `swarm_post` | Swarm | Posts messages to the Swarm board and wakes `@worker` / `@all` / `@coordinator` recipients |
+
+### Tool Parameter Contract
+
+All six core tools use PascalCase for input parameters, including nested fields under `ArtifactMetadata`, `Edits`, and `Steps`; only canonical names are advertised in the schema. A whitelisted normalization runs before schema validation, while recorded session arguments remain exactly as supplied by the model.
+
+- **Case-insensitive fallback**: canonical fields accept any casing, such as `path`, `linecount`, `allowmultiple`, or nested `target` inside `Edits`.
+- **Semantic aliases**: `read_file` accepts `Count` / `Limit` → `LineCount`; `run_command` accepts `CommandLine` → `Command`, `ToolSummary` / `description` → `Summary` (display-only summary), and `WaitMsBeforeAsync` → `WaitMs`. Aliases are case-insensitive too.
+- **Conflicts and unknown fields**: different values for the same canonical field are rejected as a conflict, while identical duplicates are accepted once. Unlisted fields are not guessed and remain rejected as unknown; for example `timeoutMs` (a total timeout, distinct from the initial wait `WaitMs`), `workdir`, legacy `EndLine`, `justification`, `LineRange`, and `BypassSandbox` are not accepted.
+- **Stable outputs**: `update_steps` still returns lowercase `{ steps: [{ title, status }] }` and `update_focus` still returns `{ focus }`. Client tool rows and the read-only command guards in Orchestrator / Swarm recognize both canonical and legacy spellings.
 
 ### Independent `/` Slash Category
 
