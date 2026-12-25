@@ -29,7 +29,7 @@
   </tr>
 </table>
 
-**Google Antigravity Agent Mode Plugin** for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) (`v0.8.7`, requires DSH `^0.3.0-rc.1`).
+**Google Antigravity Agent Mode Plugin** for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) (`v0.8.8`, requires DSH `^0.3.0-rc.1`).
 
 Integrates Antigravity's native behavioral directives, low-level file/shell/checklist tools, and 9-section continuation compaction into DSH, alongside opt-in **dual-model Orchestrator** (`Planner <-> Executor <-> Reviewer`) and **native no-sidecar Swarm** multi-agent coordination — while fully honoring DSH sandboxing, approvals, job lifecycles, and V4 JSONL session persistence.
 
@@ -178,14 +178,14 @@ Right-sidebar **`Swarm`** panel features:
 
 ## Testing
 
-All **65 automated unit tests** live in the GitHub source repository (omitted from the slim npm runtime tarball) and run against the bundled DSH Node/Electron host modules (`host-contract.test.mjs`: 4, `tools.test.mjs`: 17, `orchestrator.test.mjs`: 19, `swarm.test.mjs`: 25):
+All **72 automated unit tests** live in the GitHub source repository (omitted from the slim npm runtime tarball) and run against the bundled DSH Node/Electron host modules (`host-contract.test.mjs`: 4, `tools.test.mjs`: 24, `orchestrator.test.mjs`: 19, `swarm.test.mjs`: 25):
 
 ```powershell
 # 1. Syntax & manifest check
 Get-ChildItem *.js | ForEach-Object { node --check $_.FullName }
 node -e "JSON.parse(require('fs').readFileSync('package.json', 'utf8'))"
 
-# 2. Run all 65 tests on Windows using DSH's Electron Node runtime (pipe to Out-String)
+# 2. Run all 72 tests on Windows using DSH's Electron Node runtime (pipe to Out-String)
 $env:ELECTRON_RUN_AS_NODE = "1"
 $env:DSH_INSTALL_DIR = "<DSH_INSTALL_ROOT>\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh"
 $env:AG_PRESET_TEST_DIR = (Get-Location).Path

@@ -2,6 +2,14 @@
 
 All notable changes to `dsh-antigravity-preset` are documented in this file.
 
+## [0.8.8] - 2026-12-25
+
+### Fixed
+- **修复 `edit_file` 空占位参数误判互斥及空 `Edits: []` 预览异常（`tools.js` / `tools.test.mjs`）**：
+  - 仅当 `Target` / `Replacement` 为非空字符串且 `Edits` 为非空数组时才判定为同时提供两种编辑形式；`Edits` 附带空串 `Target: ""` / `Replacement: ""` 占位时正常执行多块编辑，单块编辑附带空数组 `Edits: []` 时忽略空数组并完整保留单块 `Replacement: ""` 的删除语义，非空冲突及缺字段报错均列出具体字段名与 `Edits` 条数。
+  - 同步修复 `presentCall` 在 `Edits: []` 配单块编辑时输出空 `diffs: []` 预览卡片的问题，并补强 Schema 字段描述中的互斥省略提示。（[Issue #3](https://github.com/DawnFz/dsh-antigravity-preset/issues/3)）
+- **单元测试扩展至 72 项**：`host-contract.test.mjs`（4 项）、`tools.test.mjs`（24 项）、`orchestrator.test.mjs`（19 项）、`swarm.test.mjs`（25 项）。（[Issue #3](https://github.com/DawnFz/dsh-antigravity-preset/issues/3)）
+
 ## [0.8.7] - 2026-12-18
 
 ### Added

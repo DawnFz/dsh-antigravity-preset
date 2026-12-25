@@ -573,11 +573,11 @@ export async function apply(ctx) {
     description: EDIT_DESCRIPTION,
     parameters: {
       Path: { type: 'string', required: true, description: 'Path of the file to edit.' },
-      Target: { type: 'string', description: 'Exact existing text to replace, including whitespace. It must appear exactly once unless AllowMultiple is true. Required unless Edits is set.' },
-      Replacement: { type: 'string', description: 'Complete replacement for Target; an empty string deletes the match. Required with Target unless Edits is set.' },
+      Target: { type: 'string', description: 'Exact existing text to replace, including whitespace. It must appear exactly once unless AllowMultiple is true. Required unless Edits is set; omit when using Edits.' },
+      Replacement: { type: 'string', description: 'Complete replacement for Target; an empty string deletes the match. Required with Target unless Edits is set; omit when using Edits.' },
       Edits: {
         type: 'array',
-        description: 'Several edits to make in this file in one call, instead of Target and Replacement. Every Target is located in the file as it is before this call, so edits must not overlap. If any edit fails, none are applied and every failing edit is reported.',
+        description: 'Several edits to make in this file in one call, instead of Target and Replacement. Omit when using Target and Replacement. Every Target is located in the file as it is before this call, so edits must not overlap. If any edit fails, none are applied and every failing edit is reported.',
         items: {
           type: 'object', additionalProperties: false,
           properties: {
@@ -602,15 +602,30 @@ export async function apply(ctx) {
       presentationMeta: (_args, value) => ({ path: value.path }),
     },
     async execute(args, exec) {
-      const hasEdits = args.Edits !== undefined;
-      const hasSingle = args.Target !== undefined || args.Replacement !== undefined;
-      if (hasEdits && hasSingle) throw new Error('edit_file accepts either Edits or Target and Replacement, not both');
-      if (!hasEdits && (args.Target === undefined || args.Replacement === undefined)) {
-        throw new Error('edit_file requires Target and Replacement unless Edits is set');
+      const hasEdits = Array.isArray(args.Edits) && args.Edits.length > 0;
+      const hasNonEmptyTarget = typeof args.Target === 'string' && args.Target.length > 0;
+      const hasNonEmptyReplacement = typeof args.Replacement === 'string' && args.Replacement.length > 0;
+      const hasNonEmptySingle = hasNonEmptyTarget || hasNonEmptyReplacement;
+      if (hasEdits && hasNonEmptySingle) {
+        const fields = [hasNonEmptyTarget ? 'Target' : null, hasNonEmptyReplacement ? 'Replacement' : null].filter(Boolean);
+        throw new Error(
+          `edit_file accepts either Edits or Target and Replacement, not both `
+          + `(received Edits with ${args.Edits.length} ${args.Edits.length === 1 ? 'edit' : 'edits'} alongside non-empty ${fields.join(' and ')}; `
+          + `omit Target and Replacement when using Edits)`,
+        );
       }
-      if (hasEdits && args.Edits.length === 0) throw new Error('Edits must contain at least one edit');
-      if (hasEdits && args.Edits.length > MAX_EDIT_ENTRIES) throw new Error(`Edits accepts at most ${MAX_EDIT_ENTRIES} edits`);
-      if (!hasEdits && args.Target.length === 0) throw new Error('Target must not be empty');
+      if (!hasEdits) {
+        if (args.Edits !== undefined && !hasNonEmptySingle) {
+          throw new Error('Edits must contain at least one edit');
+        }
+        if (args.Target === undefined || args.Replacement === undefined) {
+          const missing = [args.Target === undefined ? 'Target' : null, args.Replacement === undefined ? 'Replacement' : null].filter(Boolean);
+          throw new Error(`edit_file requires Target and Replacement unless Edits is set (missing ${missing.join(' and ')})`);
+        }
+        if (args.Target.length === 0) throw new Error('Target must not be empty');
+      } else if (args.Edits.length > MAX_EDIT_ENTRIES) {
+        throw new Error(`Edits accepts at most ${MAX_EDIT_ENTRIES} edits`);
+      }
 
       const target = await resolveTarget(ctx, args.Path, exec);
       const policy = fileMutationPolicy(exec);
@@ -661,7 +676,7 @@ export async function apply(ctx) {
       return { path, replacements };
     },
     presentCall: (args) => {
-      const edits = Array.isArray(args.Edits)
+      const edits = Array.isArray(args.Edits) && args.Edits.length > 0
         ? args.Edits
         : args.Target !== undefined || args.Replacement !== undefined
           ? [{ Target: args.Target ?? '', Replacement: args.Replacement ?? '' }]

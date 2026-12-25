@@ -427,6 +427,96 @@ test('edit_file Edits honors AllowMultiple per Target and validates its shape', 
   assert.equal(await readFile(full, 'utf8'), 'Z Z\nZ Y\n');
 });
 
+test('edit_file ignores empty placeholders for mutually exclusive modes and preserves deletion semantics', async () => {
+  const Path = 'placeholders.txt';
+  const full = join(root, Path);
+  const meta = { RequestFeedback: false, Summary: 'Internal note', UserFacing: false };
+
+  // 1. Edits + Target: "" + Replacement: "" (with AllowMultiple: false and non-user-facing ArtifactMetadata)
+  await writeFile(full, 'alpha\nbeta\ngamma\n');
+  const bothEmptyArgs = {
+    AllowMultiple: false,
+    ArtifactMetadata: meta,
+    Edits: [
+      { Target: 'alpha', Replacement: 'ALPHA' },
+      { Target: 'beta', Replacement: 'BETA' },
+    ],
+    Path,
+    Replacement: '',
+    Target: '',
+  };
+  const bothEmpty = await call('edit_file', bothEmptyArgs);
+  assert.equal(bothEmpty.value.replacements, 2);
+  assert.equal(await readFile(full, 'utf8'), 'ALPHA\nBETA\ngamma\n');
+  const multiPres = definitions.get('edit_file').presentCall(bothEmptyArgs);
+  assert.deepEqual(multiPres.diffs.map((d) => [d.oldText, d.newText]), [
+    ['alpha', 'ALPHA'],
+    ['beta', 'BETA'],
+  ]);
+
+  // 2. Edits + single empty string (Target: "", Replacement: "", and lowercase alias target: "")
+  assert.equal((await call('edit_file', { Path, Edits: [{ Target: 'ALPHA', Replacement: 'a1' }], Target: '' })).value.replacements, 1);
+  assert.equal((await call('edit_file', { Path, Edits: [{ Target: 'BETA', Replacement: 'b1' }], Replacement: '' })).value.replacements, 1);
+  assert.equal((await call('edit_file', { Path, Edits: [{ Target: 'gamma', Replacement: 'g1' }], target: '' })).value.replacements, 1);
+  assert.equal(await readFile(full, 'utf8'), 'a1\nb1\ng1\n');
+
+  // 3. Edits + non-empty Target / Replacement (or both) still reject with field names and Edits count
+  const beforeConflict = await readFile(full, 'utf8');
+  await assert.rejects(call('edit_file', {
+    Path,
+    Edits: [{ Target: 'a1', Replacement: 'X' }, { Target: 'b1', Replacement: 'Y' }],
+    Target: 'g1',
+    Replacement: '',
+  }), (error) => {
+    assert.match(error.message, /either Edits or Target and Replacement/);
+    assert.match(error.message, /Edits with 2 edits/);
+    assert.match(error.message, /non-empty Target\b/);
+    assert.doesNotMatch(error.message, /Target and Replacement;/);
+    return true;
+  });
+  await assert.rejects(call('edit_file', {
+    Path,
+    Edits: [{ Target: 'a1', Replacement: 'X' }],
+    Target: '',
+    Replacement: 'oops',
+  }), (error) => {
+    assert.match(error.message, /either Edits or Target and Replacement/);
+    assert.match(error.message, /Edits with 1 edit\b/);
+    assert.match(error.message, /non-empty Replacement\b/);
+    return true;
+  });
+  await assert.rejects(call('edit_file', {
+    Path,
+    Edits: [{ Target: 'a1', Replacement: 'X' }],
+    Target: 'g1',
+    Replacement: 'G1',
+  }), (error) => {
+    assert.match(error.message, /either Edits or Target and Replacement/);
+    assert.match(error.message, /non-empty Target and Replacement/);
+    return true;
+  });
+  assert.equal(await readFile(full, 'utf8'), beforeConflict);
+
+  // 4. Edits: [] + valid single edit runs and presentCall shows the single diff (not diffs: [])
+  const emptyEditsSingleArgs = { Path, Edits: [], Target: 'a1', Replacement: 'A1' };
+  assert.equal((await call('edit_file', emptyEditsSingleArgs)).value.replacements, 1);
+  assert.equal(await readFile(full, 'utf8'), 'A1\nb1\ng1\n');
+  const singlePres = definitions.get('edit_file').presentCall(emptyEditsSingleArgs);
+  assert.deepEqual(singlePres.diffs, [{ path: Path, oldText: 'a1', newText: 'A1' }]);
+
+  // 5. Edits: [] + single deletion (Replacement: "") preserves deletion semantics and preview
+  const emptyEditsDeleteArgs = { Path, Edits: [], Target: 'b1\n', Replacement: '' };
+  assert.equal((await call('edit_file', emptyEditsDeleteArgs)).value.replacements, 1);
+  assert.equal(await readFile(full, 'utf8'), 'A1\ng1\n');
+  const deletePres = definitions.get('edit_file').presentCall(emptyEditsDeleteArgs);
+  assert.deepEqual(deletePres.diffs, [{ path: Path, oldText: 'b1\n', newText: '' }]);
+
+  // 6. Edits: [] alone / with empty strings -> at least one edit; Edits: [] + partial single -> missing field
+  await assert.rejects(call('edit_file', { Path, Edits: [], Target: '', Replacement: '' }), /at least one edit/);
+  await assert.rejects(call('edit_file', { Path, Edits: [], Target: 'A1' }), /requires Target and Replacement.*missing Replacement/);
+  assert.equal(await readFile(full, 'utf8'), 'A1\ng1\n');
+});
+
 test('an explicitly user-facing artifact is staged only for successful tool results', async () => {
   const events = [];
   const execution = exec({ callId: 'artifact-call-1', agent: { session: { append: (...args) => events.push(args) } } });
