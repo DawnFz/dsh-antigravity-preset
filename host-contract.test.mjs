@@ -128,6 +128,11 @@ test('3. cordis.patch.yml enabled host packages resolve and package.json engines
     false,
     'Legacy DSH 0.2.x must be rejected by engines.dsh',
   );
+  assert.equal(
+    semver.satisfies('0.3.0-rc.1', pkg.engines.dsh, { includePrerelease: true }),
+    false,
+    'Legacy DSH 0.3.x must be rejected by engines.dsh',
+  );
 
   const patchRaw = await readFile(join(packageDir, 'cordis.patch.yml'), 'utf8');
   const jsTag = new yamlMod.Type('tag:yaml.org,2002:js', {
@@ -153,6 +158,14 @@ test('3. cordis.patch.yml enabled host packages resolve and package.json engines
     false,
     'Removed DSH 0.2 tool-office entry must not exist in cordis.patch.yml',
   );
+  assert.equal(
+    activeRows.some((r) => r.id === 'workflow-ptc' || r.id === 'tool-workflow' || r.name === '@deepseek-ai/dsh-workflow-ptc' || r.name === '@deepseek-ai/dsh-tool-workflow'),
+    false,
+    'Removed DSH 0.3 workflow-ptc / tool-workflow entries must not exist in cordis.patch.yml',
+  );
+  for (const requiredId of ['tool-subagent-control', 'tool-subagent', 'tool-subagent-fork']) {
+    assert.ok(activeRows.some((r) => r.id === requiredId), `Enabled cordis.patch.yml row "${requiredId}" must exist`);
+  }
 
   for (const row of activeRows) {
     if (typeof row.name !== 'string') continue;
@@ -173,7 +186,7 @@ test('4. lifecycle hook names and client UI slot/service contracts exist in DSH 
   const loopText = await readJsTreeText(join(dshScopeDir, 'dsh-agent-loop', 'lib'));
   assert.ok(loopText.includes('agent/pre-step'), 'dsh-agent-loop must expose agent/pre-step');
   assert.ok(loopText.includes('agent/turn-stopping'), 'dsh-agent-loop must expose agent/turn-stopping');
-  assert.ok(loopText.includes('agent/request-error'), 'dsh-agent-loop must expose agent/request-error');
+  assert.ok(loopText.includes('agent/request-finish'), 'dsh-agent-loop must expose agent/request-finish');
 
   const sessionStoreText = await readJsTreeText(join(dshScopeDir, 'dsh-session-store', 'lib'));
   assert.ok(sessionStoreText.includes('session/event'), 'dsh-session-store must emit session/event');

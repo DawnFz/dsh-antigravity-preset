@@ -29,7 +29,7 @@
   </tr>
 </table>
 
-为 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 打造的 **Google Antigravity 智能体模式插件**（当前版本 `v0.8.8`，需 DSH `^0.3.0-rc.1`）。
+为 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 打造的 **Google Antigravity 智能体模式插件**（当前版本 `v0.8.9`，需 DSH `^0.4.0-rc.1`）。
 
 本插件将 Antigravity 的原生行为提示词、底层工具接口、9 段式上下文压缩以及可按需启用的**双模型编排（Orchestrator）**与**原生无 Sidecar 多智能体协作（Swarm）**整合进 DSH，同时完整保留 DSH 原生的沙箱权限、文件策略、作业管理与 JSONL V4 会话持久化体系。
 
@@ -255,7 +255,7 @@ dsh-antigravity-preset/
 ├── prompt-text.js / sections.js       # 移植系统提示词与按段注入组装
 ├── locale/                            # 插件标题与精简说明本地化 (`en.json`, `zh.json`)
 ├── skills/workflow-orchestration/     # DSH 原生 workflow 编排技能文档 (`SKILL.md`)
-├── host-contract.test.mjs               # DSH ^0.3.0-rc.1 宿主导出、压缩与 UI 槽位契约测试 (仅源码仓，4 项)
+├── host-contract.test.mjs               # DSH ^0.4.0-rc.1 宿主导出、压缩与 UI 槽位契约测试 (仅源码仓，4 项)
 ├── tools.test.mjs                     # 基础工具、分页、步骤卡与客户端行测试 (仅源码仓，24 项)
 ├── orchestrator.test.mjs              # Orchestrator 状态机、缓存稳定、软压缩、只读护栏与选模 UI 测试 (仅源码仓，19 项)
 ├── swarm.test.mjs                     # Swarm 看板、Worktree、审批、角色/限流、缓存与 UI 测试 (仅源码仓，25 项)

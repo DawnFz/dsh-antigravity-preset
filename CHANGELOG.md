@@ -2,6 +2,15 @@
 
 All notable changes to `dsh-antigravity-preset` are documented in this file.
 
+## [0.8.9] - 2026-12-27
+
+### Changed & Fixed
+- **迁移至 DSH `^0.4.0-rc.1` 宿主基线（`package.json` / `cordis.patch.yml` / `swarm.js` / `README*.md`）**：
+  - 将 `package.json` 中的 `"engines.dsh"` 升级为 `"^0.4.0-rc.1"`，匹配 DSH `0.4.x` 版本校验。
+  - 从 `cordis.patch.yml` 移除 DSH `0.4.0-rc.1` 已删除的 `@deepseek-ai/dsh-workflow-ptc`、`@deepseek-ai/dsh-tool-workflow` 及外层 `delegation` / `workflowEngine` 隔离组，直接平铺保留 `tool-subagent-control`（`interrupt: true`）、`tool-subagent` 与 `tool-subagent-fork`。
+  - 将 `swarm.js` 的 429/额度受限自动暂停监听从已移除的 `agent/request-error` 迁移至 `agent/request-finish`（在 `reason.kind` 为 `error` 或 `aborted` 时通过 `reason.failure` 识别限流并置为 `paused`）。
+- **同步 0.4.x 契约与单元测试（`host-contract.test.mjs` / `swarm.test.mjs` / `orchestrator.test.mjs`）**：更新 `engines.dsh`（拒绝 `0.2.x` 与 `0.3.x`）、`cordis.patch.yml` 包存在性、`agent/request-finish` 生命周期钩子及 `BasicCompactionEngine` 压缩测试桩；全套 72 项测试在 DSH `0.4.0-rc.1` 上全部通过。
+
 ## [0.8.8] - 2026-12-25
 
 ### Fixed

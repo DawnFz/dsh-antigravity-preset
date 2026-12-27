@@ -333,19 +333,24 @@ async function createSwarmHarness({
     () => Promise.resolve({ kind: 'enter', messages }),
   );
 
-  const dispatchRequestError = (agent, failure) => app.waterfall(
+  const dispatchRequestFinish = (agent, reason) => app.waterfall(
     scopeTarget(agent, agent),
-    'agent/request-error',
+    'agent/request-finish',
     {
       agent,
       turn: 1,
       step: 1,
-      provider: agent.model.current().provider,
-      failure,
+      attemptId: 1,
+      config: agent.model.current(),
+      reason,
+      startTime: Date.now(),
+      endTime: Date.now(),
       signal: new AbortController().signal,
     },
     () => Promise.resolve(undefined),
   );
+
+  const dispatchRequestError = (agent, failure) => dispatchRequestFinish(agent, { kind: 'error', failure });
 
   const cleanup = async () => {
     await projectionHandle.dispose();
@@ -374,6 +379,7 @@ async function createSwarmHarness({
     callSwarmTool,
     dispatchPreExecute,
     dispatchPreStep,
+    dispatchRequestFinish,
     dispatchRequestError,
     cleanup,
   };
@@ -774,9 +780,9 @@ test('9. swarm.js zero leakedServices, subagent turn lifecycle, and cordis.patch
     const presetRow = parsed.find((item) => Array.isArray(item.insert))?.insert?.find((row) => row.id === 'preset-antigravity');
     assert.ok(presetRow);
     assert.ok(presetRow.config.plugins.some((row) => row.id === 'antigravity-swarm' && row.name === 'dsh-antigravity-preset/swarm'));
-    const delegation = presetRow.config.plugins.find((row) => row.id === 'delegation');
-    const control = delegation.config.find((row) => row.id === 'tool-subagent-control');
-    assert.equal(control.config.interrupt, true);
+    const control = presetRow.config.plugins.find((row) => row.id === 'tool-subagent-control');
+    assert.equal(control?.config?.interrupt, true);
+    assert.equal(presetRow.config.plugins.some((row) => row.id === 'workflow-ptc' || row.id === 'tool-workflow'), false);
     const toolDocRow = presetRow.config.plugins.find((row) => row.id === 'tool-document');
     assert.equal(toolDocRow?.name, '@deepseek-ai/dsh-tool-document');
     assert.equal(toolDocRow?.disabled, undefined);
@@ -1699,6 +1705,10 @@ test('17. quota / 429 request-error pauses worker across turn/end and swarm(acti
     await h.runCommand(coord, '/swarm on');
     await h.callSwarmTool('swarm', { action: 'add', name: 'builder', brief: 'Build module' }, coord);
     const builderAgent = h.liveAgents.get(h.readState(session).members.builder.sessionId);
+
+    // Non-error request-finish must not pause worker
+    await h.dispatchRequestFinish(builderAgent, { kind: 'completed' });
+    assert.notEqual(h.readState(session).members.builder.state, 'paused');
 
     await h.dispatchRequestError(builderAgent, { status: 429, code: 'rate_limit_exceeded', message: 'Quota exhausted' });
     assert.equal(h.readState(session).members.builder.state, 'paused');

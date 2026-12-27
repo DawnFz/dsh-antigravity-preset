@@ -601,9 +601,11 @@ export async function apply(ctx, config = {}) {
     return next();
   });
 
-  ctx.on('agent/request-error', async (event, next) => {
+  ctx.on('agent/request-finish', async (event, next) => {
     const agent = event?.agent;
-    if (agent && agent.session?.header?.origin === 'subagent' && isQuotaOrRateLimitFailure(event.failure)) {
+    const reason = event?.reason;
+    const failure = (reason?.kind === 'error' || reason?.kind === 'aborted') ? reason.failure : undefined;
+    if (agent && agent.session?.header?.origin === 'subagent' && failure && isQuotaOrRateLimitFailure(failure)) {
       const root = resolveRoot(agent);
       if (root && root.id !== agent.id) {
         const state = readState(root.session);
@@ -620,7 +622,7 @@ export async function apply(ctx, config = {}) {
               id: `post-${randomUUID().slice(0, 8)}`,
               from: member.name,
               to: ['coordinator'],
-              body: `@coordinator Worker @${member.name} hit rate-limit/quota (${clipText(event.failure?.message || event.failure?.code || '429', 90)}) and is paused. Run swarm(action="model", name="${member.name}", model="...") to switch models.`,
+              body: `@coordinator Worker @${member.name} hit rate-limit/quota (${clipText(failure?.message || failure?.code || '429', 90)}) and is paused. Run swarm(action="model", name="${member.name}", model="...") to switch models.`,
               kind: 'status',
               ts: Date.now(),
             });

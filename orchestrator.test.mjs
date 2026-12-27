@@ -1356,7 +1356,7 @@ test('16. AntigravityCompactionEngine applies Orchestrator soft threshold with f
       content: [{ type: 'text', text }],
       source: { kind: 'user', form: 'message' },
     });
-    engine.compactRegion = async (start, end, ag) => {
+    engine.compactRange = async (start, end, ag) => {
       compactCalls.push({ start, end });
       const shadowed = ag.session.surface.nodes.filter((seq) => seq >= start && seq <= end);
       const ev = ag.session.append('user/message', makeMsg('compacted summary'), {
@@ -1371,7 +1371,16 @@ test('16. AntigravityCompactionEngine applies Orchestrator soft threshold with f
     const seedMessages = async (id, sizes) => {
       const { session, agent } = await h.registerAgent(id);
       for (let i = 0; i < sizes.length; i += 1) {
-        const ev = session.append('user/message', makeMsg(`turn-${i}`), { surfaceOp: 'append' });
+        const ev = i % 2 === 0
+          ? session.append('user/message', makeMsg(`turn-${i}`), { surfaceOp: 'append' })
+          : session.append('assistant/message', {
+            turn: Math.floor(i / 2) + 1,
+            step: 1,
+            message: createAssistantMessage({
+              content: [{ type: 'text', text: `reply-${i}` }],
+              source: { provider: 'workbuddy', model: 'gemini-4-carbon' },
+            }),
+          }, { surfaceOp: 'append' });
         seqTokens.set(ev.seq, sizes[i]);
       }
       return { session, agent };
@@ -1447,7 +1456,7 @@ test('16. AntigravityCompactionEngine applies Orchestrator soft threshold with f
     const smallFiber = await smallApp.plugin(AntigravityEngine, { auto: false, headroomTokens: 4096, maxTokens: 4096 });
     const smallEngine = smallFiber.ctx.get('compaction') ?? smallApp.get('compaction');
     let smallCompacted = 0;
-    smallEngine.compactRegion = async (start, end, ag) => {
+    smallEngine.compactRange = async (start, end, ag) => {
       smallCompacted += 1;
       const shadowed = ag.session.surface.nodes.filter((seq) => seq >= start && seq <= end);
       const ev = ag.session.append('user/message', makeMsg('small summary'), {
