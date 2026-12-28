@@ -94,8 +94,8 @@
               toolName: subagent_fork
           - id: tool-ask-user
             name: '@deepseek-ai/dsh-tool-ask-user'
-          - id: tool-focus
-            name: 'dsh-antigravity-preset/focus'
+          - id: tool-session-query
+            name: '@deepseek-ai/dsh-tool-session-query'
           - id: antigravity-orchestrator
             name: 'dsh-antigravity-preset/orchestrator'
           - id: antigravity-swarm

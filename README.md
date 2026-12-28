@@ -7,19 +7,19 @@
     <td width="50%" align="center" valign="top">
       <img src="https://raw.githubusercontent.com/DawnFz/dsh-antigravity-preset/main/assets/screenshot-1-orchestrator.png" alt="Orchestrator 双模型编排与级联模型选择器" width="100%" />
       <br />
-      <sub><b>Orchestrator 双模型编排</b> · 级联模型与推理强度选择</sub>
+      <sub><b>Orchestrator 双模型编排</b> · 级联选模 + 电源停用键</sub>
     </td>
     <td width="50%" align="center" valign="top">
       <img src="https://raw.githubusercontent.com/DawnFz/dsh-antigravity-preset/main/assets/screenshot-2-swarm-graph.png" alt="Swarm 默认星网关系图与四种布局切换" width="100%" />
       <br />
-      <sub><b>Swarm 关系图</b> · 默认星网聚焦 + 四种布局切换</sub>
+      <sub><b>Swarm 关系图</b> · 星网聚焦 + 双环折叠 + 4 种布局</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center" valign="top">
       <img src="https://raw.githubusercontent.com/DawnFz/dsh-antigravity-preset/main/assets/screenshot-3-swarm-board.png" alt="Swarm 消息板默认从新到旧排列与排序切换" width="100%" />
       <br />
-      <sub><b>Swarm 消息板</b> · 默认从新到旧 + 排序切换</sub>
+      <sub><b>Swarm 消息板</b> · 默认从新到旧 + 角色分区卡片</sub>
     </td>
     <td width="50%" align="center" valign="top">
       <img src="https://raw.githubusercontent.com/DawnFz/dsh-antigravity-preset/main/assets/screenshot-4-swarm-members.png" alt="Swarm 成员视图与独立 Antigravity 斜杠命令分组" width="100%" />
@@ -27,22 +27,36 @@
       <sub><b>成员视图 &amp; / 命令</b> · 独立 Antigravity 分组</sub>
     </td>
   </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="https://raw.githubusercontent.com/DawnFz/dsh-antigravity-preset/main/assets/screenshot-5-steps-recall.png" alt="update_steps 步骤卡、search_transcript 压缩后原文回查与直链文件引用" width="100%" />
+      <br />
+      <sub><b>步骤卡 &amp; 原文回查</b> · 紧凑胶囊 + 压缩后反查 + 直链引用</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="https://raw.githubusercontent.com/DawnFz/dsh-antigravity-preset/main/assets/screenshot-6-compaction.png" alt="9 段式上下文压缩摘要与压缩后原文回查尾注" width="100%" />
+      <br />
+      <sub><b>9 段式压缩摘要</b> · 完整续写结构 + 原文回查尾注</sub>
+    </td>
+  </tr>
 </table>
 
-为 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 打造的 **Google Antigravity 智能体模式插件**（当前版本 `v0.8.9`，需 DSH `^0.4.0-rc.1`）。
+为 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 打造的 **Google Antigravity 智能体模式插件**（当前版本 `v0.8.10`，需 DSH `^0.4.0-rc.1`）。
 
-本插件将 Antigravity 的原生行为提示词、底层工具接口、9 段式上下文压缩以及可按需启用的**双模型编排（Orchestrator）**与**原生无 Sidecar 多智能体协作（Swarm）**整合进 DSH，同时完整保留 DSH 原生的沙箱权限、文件策略、作业管理与 JSONL V4 会话持久化体系。
+> **推荐配套**：可按需搭配姐妹主题插件 **[Antigravity 主题 (`dsh-antigravity-theme`)](https://github.com/DawnFz/dsh-antigravity-theme)**（零依赖绑定，独立装卸），获得更接近原生 Antigravity 的桌面视觉体验。
+
+本插件将 Antigravity 的原生行为提示词、底层工具接口、9 段式上下文压缩（含压缩后原文回查与全预设智能双约束自动压缩）以及可按需启用的**双模型编排（Orchestrator）**与**原生无 Sidecar 多智能体协作（Swarm）**整合进 DSH，同时完整保留 DSH 原生的沙箱权限、文件策略、作业管理与 JSONL V4 会话持久化体系。
 
 ---
 
 ## 核心特性
 
-- **原味 Antigravity 行为规范与底层工具**：精简代码阅读、单轮并行工具调用、克制规划与诚实汇报，注册 `read_file`、`write_file`、`edit_file`、`run_command`、`update_steps`、`update_focus` 共 6 个核心工具，并在会话轨迹中以本地化标题与图标展示。
-- **双模型编排闭环（Orchestrator）**：可选开启 `Planner`（规划/审查只读模型）↔ `Executor`（编码执行模型）协作流，具备只读护栏（覆盖根会话与委派子智能体）、`fast_track` 免复核直通、显式/自动摩擦退回、变更后自动复核、静态系统前缀（动态状态改走尾部 `runtime-context` 增量追加以保护前缀 KV 缓存）、可配置 `300k` 软自动压缩（含压缩后 `activePlan` 原文无损恢复）与持久化默认配置。
+- **原味 Antigravity 行为规范与底层工具**：精简代码阅读、单轮并行工具调用、克制规划与诚实汇报，注册 `read_file`、`write_file`、`edit_file`、`run_command`、`update_steps`、`search_transcript` 共 6 个基础工具，并原生接入 `@deepseek-ai/dsh-tool-session-query`（5 个会话检索/精读工具）实现压缩后原文回查。
+- **双模型编排闭环（Orchestrator）**：可选开启 `Planner`（规划/审查只读模型）↔ `Executor`（编码执行模型）协作流，具备只读护栏（覆盖根会话与委派子智能体）、`fast_track` 免复核直通、显式/自动摩擦退回、变更后自动复核、静态系统前缀（动态状态与当前激活模型改走尾部 `runtime-context` 增量追加以保护前缀 KV 缓存）、失效模型三级渐进回退与自动清理、压缩后 `activePlan` 原文无损恢复与持久化默认配置。
 - **原生无外置服务 Swarm**：直接复用 DSH 内置 `ctx.subagents` 与会话投影实现多智能体并发协作，采用角色无关静态系统提示词避免子智能体状态切换击穿前缀 KV 缓存；支持 `/swarm <task>` 一键启停与任务派发、`worker` / 只读 `verifier` / 只读 `monitor` 分工、`@mention` / `@all` / `@coordinator` 看板消息唤醒、独占协同通道、安全的 Git Worktree 隔离（`.agents/worktrees/<worker>`）与 `land` 分支合并、限流 `paused` 自动感知以及细粒度审批桥接。
-- **独立 `/` 菜单分组与原生桌面 UI**：输入 `/` 时在独立的 `Antigravity` 分类下呈现带图标、大写名称与中英文说明的 `Orchestrator` / `Swarm` 入口；输入栏上方提供状态栏（运行中禁用操作防止误触），右侧栏提供 `Swarm` 面板（非对齐折叠消息板、倒序扁平列表、可缩放/拖拽且带流动圆点与呼吸光效的关系图）。
-- **关闭态零开销**：未执行 `/orchestrator on` 或 `/swarm on` 时，不对模型侧注入任何额外工具与系统提示词，也不会拦截常规工具/回合钩子。
-- **9 段式续写压缩 & Workflow 技能**：独立 `compaction-antigravity` 引擎（保留 `Files Already Read` 与 `Code Map`，并与 Orchestrator 软阈值/原文方案恢复联动）及适配 DSH 的 `workflow-orchestration` 技能。
+- **独立 `/` 菜单分组、分级反馈与可视化设置页**：输入 `/` 时在独立的 `Antigravity` 分类下呈现 `Orchestrator` / `Swarm` 入口；输入栏上方提供状态栏（带线性电源图标 +「停用」按钮、运行中禁用防误触、以及按轻提示 4s 自动收起 / 警告常驻 / 查询报错常驻分级的命令反馈条）；「插件 → Antigravity 模式 → 设置」页支持可视化调整全部 8 项持久化配置与一键恢复默认；右侧栏提供 `Swarm` 面板（非对齐折叠消息板、倒序扁平列表、可缩放/拖拽且带流动圆点与呼吸光效的关系图）。
+- **关闭态零开销**：未执行 `/orchestrator on` 或 `/swarm on` 时，不对模型侧注入任何额外编排/蜂群工具与提示词，也不会拦截常规工具/回合钩子。
+- **全预设 9 段式智能软压缩 & 原文回查**：独立 `compaction-antigravity` 引擎默认启用 `min(60% 窗口, 375k)` 智能双约束软自动压缩（同时保护单模型会话、Orchestrator 及 Swarm Worker / 子智能体），摘要末尾确定性附带 2 行原文回查尾注，配合 `search_transcript` + `session_event_read` 可随时反查被折叠的完整日志与工具输出；另附适配 DSH 的 `workflow-orchestration` 技能。
 
 ---
 
@@ -53,7 +67,7 @@ flowchart LR
   subgraph Host["DSH Host 平面 (全局持久化与 HTTP 路由)"]
     Idx["index.js<br/>SessionProjections & StorageDomain"]
     Bus["projections.js<br/>状态折叠 & Antigravity 命令总线"]
-    Routes["POST /api/dsh-antigravity/commands<br/>POST /api/dsh-antigravity/command"]
+    Routes["POST /api/dsh-antigravity/commands · /command<br/>POST /api/dsh-antigravity/models · /defaults"]
   end
 
   subgraph Preset["Antigravity Preset 隔离作用域 (cordis.patch.yml)"]
@@ -90,8 +104,9 @@ flowchart LR
 
 | 段落 | 说明 |
 | --- | --- |
-| `<identity>` | 身份定位与 `<USER_REQUEST>` 约定 |
-| `<communication_style>` | 精简响应、Markdown、LaTeX 公式与 `file://` 可点击路径格式 |
+| `<identity>` | `harness:identity` 诚实声明 DeepSeek Harness（Antigravity 模式）并动态注入当前 `{{model}}` |
+| `<conversation_transcript>` | 压缩后原文回查分工规范（`session_*` + `search_transcript` + `session_event_read`） |
+| `<communication_style>` | 精简响应、Markdown、LaTeX 公式与 DSH 原生直链文件路径格式（禁用 `file://`） |
 | `<guidelines>` / `<efficient_code_reading>` / `<code_quality>` / `<final_answer_accuracy>` | 先检索定位再按行区间读取、禁止盲目重读、禁止逻辑重复、严禁虚构未核验事实 |
 | `<work_efficiently>` | 单轮并行处理互相独立的操作 |
 | `<messaging>` | 响应式等待通知，禁止循环轮询 |
@@ -107,7 +122,7 @@ flowchart LR
 | `edit_file` | 基础工具 (`tools.js`) | 精确字面替换并报告替换总数：默认 `Target` 必须唯一，`AllowMultiple: true` 时替换全部出现项；`Edits: [{ Target, Replacement }]` 基于调用前快照原子提交同一文件的多块不重叠编辑，任一失败则全部不应用并报告每个失败项（空 `Replacement` 即删除） |
 | `run_command` | 基础工具 (`tools.js`) | 新会话 shell 执行（Windows 为 PowerShell 后端），必填 `Command`（可选 `Summary`、`WaitMs` 默认 `10000`、`IsDaemon`、`NotificationTimeoutSeconds`），超时转入后台并由 DSH `job_*` 管理 |
 | `update_steps` | 基础工具 (`tools.js`) | 以 `Steps: [{ Title, Status }]` 提交最多 12 项完整步骤清单（5 种状态），渲染独立 Web 卡片且不随工具折叠 |
-| `update_focus` | 焦点工具 (`focus.js`) | 通过 `Focus` 提交当前任务阶段的一线实时焦点摘要，支持 JSONL V4 持久化与每轮重置 |
+| `search_transcript` | 基础工具 (`tools.js`) | 直扫当前会话完整原始事件日志（含被压缩折叠的历史事件与未截断 `tool/result` 正文），支持字面与正则匹配并输出 `seq` 片段，配合宿主 `session_event_read` 精确回读原文 |
 | `orchestrator_handoff_to_executor` | Orchestrator (`orchestrator.js`) | 规划完成后携带 `plan`、`replan_triggers` 或 `fast_track` 交接至执行模型 |
 | `orchestrator_request_replan` | Orchestrator (`orchestrator.js`) | 执行遇阻时携带 `reason` 显式退回规划模型 |
 | `swarm` | Swarm (`swarm.js`) | 成员生成（单个 / `n` / `tasks`，支持 `worker`/`verifier`/`monitor` 角色）、状态/模型列表、等待/暂停态冷恢复换模、分支 `land` 合并与安全 `kill` |
@@ -120,7 +135,7 @@ flowchart LR
 - **大小写回退**：规范字段匹配不区分大小写，例如 `path`、`linecount`、`allowmultiple`、`Edits` 内的 `target` 均可使用。
 - **语义别名**：`read_file` 接受 `Count` / `Limit` → `LineCount`；`run_command` 接受 `CommandLine` → `Command`、`ToolSummary` / `description` → `Summary`（仅作为展示摘要）、`WaitMsBeforeAsync` → `WaitMs`。别名同样不区分大小写。
 - **冲突与未知字段**：不同写法指向同一规范字段但值不同时整次拒绝，相同值去重接受；未列出的字段不会被猜测映射，仍按未知参数拒绝。例如 `timeoutMs`（总超时，不等于首轮等待 `WaitMs`）、`workdir`、旧 `EndLine`、`justification`、`LineRange`、`BypassSandbox` 均不接受。
-- **输出形状不变**：`update_steps` 仍输出小写 `{ steps: [{ title, status }] }`，`update_focus` 仍输出 `{ focus }`；客户端工具行以及 Orchestrator / Swarm 的只读命令护栏同步识别新旧拼写。
+- **输出形状不变**：`update_steps` 仍输出小写 `{ steps: [{ title, status }] }`；客户端工具行以及 Orchestrator / Swarm 的只读命令护栏同步识别新旧拼写。
 
 ---
 
@@ -150,17 +165,17 @@ flowchart LR
 | `/orchestrator set planner\|executor <route>` | `/orchestrator set planner deepseek-official/deepseek-reasoner`<br>`/orchestrator set executor workbuddy/deepseek-v4.1-flash@low` | 更新并持久化默认 Planner 或 Executor 模型路由至 `storageDomain`；若当前正处于该角色阶段会立即热切换 |
 | `/orchestrator config auto-review on\|off` | `/orchestrator config auto-review off` | 开启或关闭执行阶段改动文件后的自动只读复核（`reviewing`），配置持久化，默认 `on` |
 | `/orchestrator config friction <1-10>` | `/orchestrator config friction 3` | 设置连续工具失败多少次后自动退回 Planner 重规划（范围 `1`–`10`），配置持久化，默认 `2` |
-| `/orchestrator config compact <tokens\|percent%\|off>` | `/orchestrator config compact 300k`<br>`/orchestrator config compact 60%`<br>`/orchestrator config compact off` | 设置 Orchestrator 软自动压缩阈值（固定 Token `64k`–`2000k`，默认 `300k`；或模型窗口百分比 `10%`–`95%`，动态随上下文窗口缩放）；设 `off` 则恢复按模型窗口 80% 触发。用于在超长上下文下控制跨模型切换冷启动成本，并在压缩后无损保留当前执行计划 |
+| `/orchestrator config compact <tokens\|percent%\|percent%+tokens\|off>` | `/orchestrator config compact 60%+375k`<br>`/orchestrator config compact 300k`<br>`/orchestrator config compact 60%`<br>`/orchestrator config compact off` | 设置全预设自动软压缩阈值（默认智能双约束 `60%+375k`，即 `min(窗口×60%, 375k)`；亦支持仅固定 Token `64k`–`2000k`、仅窗口百分比 `10%`–`95%`，或 `off` 跟随 DSH 原生 90%），同时覆盖普通单模型、Orchestrator 及子智能体 / Swarm Worker |
 | `/orchestrator phase planning\|executing` | `/orchestrator phase executing` | 手动强制切换当前工作阶段，并同步切换对应的 Planner（只读）或 Executor（可写）模型路由 |
 
 ### 闭环机制、缓存保护与 Dock 交互
 
 - **静态系统前缀 + 尾部上下文**：`antigravity:orchestrator` 段保持静态常量，动态 `<orchestrator_state>` 挂载在 `ctx.systemPrompt.context`，在 `planning` → `executing` → `reviewing` → `planning` 往返时最大程度保留各模型的 KV 前缀缓存。
-- **300K 软压缩与原计划防丢**：超过 `compactThresholdTokens` 时按约 `15%`（上限 `48k`）收紧保留尾触发压缩；一旦执行或复核期发生 `compaction/summary`，自动在 `<orchestrator_state>` 中补回原版 `<active_plan>` 与 `Replan triggers`，直到退回重规划或进入下一用户回合再清理。
+- **双约束软压缩与原计划防丢**：全预设默认套用 `min(60% 窗口, 375k)` 智能双约束软自动压缩（并按软阈值等比缩放 `quoteTokens` 与保留尾），亦可在编排器会话内通过 `/orchestrator config compact` 覆盖；一旦执行或复核期发生 `compaction/summary`，自动在 `<orchestrator_state>` 中补回原版 `<active_plan>` 与 `Replan triggers`，直到退回重规划或进入下一用户回合再清理。
 - **只读护栏与 `fast_track`**：处于 `planning` 或 `reviewing` 阶段时，`tools/pre-execute` 在根会话及全部委派子智能体上统一拦截文件写入工具、副作用工具（`schedule_*`、`update_goal`、`plugin_*`、`swarm` 变更操作）以及**基于启发式检测**的写入/破坏性 shell 命令（非形式化 OS 沙箱）。若规划交接时传入 `fast_track: true`，执行完成后将跳过自动复核并直接复位至 `planning`。
 - **自动摩擦退回**：执行阶段连续工具失败达到阈值、命令返回非零退出码，或同一文件编辑达到阈值（`HOT_FILE_EDIT_THRESHOLD = 4`）后紧邻再次失败（`failed && hotFile`）时，通过 `tools/post-execute` 自动退回 `planning` 并通知模型重规划。
 - **自动审查与复位**：执行阶段产生变更并在回合结束时，自动切换至 Planner 模型运行一次只读 `reviewing` 复核，随后复位回 `planning` 等待下次交接。
-- **Dock 状态条与点击选模**：实时展示 `[提供商] [模型 推理强度]` 风格的 Planner / Executor 胶囊按钮、当前阶段、交接次数及快捷切换/关闭按钮；点击任意路由胶囊即可向上弹出双栏级联选模菜单（左侧选模型、右侧滑出对应推理强度子菜单，支持搜索与持久化保存）。会话运行期间模型胶囊保持原有对比度不置灰（仅禁用点击并显示 `not-allowed` 光标），右侧切换/关闭按钮同样保持可见且禁用防误触。
+- **Dock 状态条与点击选模**：实时展示 `[提供商] [模型 推理强度]` 风格的 Planner / Executor 胶囊按钮、当前阶段、交接次数及快捷切换与电源图标「停用」按钮；点击任意路由胶囊即可向上弹出双栏级联选模菜单（左侧选模型、右侧滑出对应推理强度子菜单，支持搜索与持久化保存）。会话运行期间模型胶囊保持原有对比度不置灰（仅禁用点击并显示 `not-allowed` 光标），右侧切换与停用按钮同样保持可见且禁用防误触。
 
 ---
 
@@ -204,7 +219,7 @@ flowchart LR
 
 ## 上下文压缩与工作流技能
 
-- **9 段式续写压缩（`compaction.js`）**：在隔离分组中继承 `BasicCompactionEngine`，完整保留 DSH Token 计价、检查点锁与 `/compact`，并将压缩摘要模板替换为 9 段式结构：`Task Overview` → `Done` → `Files Already Read` → `Code Map` → `Key Findings` → `Errors & Fixes` → `Active Context` → `Next Steps` → `Commitments & Constraints`。同时支持读取同会话的 Orchestrator 配置，在开启 Orchestrator 时启用可配置的 `300k` 软自动压缩阈值与温和保留尾策略。
+- **9 段式续写压缩与原文回查（`compaction.js`）**：在隔离分组中继承 `BasicCompactionEngine`，完整保留 DSH Token 计价、检查点锁与 `/compact`，并将压缩摘要模板替换为 9 段式结构：`Task Overview` → `Done` → `Files Already Read` → `Code Map` → `Key Findings` → `Errors & Fixes` → `Active Context` → `Next Steps` → `Commitments & Constraints`，摘要末尾自动附加 2 行幂等原文回查尾注。默认全预设启用 `min(60% 窗口, 375k)` 双约束软自动压缩，同时覆盖单模型会话、Orchestrator 与 Swarm Worker / 子智能体，可在插件设置页或 `/orchestrator config compact` 中随时调整。
 - **`workflow-orchestration` 技能**：位于 `skills/workflow-orchestration/SKILL.md`，通过 `customSkillDirs` 挂入本预设作用域，指导模型使用 DSH 原生 JavaScript `workflow` 工具进行扇出、管道与聚合编排。
 
 ---
@@ -243,8 +258,7 @@ dsh-antigravity-preset/
 ├── index.js                           # Host 入口：投影注册、Defaults 域与 HTTP 命令路由
 ├── client.js                          # Web 客户端：工具行、Dock、Slash 菜单与 Swarm 面板
 ├── adapters.js                        # 跨作用域安全模块解析器 (`resolveHostModule`)
-├── tools.js                           # Antigravity 风格基础工具实现与路径/边界保护
-├── focus.js                           # update_focus 工具与 V4 忽略记录投影
+├── tools.js                           # Antigravity 风格基础工具实现（含 search_transcript）与路径/边界保护
 ├── projections.js                     # Orchestrator & Swarm 会话投影及命令总线
 ├── llm-routes.js                      # 路由规格解析、模型目录枚举与持久化 Defaults
 ├── orchestrator.js                    # 双模型规划/执行/审查编排、状态上下文与护栏插件
@@ -256,8 +270,8 @@ dsh-antigravity-preset/
 ├── locale/                            # 插件标题与精简说明本地化 (`en.json`, `zh.json`)
 ├── skills/workflow-orchestration/     # DSH 原生 workflow 编排技能文档 (`SKILL.md`)
 ├── host-contract.test.mjs               # DSH ^0.4.0-rc.1 宿主导出、压缩与 UI 槽位契约测试 (仅源码仓，4 项)
-├── tools.test.mjs                     # 基础工具、分页、步骤卡与客户端行测试 (仅源码仓，24 项)
-├── orchestrator.test.mjs              # Orchestrator 状态机、缓存稳定、软压缩、只读护栏与选模 UI 测试 (仅源码仓，19 项)
+├── tools.test.mjs                     # 基础工具、分页、原文搜索、步骤卡与客户端行测试 (仅源码仓，26 项)
+├── orchestrator.test.mjs              # Orchestrator 状态机、失效模型回退、默认设置 RPC、全预设双约束软压缩与选模 UI 测试 (仅源码仓，21 项)
 ├── swarm.test.mjs                     # Swarm 看板、Worktree、审批、角色/限流、缓存与 UI 测试 (仅源码仓，25 项)
 └── icon.svg / LICENSE / README*.md / CHANGELOG.md / screenshots.json
 ```
@@ -266,14 +280,14 @@ dsh-antigravity-preset/
 
 ## 开发与测试
 
-全套共 **72 项自动化测试**（随 GitHub 源码仓库提供，未打入精简版 npm 运行包；依赖 DSH 运行时宿主模块解析）：
+全套共 **76 项自动化测试**（随 GitHub 源码仓库提供，未打入精简版 npm 运行包；依赖 DSH 运行时宿主模块解析）：
 
 ```powershell
 # 1. JS 语法与清单校验
 Get-ChildItem *.js | ForEach-Object { node --check $_.FullName }
 node -e "JSON.parse(require('fs').readFileSync('package.json', 'utf8'))"
 
-# 2. 运行全部 72 项单元测试 (Windows 需使用 DSH 内置 Electron Node 运行时，并管道至 Out-String)
+# 2. 运行全部 76 项单元测试 (Windows 需使用 DSH 内置 Electron Node 运行时，并管道至 Out-String)
 $env:ELECTRON_RUN_AS_NODE = "1"
 $env:DSH_INSTALL_DIR = "<DSH_INSTALL_ROOT>\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh"
 $env:AG_PRESET_TEST_DIR = (Get-Location).Path

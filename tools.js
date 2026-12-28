@@ -407,6 +407,135 @@ How to use:
 
 Titles are short and imperative, in the words the user would use.`;
 
+const SEARCH_TRANSCRIPT_DESCRIPTION = `Search the full raw event log of the current session — including events shadowed by context compaction and full, untruncated \`tool/result\` output bodies — using literal text or a regular expression.
+
+Use \`search_transcript\` when you need to find exact strings inside long command/test outputs, stack traces, or large file reads, or when you need regex matching. For general or cross-session lookup use \`session_event_search\` / \`session_search\`; once you have a matching \`seq\`, call \`session_event_read(seq, before, after)\` to inspect verbatim surrounding events.`;
+
+const TRANSCRIPT_EVENT_TYPES = ['tool-result', 'tool-call', 'prompt', 'response', 'thinking'];
+const TRANSCRIPT_EVENT_TYPE_SET = new Set(TRANSCRIPT_EVENT_TYPES);
+const TRANSCRIPT_MAX_REGEX_LENGTH = 256;
+const TRANSCRIPT_DEFAULT_LIMIT = 20;
+const TRANSCRIPT_MAX_LIMIT = 50;
+const TRANSCRIPT_SNIPPET_CHARS = 320;
+const TRANSCRIPT_SNIPPET_BEFORE = 100;
+
+function extractContentText(blocks) {
+  if (!Array.isArray(blocks)) return '';
+  const parts = [];
+  for (const block of blocks) {
+    if (!block || typeof block !== 'object') continue;
+    if ((block.type === 'text' || block.type === 'reasoning') && typeof block.text === 'string' && block.text.length > 0) {
+      parts.push(block.text);
+    } else if (block.type === 'tool-call') {
+      const argsText = typeof block.arguments === 'string' ? block.arguments : JSON.stringify(block.arguments ?? '');
+      parts.push(`${block.name ?? ''} ${argsText}`);
+    }
+  }
+  return parts.join('\n');
+}
+
+function extractSearchableSegments(event) {
+  if (!event || typeof event !== 'object') return [];
+  const data = event.data ?? {};
+  switch (event.type) {
+    case 'user/message': {
+      const text = extractContentText(data.content ?? data.message?.content);
+      return text ? [{ eventType: 'prompt', text }] : [];
+    }
+    case 'assistant/message': {
+      const blocks = data.message?.content ?? data.content;
+      if (!Array.isArray(blocks)) return [];
+      const thinking = [];
+      const response = [];
+      for (const block of blocks) {
+        if (!block || typeof block !== 'object') continue;
+        if (block.type === 'reasoning' && typeof block.text === 'string' && block.text) {
+          thinking.push(block.text);
+        } else if (block.type === 'text' && typeof block.text === 'string' && block.text) {
+          response.push(block.text);
+        }
+      }
+      const out = [];
+      if (thinking.length > 0) out.push({ eventType: 'thinking', text: thinking.join('\n') });
+      if (response.length > 0) out.push({ eventType: 'response', text: response.join('\n') });
+      return out;
+    }
+    case 'tool/call': {
+      const name = typeof data.name === 'string' ? data.name : '';
+      const rawArgs = typeof data.arguments === 'string'
+        ? data.arguments
+        : data.arguments !== undefined
+          ? JSON.stringify(data.arguments)
+          : '';
+      const combined = `${name} ${rawArgs}`.trim();
+      return combined ? [{ eventType: 'tool-call', text: combined }] : [];
+    }
+    case 'tool/result': {
+      const msg = data.message ?? data;
+      const parts = [];
+      const body = extractContentText(msg.content);
+      if (body) parts.push(body);
+      if (msg.error) {
+        const errCode = typeof msg.error.code === 'string' ? msg.error.code : '';
+        const errMsg = typeof msg.error.message === 'string' ? msg.error.message : '';
+        const errLine = [errCode, errMsg].filter(Boolean).join(': ');
+        if (errLine) parts.push(errLine);
+      }
+      const combined = parts.join('\n').trim();
+      return combined ? [{ eventType: 'tool-result', text: combined }] : [];
+    }
+    default:
+      return [];
+  }
+}
+
+function buildTranscriptSnippet(text, matchStart, matchLength) {
+  const start = Math.max(0, matchStart - TRANSCRIPT_SNIPPET_BEFORE);
+  const end = Math.min(text.length, start + Math.max(TRANSCRIPT_SNIPPET_CHARS, matchLength + 40));
+  const raw = text.slice(start, end).replace(/\r\n/g, '\n');
+  const clamped = raw.length > TRANSCRIPT_SNIPPET_CHARS
+    ? `${raw.slice(0, TRANSCRIPT_SNIPPET_CHARS - 1)}…`
+    : raw;
+  return `${start > 0 ? '…' : ''}${clamped}${end < text.length && !clamped.endsWith('…') ? '…' : ''}`;
+}
+
+function findCurrentStepCutoff(session) {
+  const total = typeof session?.seq === 'number' ? session.seq : 0;
+  if (total <= 0) return 0;
+  if (typeof session.eventAt !== 'function') return total;
+  for (let s = total - 1; s >= 0; s -= 1) {
+    let ev;
+    try {
+      ev = session.eventAt(s);
+    } catch {
+      break;
+    }
+    if (!ev) continue;
+    if (ev.type === 'step/start') return typeof ev.seq === 'number' ? ev.seq : s;
+    if (ev.type === 'turn/end') return total;
+  }
+  return total;
+}
+
+async function readSessionEventsRange(session, fromSeq, toSeqExclusive) {
+  if (toSeqExclusive <= fromSeq) return [];
+  if (typeof session.readEvents === 'function') {
+    return await session.readEvents(fromSeq, toSeqExclusive);
+  }
+  if (typeof session.eventAt === 'function') {
+    const out = [];
+    for (let s = fromSeq; s < toSeqExclusive; s += 1) {
+      const ev = session.eventAt(s);
+      if (ev) out.push(ev);
+    }
+    return out;
+  }
+  if (Array.isArray(session.events)) {
+    return session.events.filter((ev) => typeof ev?.seq === 'number' && ev.seq >= fromSeq && ev.seq < toSeqExclusive);
+  }
+  return [];
+}
+
 /**
  * Register the Antigravity-shaped tools and hide the natives they replace.
  * @param ctx - registrant context owned by the selected preset revision.
@@ -762,5 +891,153 @@ export async function apply(ctx) {
       return { steps: args.Steps.map(({ Title, Status }) => ({ title: Title, status: Status })) };
     },
     presentCall: (args) => ({ card: 'generic', title: 'Update steps', kind: 'other', rawInput: args.Steps }),
+  });
+
+  register({
+    name: 'search_transcript',
+    description: SEARCH_TRANSCRIPT_DESCRIPTION,
+    host: 'independent',
+    parameters: {
+      query: { type: 'string', required: true, description: 'Literal substring or regular expression to search for in the current session transcript.' },
+      is_regex: { type: 'boolean', description: 'When true, interpret query as a JavaScript regular expression (max 256 chars). Default false.' },
+      case_sensitive: { type: 'boolean', description: 'When true, match case sensitively. Default false.' },
+      event_types: {
+        type: 'array',
+        description: 'Optional filter restricting searched event categories.',
+        items: { type: 'string', enum: TRANSCRIPT_EVENT_TYPES },
+      },
+      seq_from: { type: 'integer', description: 'Inclusive lower seq bound (0-based).' },
+      seq_to: { type: 'integer', description: 'Inclusive upper seq bound (0-based).' },
+      limit: { type: 'integer', description: `Maximum matching entries to return (1-${TRANSCRIPT_MAX_LIMIT}, default ${TRANSCRIPT_DEFAULT_LIMIT}).` },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          total_scanned: { type: 'integer', required: true },
+          total_matches: { type: 'integer', required: true },
+          truncated: { type: 'boolean', required: true },
+          matches: {
+            type: 'array',
+            required: true,
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              properties: {
+                seq: { type: 'integer', required: true },
+                event_type: { type: 'string', required: true },
+                time: { type: 'integer' },
+                snippet: { type: 'string', required: true },
+              },
+            },
+          },
+        },
+      },
+      render: (_args, value) => {
+        if (value.matches.length === 0) {
+          return [{ type: 'text', text: `No transcript matches found (scanned ${value.total_scanned} events).` }];
+        }
+        const lines = [
+          `Found ${value.total_matches} match${value.total_matches === 1 ? '' : 'es'} across ${value.total_scanned} events${value.truncated ? ` (showing first ${value.matches.length})` : ''}:`,
+        ];
+        for (const item of value.matches) {
+          const ts = typeof item.time === 'number' ? ` | ${new Date(item.time).toISOString()}` : '';
+          lines.push(`[seq=${item.seq} | ${item.event_type}${ts}]\n${item.snippet}`);
+        }
+        lines.push('Call session_event_read(seq, before, after) to inspect full verbatim event content.');
+        return [{ type: 'text', text: lines.join('\n\n') }];
+      },
+    },
+    isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      const session = exec.agent?.session;
+      if (!session) throw new Error('search_transcript requires an active session');
+      const query = typeof args.query === 'string' ? args.query : '';
+      if (query.length === 0) throw new Error('query must not be empty');
+
+      const isRegex = args.is_regex === true;
+      const caseSensitive = args.case_sensitive === true;
+      let matcher;
+      if (isRegex) {
+        if (query.length > TRANSCRIPT_MAX_REGEX_LENGTH) {
+          throw new Error(`Regular expression query exceeds maximum length of ${TRANSCRIPT_MAX_REGEX_LENGTH} characters`);
+        }
+        let regex;
+        try {
+          regex = new RegExp(query, caseSensitive ? 'u' : 'iu');
+        } catch (error) {
+          throw new Error(`Invalid regular expression: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        matcher = (text) => {
+          const m = regex.exec(text);
+          return m ? { index: m.index, length: m[0].length } : null;
+        };
+      } else {
+        const needle = caseSensitive ? query : query.toLowerCase();
+        matcher = (text) => {
+          const haystack = caseSensitive ? text : text.toLowerCase();
+          const idx = haystack.indexOf(needle);
+          return idx === -1 ? null : { index: idx, length: needle.length };
+        };
+      }
+
+      let typeFilter = null;
+      if (Array.isArray(args.event_types) && args.event_types.length > 0) {
+        for (const item of args.event_types) {
+          if (!TRANSCRIPT_EVENT_TYPE_SET.has(item)) {
+            throw new Error(`Unsupported event_types value "${item}"; expected one of ${TRANSCRIPT_EVENT_TYPES.join(', ')}`);
+          }
+        }
+        typeFilter = new Set(args.event_types);
+      }
+
+      const seqFrom = readInteger(args.seq_from, 'seq_from', 0, 0);
+      const seqTo = args.seq_to === undefined ? undefined : readInteger(args.seq_to, 'seq_to', 0, 0);
+      if (seqTo !== undefined && seqTo < seqFrom) {
+        throw new Error('seq_to must be greater than or equal to seq_from');
+      }
+      const limit = Math.min(
+        TRANSCRIPT_MAX_LIMIT,
+        readInteger(args.limit, 'limit', TRANSCRIPT_DEFAULT_LIMIT, 1),
+      );
+
+      const cutoffSeq = findCurrentStepCutoff(session);
+      const toSeqExclusive = seqTo === undefined ? cutoffSeq : Math.min(cutoffSeq, seqTo + 1);
+      const events = await readSessionEventsRange(session, seqFrom, toSeqExclusive);
+
+      const matches = [];
+      let totalMatches = 0;
+      for (const event of events) {
+        if (exec.signal?.aborted) exec.signal.throwIfAborted();
+        const segments = extractSearchableSegments(event);
+        for (const segment of segments) {
+          if (typeFilter && !typeFilter.has(segment.eventType)) continue;
+          const hit = matcher(segment.text);
+          if (!hit) continue;
+          totalMatches += 1;
+          if (matches.length < limit) {
+            matches.push({
+              seq: typeof event.seq === 'number' ? event.seq : 0,
+              event_type: segment.eventType,
+              ...(typeof event.time === 'number' ? { time: event.time } : {}),
+              snippet: buildTranscriptSnippet(segment.text, hit.index, hit.length),
+            });
+          }
+        }
+      }
+
+      return {
+        total_scanned: events.length,
+        total_matches: totalMatches,
+        truncated: totalMatches > matches.length,
+        matches,
+      };
+    },
+    presentCall: (args) => ({
+      card: 'generic',
+      title: `Search transcript: ${String(args.query ?? '').slice(0, 60)}`,
+      kind: 'search',
+    }),
   });
 }

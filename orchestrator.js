@@ -23,8 +23,10 @@ import {
   formatAvailableRoutes,
   listAvailableRoutes,
   parseRouteSpec,
+  readCompactionDefaults,
   readOrchestratorDefaults,
   validateRoute,
+  writeCompactionDefaults,
   writeOrchestratorDefaults,
 } from './llm-routes.js';
 import {
@@ -84,7 +86,7 @@ const COMMAND_USAGE = [
   '  /orchestrator set planner|executor <route>   Update & save default route',
   '  /orchestrator config auto-review on|off      Toggle post-edit auto-review',
   '  /orchestrator config friction <1-10>         Set consecutive failure threshold',
-  '  /orchestrator config compact <tokens|percent%|off>  Set auto-compact threshold (e.g. 300k, 50%, off)',
+  '  /orchestrator config compact <tokens|percent%|percent%+tokens|off>  Set auto-compact threshold (e.g. 60%+375k, 300k, 50%, off)',
   '  /orchestrator phase planning|executing       Manually switch active phase',
 ].join('\n');
 
@@ -99,30 +101,9 @@ function isRootAgent(agent) {
   return agent !== undefined && agent.session?.header?.origin !== 'subagent';
 }
 
-function parseCompactThreshold(raw) {
-  const text = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
-  const minPct = Math.round(MIN_ORCHESTRATOR_COMPACT_RATIO * 100);
-  const maxPct = Math.round(MAX_ORCHESTRATOR_COMPACT_RATIO * 100);
-  if (!text) {
-    throw new Error(
-      `Invalid compact threshold. Use <${MIN_ORCHESTRATOR_COMPACT_TOKENS}-${MAX_ORCHESTRATOR_COMPACT_TOKENS}> (e.g. 300k), <${minPct}%-${maxPct}%> (e.g. 50%), or off.`,
-    );
-  }
-  if (text === 'off' || text === 'none' || text === '0' || text === 'disable' || text === 'disabled') {
-    return { tokens: null, ratio: null };
-  }
-  const pctMatch = /^(\d+(?:\.\d+)?)\s*%$/.exec(text);
-  if (pctMatch) {
-    const pct = Number(pctMatch[1]);
-    if (!Number.isFinite(pct) || pct < minPct || pct > maxPct) {
-      throw new Error(`Compact threshold percentage must be between ${minPct}% and ${maxPct}%, or off.`);
-    }
-    return { tokens: null, ratio: Math.round(pct * 100) / 10000 };
-  }
-  const match = /^(\d+(?:\.\d+)?)\s*([km])?$/.exec(text);
-  if (!match) {
-    throw new Error(`Invalid compact threshold "${raw}". Expected e.g. 300k, 250000, 1m, 50%, or off.`);
-  }
+function parseCompactTokenPart(part) {
+  const match = /^(\d+(?:\.\d+)?)\s*([km])?$/.exec(part);
+  if (!match) return null;
   const num = Number(match[1]);
   const unit = match[2];
   const multiplier = unit === 'm' ? 1000000 : unit === 'k' ? 1000 : 1;
@@ -132,54 +113,119 @@ function parseCompactThreshold(raw) {
       `Compact threshold must be between ${MIN_ORCHESTRATOR_COMPACT_TOKENS} (64k) and ${MAX_ORCHESTRATOR_COMPACT_TOKENS} (2000k), or off.`,
     );
   }
-  return { tokens: value, ratio: null };
+  return value;
 }
 
-function formatCompactThreshold(tokens, ratio = null) {
-  if (typeof ratio === 'number' && Number.isFinite(ratio)) {
-    const pct = Math.round(ratio * 10000) / 100;
-    return `${pct}%`;
+function parseCompactRatioPart(part) {
+  const pctMatch = /^(\d+(?:\.\d+)?)\s*%$/.exec(part);
+  if (!pctMatch) return null;
+  const minPct = Math.round(MIN_ORCHESTRATOR_COMPACT_RATIO * 100);
+  const maxPct = Math.round(MAX_ORCHESTRATOR_COMPACT_RATIO * 100);
+  const pct = Number(pctMatch[1]);
+  if (!Number.isFinite(pct) || pct < minPct || pct > maxPct) {
+    throw new Error(`Compact threshold percentage must be between ${minPct}% and ${maxPct}%, or off.`);
   }
-  if (tokens === null) return 'off';
+  return Math.round(pct * 100) / 10000;
+}
+
+function parseCompactThreshold(raw) {
+  const text = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  const minPct = Math.round(MIN_ORCHESTRATOR_COMPACT_RATIO * 100);
+  const maxPct = Math.round(MAX_ORCHESTRATOR_COMPACT_RATIO * 100);
+  if (!text) {
+    throw new Error(
+      `Invalid compact threshold. Use <${MIN_ORCHESTRATOR_COMPACT_TOKENS}-${MAX_ORCHESTRATOR_COMPACT_TOKENS}> (e.g. 375k), <${minPct}%-${maxPct}%> (e.g. 60%), dual (e.g. 60%+375k), or off.`,
+    );
+  }
+  if (text === 'off' || text === 'none' || text === '0' || text === 'disable' || text === 'disabled') {
+    return { tokens: null, ratio: null };
+  }
+  if (text.includes('+') || text.includes(',')) {
+    const parts = text.split(/[+,]/).map((s) => s.trim()).filter(Boolean);
+    if (parts.length !== 2) {
+      throw new Error(`Invalid dual compact threshold "${raw}". Expected e.g. 60%+375k.`);
+    }
+    let tokens = null;
+    let ratio = null;
+    for (const part of parts) {
+      const r = parseCompactRatioPart(part);
+      if (r !== null) {
+        if (ratio !== null) throw new Error(`Invalid dual compact threshold "${raw}": duplicate percentage.`);
+        ratio = r;
+        continue;
+      }
+      const t = parseCompactTokenPart(part);
+      if (t !== null) {
+        if (tokens !== null) throw new Error(`Invalid dual compact threshold "${raw}": duplicate token cap.`);
+        tokens = t;
+        continue;
+      }
+      throw new Error(`Invalid dual compact threshold "${raw}". Expected e.g. 60%+375k.`);
+    }
+    if (tokens === null || ratio === null) {
+      throw new Error(`Invalid dual compact threshold "${raw}". Provide both a percentage and a token cap (e.g. 60%+375k).`);
+    }
+    return { tokens, ratio };
+  }
+  const ratioOnly = parseCompactRatioPart(text);
+  if (ratioOnly !== null) return { tokens: null, ratio: ratioOnly };
+  const tokensOnly = parseCompactTokenPart(text);
+  if (tokensOnly !== null) return { tokens: tokensOnly, ratio: null };
+  throw new Error(`Invalid compact threshold "${raw}". Expected e.g. 60%+375k, 300k, 250000, 1m, 50%, or off.`);
+}
+
+function formatTokenCount(tokens) {
   if (!Number.isInteger(tokens)) return String(tokens);
   return tokens % 1000 === 0 ? `${tokens / 1000}k` : String(tokens);
 }
 
-function resolveEffectiveCompactConfig(state, savedDefaults) {
-  if (state.enabled) {
+function formatCompactThreshold(tokens, ratio = null) {
+  const hasRatio = typeof ratio === 'number' && Number.isFinite(ratio);
+  const hasTokens = typeof tokens === 'number' && Number.isInteger(tokens);
+  if (hasRatio && hasTokens) {
+    const pct = Math.round(ratio * 10000) / 100;
+    return `min(${pct}%, ${formatTokenCount(tokens)})`;
+  }
+  if (hasRatio) {
+    const pct = Math.round(ratio * 10000) / 100;
+    return `${pct}%`;
+  }
+  if (!hasTokens) return 'off';
+  return formatTokenCount(tokens);
+}
+
+function resolveEffectiveCompactConfig(state, compactionDefaults) {
+  if (state.enabled && state.compactOverridden) {
     return {
       compactThresholdTokens: state.compactThresholdTokens,
       compactThresholdRatio: state.compactThresholdRatio,
     };
   }
-  if (savedDefaults.compactThresholdRatio !== undefined || savedDefaults.compactThresholdTokens !== undefined) {
-    const ratio = savedDefaults.compactThresholdRatio ?? null;
-    const tokens = ratio !== null ? null : (savedDefaults.compactThresholdTokens ?? null);
-    return { compactThresholdTokens: tokens, compactThresholdRatio: ratio };
-  }
   return {
-    compactThresholdTokens: state.compactThresholdTokens,
-    compactThresholdRatio: state.compactThresholdRatio,
+    compactThresholdTokens: compactionDefaults.compactThresholdTokens ?? null,
+    compactThresholdRatio: compactionDefaults.compactThresholdRatio ?? null,
   };
 }
 
-function buildOrchestratorRuntimeContext(state) {
+function buildOrchestratorRuntimeContext(state, activeSelection = null) {
   const plannerLabel = formatRoute(state.planner);
   const executorLabel = formatRoute(state.executor);
+  const activeRoute = activeSelection ?? (state.phase === 'executing' ? state.executor : state.planner);
+  const activeModelLabel = formatRoute(activeRoute);
   let directive = '';
 
   if (state.phase === 'planning') {
-    directive = `Active role: Planner (${plannerLabel}). READ-ONLY planning mode — inspect minimum needed context and call orchestrator_handoff_to_executor (target executor: ${executorLabel}) when ready to implement.`;
+    directive = `Active role: Planner (active model: ${activeModelLabel}). READ-ONLY planning mode — inspect minimum needed context and call orchestrator_handoff_to_executor (target executor: ${executorLabel}) when ready to implement.`;
   } else if (state.phase === 'executing') {
-    directive = `Active role: Executor (${executorLabel}). Carry out the plan from Planner (${plannerLabel}); call orchestrator_request_replan if assumptions fail or execution hits friction.`;
+    directive = `Active role: Executor (active model: ${activeModelLabel}). Carry out the plan from Planner (${plannerLabel}); call orchestrator_request_replan if assumptions fail or execution hits friction.`;
   } else if (state.phase === 'reviewing') {
-    directive = `Active role: Reviewer / Planner (${plannerLabel}). READ-ONLY review mode — verify completed changes and checks; reply to the user when verified or call orchestrator_handoff_to_executor (${executorLabel}) if fixes remain.`;
+    directive = `Active role: Reviewer / Planner (active model: ${activeModelLabel}). READ-ONLY review mode — verify completed changes and checks; reply to the user when verified or call orchestrator_handoff_to_executor (${executorLabel}) if fixes remain.`;
   } else {
     return '';
   }
 
   const lines = [
-    `<orchestrator_state phase="${state.phase}" planner="${plannerLabel}" executor="${executorLabel}">`,
+    `<orchestrator_state phase="${state.phase}" active_model="${activeModelLabel}" planner="${plannerLabel}" executor="${executorLabel}">`,
     directive,
   ];
   if (
@@ -248,14 +294,14 @@ function detectToolFailure(exec, result) {
   return { failed: false };
 }
 
-function formatStatusReport(state, savedDefaults) {
+function formatStatusReport(state, savedDefaults, compactionDefaults) {
   const planner = state.planner ?? savedDefaults.planner ?? null;
   const executor = state.executor ?? savedDefaults.executor ?? null;
   const autoReview = state.enabled ? state.autoReview : (savedDefaults.autoReview ?? state.autoReview);
   const frictionThreshold = state.enabled
     ? state.frictionThreshold
     : (savedDefaults.frictionThreshold ?? state.frictionThreshold);
-  const { compactThresholdTokens, compactThresholdRatio } = resolveEffectiveCompactConfig(state, savedDefaults);
+  const { compactThresholdTokens, compactThresholdRatio } = resolveEffectiveCompactConfig(state, compactionDefaults);
 
   const headerLine = state.enabled
     ? `Orchestrator: ON (phase: ${state.phase}) | Planner: ${formatRoute(planner)} | Executor: ${formatRoute(executor)}`
@@ -268,6 +314,98 @@ function formatStatusReport(state, savedDefaults) {
     '',
     COMMAND_USAGE,
   ].join('\n');
+}
+
+async function tryValidateWithEffortDrop(llm, route, signal) {
+  if (!route) return { ok: false, error: null };
+  try {
+    const exact = await validateRoute(llm, route, signal);
+    return { ok: true, route: exact, droppedEffort: false };
+  } catch (exactError) {
+    if (route.reasoningEffort) {
+      try {
+        const downgraded = await validateRoute(llm, { provider: route.provider, model: route.model }, signal);
+        return { ok: true, route: downgraded, droppedEffort: true };
+      } catch {
+        // Both original and effort-dropped routes failed; return the original error.
+      }
+    }
+    return { ok: false, error: exactError };
+  }
+}
+
+/**
+ * 3-level graceful fallback for implicit (non-CLI-explicit) routes:
+ * 1) Drop invalid `reasoningEffort` while keeping the same model;
+ * 2) Fall back from stale session route to valid persisted default route;
+ * 3) Fall back to active session `currentRoute`.
+ */
+async function resolveImplicitRoute(llm, { role, sessionRoute, savedRoute, currentRoute, signal }) {
+  const label = role === 'planner' ? 'Planner' : 'Executor';
+  let lastError = null;
+  let savedStalePatch;
+  let originalBad = null;
+
+  if (sessionRoute) {
+    const attempt = await tryValidateWithEffortDrop(llm, sessionRoute, signal);
+    if (attempt.ok) {
+      if (attempt.droppedEffort) {
+        const matchesSaved = savedRoute && sameSelection(sessionRoute, savedRoute);
+        return {
+          route: attempt.route,
+          savedRepair: matchesSaved ? attempt.route : undefined,
+          notice: `Warning: ${label} reasoning effort on ${formatRoute(sessionRoute)} is unavailable; downgraded to ${formatRoute(attempt.route)}.`,
+        };
+      }
+      return { route: attempt.route, savedRepair: undefined, notice: null };
+    }
+    lastError = attempt.error;
+    originalBad = sessionRoute;
+  }
+
+  if (savedRoute && (!sessionRoute || !sameSelection(sessionRoute, savedRoute))) {
+    const attempt = await tryValidateWithEffortDrop(llm, savedRoute, signal);
+    if (attempt.ok) {
+      if (attempt.droppedEffort) {
+        return {
+          route: attempt.route,
+          savedRepair: attempt.route,
+          notice: originalBad
+            ? `Warning: Previous ${label} route ${formatRoute(originalBad)} is unavailable; fell back to saved default ${formatRoute(attempt.route)} (effort downgraded).`
+            : `Warning: Saved ${label} reasoning effort on ${formatRoute(savedRoute)} is unavailable; downgraded to ${formatRoute(attempt.route)} and updated saved default.`,
+        };
+      }
+      return {
+        route: attempt.route,
+        savedRepair: undefined,
+        notice: originalBad
+          ? `Warning: Previous ${label} route ${formatRoute(originalBad)} is unavailable; fell back to saved default ${formatRoute(attempt.route)}.`
+          : null,
+      };
+    }
+    lastError = attempt.error;
+    originalBad ??= savedRoute;
+    savedStalePatch = null;
+  } else if (savedRoute && sessionRoute && sameSelection(sessionRoute, savedRoute)) {
+    savedStalePatch = null;
+  }
+
+  if (currentRoute) {
+    const attempt = await tryValidateWithEffortDrop(llm, currentRoute, signal);
+    if (attempt.ok) {
+      const cleanedNote = savedStalePatch === null ? ' (cleared stale default)' : '';
+      return {
+        route: attempt.route,
+        savedRepair: savedStalePatch,
+        notice: originalBad
+          ? `Warning: ${label} route ${formatRoute(originalBad)} is unavailable; fell back to current model ${formatRoute(attempt.route)}${cleanedNote}. Click the route pill in the bar above to pick another model.`
+          : null,
+      };
+    }
+    lastError = attempt.error;
+  }
+
+  return { route: null, savedRepair: savedStalePatch, notice: null, error: lastError };
 }
 
 function mutationTargetPath(args) {
@@ -371,6 +509,33 @@ export async function apply(ctx) {
     return domain;
   }
 
+  async function ensureTransitionRoute(agent, role, signal) {
+    const state = readState(agent.session);
+    const domain = await ensureDefaultsDomain().catch(() => null);
+    const saved = readOrchestratorDefaults(domain);
+    const currentRoute = agent.model.current() ? normalizeRoute(agent.model.current()) : null;
+    const sessionRoute = state[role] ?? null;
+    const resolved = await resolveImplicitRoute(ctx.llm, {
+      role,
+      sessionRoute,
+      savedRoute: saved[role] ?? null,
+      currentRoute,
+      signal,
+    });
+    if (resolved.savedRepair !== undefined && domain) {
+      await writeOrchestratorDefaults(domain, { [role]: resolved.savedRepair }).catch(() => {});
+    }
+    if (!resolved.route) {
+      return { route: sessionRoute ?? currentRoute, notice: null };
+    }
+    if (!sessionRoute || !sameSelection(sessionRoute, resolved.route)) {
+      recordEvent(agent.session, ORCHESTRATOR_EVENTS.config, {
+        [role]: resolved.route,
+      });
+    }
+    return { route: resolved.route, notice: resolved.notice };
+  }
+
   function registerClosedTool(definition, options) {
     const tool = defineTool(definition);
     tool.parameters.additionalProperties = false;
@@ -391,7 +556,11 @@ export async function apply(ctx) {
       order: (ctx.systemPrompt.getContextOrder?.('APPROVAL_POLICY') ?? 115) + 10,
       interpolate: false,
       required: true,
-      text: ({ agent }) => (isActiveRoot(agent) ? buildOrchestratorRuntimeContext(readState(agent.session)) : ''),
+      text: ({ agent, modelSelection }) => (
+        isActiveRoot(agent)
+          ? buildOrchestratorRuntimeContext(readState(agent.session), modelSelection ?? agent.model.current())
+          : ''
+      ),
     });
   }
 
@@ -446,6 +615,8 @@ export async function apply(ctx) {
       if (!plan) throw new Error('orchestrator_handoff_to_executor requires a non-empty `plan`');
       if (!state.executor) throw new Error('Orchestrator executor route is not configured');
 
+      const { route: targetExecutor } = await ensureTransitionRoute(exec.agent, 'executor', exec.signal);
+      if (!targetExecutor) throw new Error('Orchestrator executor route is unavailable');
       const replanTriggers = Array.isArray(args.replan_triggers)
         ? args.replan_triggers.filter((item) => typeof item === 'string' && item.trim() !== '').map((item) => item.trim())
         : [];
@@ -458,8 +629,8 @@ export async function apply(ctx) {
         plan,
         replanTriggers,
       });
-      exec.agent.model.select(state.executor);
-      return { ok: true, phase: 'executing', route: formatRoute(state.executor) };
+      exec.agent.model.select(targetExecutor);
+      return { ok: true, phase: 'executing', route: formatRoute(targetExecutor) };
     },
     presentCall: (args) => ({
       card: 'generic',
@@ -500,14 +671,16 @@ export async function apply(ctx) {
       }
       if (!state.planner) throw new Error('Orchestrator planner route is not configured');
 
+      const { route: targetPlanner } = await ensureTransitionRoute(exec.agent, 'planner', exec.signal);
+      if (!targetPlanner) throw new Error('Orchestrator planner route is unavailable');
       resetTracker(exec.agent.session);
       recordEvent(exec.agent.session, ORCHESTRATOR_EVENTS.handoff, {
         from: 'executing',
         to: 'planning',
         reason,
       });
-      exec.agent.model.select(state.planner);
-      return { ok: true, phase: 'planning', route: formatRoute(state.planner) };
+      exec.agent.model.select(targetPlanner);
+      return { ok: true, phase: 'planning', route: formatRoute(targetPlanner) };
     },
     presentCall: (args) => ({
       card: 'generic',
@@ -563,13 +736,16 @@ export async function apply(ctx) {
       && result?.value?.approved === true
       && state.executor
     ) {
-      resetTracker(exec.agent.session);
-      recordEvent(exec.agent.session, ORCHESTRATOR_EVENTS.handoff, {
-        from: 'planning',
-        to: 'executing',
-        reason: 'plan approved via exit_plan_mode',
-      });
-      exec.agent.model.select(state.executor);
+      const { route: targetExecutor } = await ensureTransitionRoute(exec.agent, 'executor', exec.signal);
+      if (targetExecutor) {
+        resetTracker(exec.agent.session);
+        recordEvent(exec.agent.session, ORCHESTRATOR_EVENTS.handoff, {
+          from: 'planning',
+          to: 'executing',
+          reason: 'plan approved via exit_plan_mode',
+        });
+        exec.agent.model.select(targetExecutor);
+      }
       return downstream;
     }
     if (state.phase !== 'executing') return downstream;
@@ -629,13 +805,15 @@ export async function apply(ctx) {
       .join('\n');
     resetTracker(exec.agent.session);
 
+    const { route: targetPlanner } = await ensureTransitionRoute(exec.agent, 'planner', exec.signal);
+    const effectivePlanner = targetPlanner ?? state.planner;
     recordEvent(exec.agent.session, ORCHESTRATOR_EVENTS.friction, { reason: frictionReason });
-    exec.agent.model.select(state.planner);
+    exec.agent.model.select(effectivePlanner);
 
     const notice = createUserMessage({
       content: [{
         type: 'text',
-        text: `[orchestrator friction hand-back]\nExecution hit friction (${frictionReason}) and control has returned to the planner (${formatRoute(state.planner)}).\nRecent failures:\n${recentLines}\nDiagnose the root cause and revise the plan before calling orchestrator_handoff_to_executor again.`,
+        text: `[orchestrator friction hand-back]\nExecution hit friction (${frictionReason}) and control has returned to the planner (${formatRoute(effectivePlanner)}).\nRecent failures:\n${recentLines}\nDiagnose the root cause and revise the plan before calling orchestrator_handoff_to_executor again.`,
       }],
       source: {
         kind: 'antigravity-orchestrator',
@@ -670,18 +848,20 @@ export async function apply(ctx) {
   });
 
   // ── Turn Stopping: Auto-Review & Next-Turn Planner Reset ────────────────────
-  ctx.on('agent/turn-stopping', async ({ agent }) => {
+  ctx.on('agent/turn-stopping', async ({ agent, signal }) => {
     if (!isActiveRoot(agent)) return;
     const state = readState(agent.session);
     if (!state.planner) return;
 
     if (state.phase === 'executing' && state.autoReview && state.mutatedThisTurn && !state.reviewedThisTurn && !state.fastTrackThisTurn) {
+      const { route: targetPlanner } = await ensureTransitionRoute(agent, 'planner', signal);
+      const effectivePlanner = targetPlanner ?? state.planner;
       recordEvent(agent.session, ORCHESTRATOR_EVENTS.phase, {
         phase: 'reviewing',
-        expectedRoute: state.planner,
+        expectedRoute: effectivePlanner,
         reason: 'auto-review after file changes',
       });
-      agent.model.select(state.planner);
+      agent.model.select(effectivePlanner);
       agent.steer(createUserMessage({
         content: [{
           type: 'text',
@@ -697,13 +877,15 @@ export async function apply(ctx) {
     }
 
     if (state.phase !== 'planning') {
+      const { route: targetPlanner } = await ensureTransitionRoute(agent, 'planner', signal);
+      const effectivePlanner = targetPlanner ?? state.planner;
       resetTracker(agent.session);
       recordEvent(agent.session, ORCHESTRATOR_EVENTS.phase, {
         phase: 'planning',
-        expectedRoute: state.planner,
+        expectedRoute: effectivePlanner,
         reason: 'turn completed; reset to planner',
       });
-      agent.model.select(state.planner);
+      agent.model.select(effectivePlanner);
     }
   });
 
@@ -711,34 +893,48 @@ export async function apply(ctx) {
   ctx.on('session/event', (session, event) => {
     if (event?.type !== 'plan/mode') return;
     const active = event.data?.active;
-    queueMicrotask(() => {
-      if (disposed) return;
-      const agent = ctx.agents.get(session.id);
-      if (!isActiveRoot(agent)) return;
-      const state = readState(session);
+    queueMicrotask(async () => {
+      try {
+        if (disposed) return;
+        const agent = ctx.agents.get(session.id);
+        if (!isActiveRoot(agent)) return;
+        const state = readState(session);
 
-      if (active === true && state.phase === 'executing' && state.planner) {
-        resetTracker(session);
-        recordEvent(session, ORCHESTRATOR_EVENTS.phase, {
-          phase: 'planning',
-          expectedRoute: state.planner,
-          reason: 'entered /plan mode',
-        });
-        agent.model.select(state.planner);
-        return;
-      }
-
-      if (active === false && state.phase === 'planning' && state.executor) {
-        const hasOpenTurn = ctx.agents.turnBoundaryOf?.(session)?.openTurnStartSeq !== null;
-        if (hasOpenTurn) {
+        if (active === true && state.phase === 'executing' && state.planner) {
+          const { route: targetPlanner } = await ensureTransitionRoute(agent, 'planner');
+          const latest = readState(session);
+          if (disposed || !latest.enabled || latest.phase !== 'executing') return;
+          const effectivePlanner = targetPlanner ?? latest.planner;
+          if (!effectivePlanner) return;
           resetTracker(session);
-          recordEvent(session, ORCHESTRATOR_EVENTS.handoff, {
-            from: 'planning',
-            to: 'executing',
-            reason: 'plan approved via exit_plan_mode',
+          recordEvent(session, ORCHESTRATOR_EVENTS.phase, {
+            phase: 'planning',
+            expectedRoute: effectivePlanner,
+            reason: 'entered /plan mode',
           });
-          agent.model.select(state.executor);
+          agent.model.select(effectivePlanner);
+          return;
         }
+
+        if (active === false && state.phase === 'planning' && state.executor) {
+          const hasOpenTurn = ctx.agents.turnBoundaryOf?.(session)?.openTurnStartSeq !== null;
+          if (hasOpenTurn) {
+            const { route: targetExecutor } = await ensureTransitionRoute(agent, 'executor');
+            const latest = readState(session);
+            if (disposed || !latest.enabled || latest.phase !== 'planning') return;
+            const effectiveExecutor = targetExecutor ?? latest.executor;
+            if (!effectiveExecutor) return;
+            resetTracker(session);
+            recordEvent(session, ORCHESTRATOR_EVENTS.handoff, {
+              from: 'planning',
+              to: 'executing',
+              reason: 'plan approved via exit_plan_mode',
+            });
+            agent.model.select(effectiveExecutor);
+          }
+        }
+      } catch {
+        // Best-effort plan-mode route sync; never reject an unhandled microtask.
       }
     });
   });
@@ -756,10 +952,11 @@ export async function apply(ctx) {
         const sub = (tokens[0] ?? 'status').toLowerCase();
         const domain = await ensureDefaultsDomain();
         const saved = readOrchestratorDefaults(domain);
+        const compactionDefaults = readCompactionDefaults(domain);
         const state = readState(agent.session);
 
         if (sub === 'status' || sub === 'help') {
-          return { kind: 'success', text: formatStatusReport(state, saved) };
+          return { kind: 'success', text: formatStatusReport(state, saved, compactionDefaults) };
         }
 
         if (sub === 'models') {
@@ -813,24 +1010,46 @@ export async function apply(ctx) {
           }
 
           const currentRoute = agent.model.current() ? normalizeRoute(agent.model.current()) : null;
-          let planner = state.planner ?? saved.planner ?? currentRoute;
-          let executor = state.executor ?? saved.executor ?? null;
+          let planner = null;
+          let executor = null;
           let defaultedExecutorFromCurrent = false;
-          if (!executor && executorSpec === undefined && currentRoute) {
-            executor = currentRoute;
-            defaultedExecutorFromCurrent = true;
-          }
+          const fallbackNotices = [];
+          const savedRepairs = {};
 
           try {
             if (plannerSpec !== undefined) {
               planner = await validateRoute(ctx.llm, parseRouteSpec(plannerSpec, fallbackProvider), signal);
-            } else if (planner) {
-              planner = await validateRoute(ctx.llm, planner, signal);
+            } else {
+              const resolved = await resolveImplicitRoute(ctx.llm, {
+                role: 'planner',
+                sessionRoute: state.planner,
+                savedRoute: saved.planner ?? null,
+                currentRoute,
+                signal,
+              });
+              if (resolved.savedRepair !== undefined) savedRepairs.planner = resolved.savedRepair;
+              if (resolved.notice) fallbackNotices.push(resolved.notice);
+              planner = resolved.route;
+              if (!planner && resolved.error) throw resolved.error;
             }
+
             if (executorSpec !== undefined) {
               executor = await validateRoute(ctx.llm, parseRouteSpec(executorSpec, fallbackProvider), signal);
-            } else if (executor) {
-              executor = await validateRoute(ctx.llm, executor, signal);
+            } else {
+              if (!state.executor && !saved.executor && currentRoute) {
+                defaultedExecutorFromCurrent = true;
+              }
+              const resolved = await resolveImplicitRoute(ctx.llm, {
+                role: 'executor',
+                sessionRoute: state.executor,
+                savedRoute: saved.executor ?? null,
+                currentRoute,
+                signal,
+              });
+              if (resolved.savedRepair !== undefined) savedRepairs.executor = resolved.savedRepair;
+              if (resolved.notice) fallbackNotices.push(resolved.notice);
+              executor = resolved.route;
+              if (!executor && resolved.error) throw resolved.error;
             }
           } catch (error) {
             return { kind: 'error', text: error instanceof Error ? error.message : String(error) };
@@ -854,10 +1073,12 @@ export async function apply(ctx) {
           const frictionThreshold = state.enabled
             ? state.frictionThreshold
             : (saved.frictionThreshold ?? state.frictionThreshold);
-          const { compactThresholdTokens, compactThresholdRatio } = resolveEffectiveCompactConfig(state, saved);
+          const { compactThresholdTokens, compactThresholdRatio } = resolveEffectiveCompactConfig(state, compactionDefaults);
 
           if (plannerSpec !== undefined || executorSpec !== undefined) {
             await writeOrchestratorDefaults(domain, { planner, executor });
+          } else if (Object.keys(savedRepairs).length > 0) {
+            await writeOrchestratorDefaults(domain, savedRepairs);
           }
 
           resetTracker(agent.session);
@@ -869,6 +1090,7 @@ export async function apply(ctx) {
             frictionThreshold,
             compactThresholdTokens,
             compactThresholdRatio,
+            compactOverridden: state.compactOverridden,
             expectedRoute: planner,
           });
           agent.model.select(planner);
@@ -886,6 +1108,7 @@ export async function apply(ctx) {
               `- Planner: ${formatRoute(planner)}`,
               `- Executor: ${formatRoute(executor)}`,
               `- Auto-review after edits: ${autoReview ? 'on' : 'off'} | Friction threshold: ${frictionThreshold} | Auto-compact: ${formatCompactThreshold(compactThresholdTokens, compactThresholdRatio)}`,
+              ...fallbackNotices,
               ...(identicalNote ? [identicalNote] : []),
             ].join('\n'),
           };
@@ -945,6 +1168,10 @@ export async function apply(ctx) {
             } catch (error) {
               return { kind: 'error', text: error instanceof Error ? error.message : String(error) };
             }
+            await writeCompactionDefaults(domain, {
+              compactThresholdTokens: parsed.tokens,
+              compactThresholdRatio: parsed.ratio,
+            });
             await writeOrchestratorDefaults(domain, {
               compactThresholdTokens: parsed.tokens,
               compactThresholdRatio: parsed.ratio,
@@ -953,21 +1180,24 @@ export async function apply(ctx) {
               recordEvent(agent.session, ORCHESTRATOR_EVENTS.config, {
                 compactThresholdTokens: parsed.tokens,
                 compactThresholdRatio: parsed.ratio,
+                compactOverridden: true,
               });
             }
             const display = formatCompactThreshold(parsed.tokens, parsed.ratio);
             return {
               kind: 'success',
               text: parsed.tokens === null && parsed.ratio === null
-                ? 'Orchestrator auto-compact override disabled (using native model window threshold).'
-                : parsed.ratio !== null
-                  ? `Orchestrator auto-compact threshold set to ${display} of active model context window.`
-                  : `Orchestrator auto-compact threshold set to ${display} (${parsed.tokens} tokens).`,
+                ? 'Auto-compact soft threshold disabled (using native model window threshold).'
+                : parsed.ratio !== null && parsed.tokens !== null
+                  ? `Auto-compact threshold set to dual constraint ${display} (whichever triggers first).`
+                  : parsed.ratio !== null
+                    ? `Auto-compact threshold set to ${display} of active model context window.`
+                    : `Auto-compact threshold set to ${display} (${parsed.tokens} tokens).`,
             };
           }
           return {
             kind: 'error',
-            text: 'Usage: /orchestrator config auto-review on|off | friction <1-10> | compact <tokens|percent%|off>',
+            text: 'Usage: /orchestrator config auto-review on|off | friction <1-10> | compact <tokens|percent%|percent%+tokens|off>',
           };
         }
 
@@ -979,9 +1209,13 @@ export async function apply(ctx) {
           if (!state.enabled) {
             return { kind: 'error', text: 'Orchestrator is off. Run /orchestrator on first.' };
           }
-          const targetRoute = targetPhase === 'executing' ? state.executor : state.planner;
-          if (!targetRoute) {
+          const role = targetPhase === 'executing' ? 'executor' : 'planner';
+          if (!state[role]) {
             return { kind: 'error', text: `Cannot switch to ${targetPhase}: route is not configured.` };
+          }
+          const { route: targetRoute, notice: fallbackNotice } = await ensureTransitionRoute(agent, role, signal);
+          if (!targetRoute) {
+            return { kind: 'error', text: `Cannot switch to ${targetPhase}: no available model route.` };
           }
           resetTracker(agent.session);
           recordEvent(agent.session, ORCHESTRATOR_EVENTS.phase, {
@@ -992,7 +1226,10 @@ export async function apply(ctx) {
           agent.model.select(targetRoute);
           return {
             kind: 'success',
-            text: `Switched Orchestrator phase to ${targetPhase} (${formatRoute(targetRoute)}).`,
+            text: [
+              `Switched Orchestrator phase to ${targetPhase} (${formatRoute(targetRoute)}).`,
+              ...(fallbackNotice ? [fallbackNotice] : []),
+            ].join('\n'),
           };
         }
 

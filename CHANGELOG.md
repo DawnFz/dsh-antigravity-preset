@@ -2,6 +2,37 @@
 
 All notable changes to `dsh-antigravity-preset` are documented in this file.
 
+## [0.8.10] - 2026-12-29
+
+### Added
+- **压缩后原文回查体系（`cordis.patch.yml` / `tools.js` / `compaction.js` / `prompt-text.js` / `sections.js`）**：
+  - 原生接入 DSH 会话查询套件 `@deepseek-ai/dsh-tool-session-query`（`session_search`、`session_event_search`、`session_event_read` 等 5 个工具），支持跨会话搜索与按事件序号精读上下文。
+  - 新增并行安全只读工具 `search_transcript`（直扫当前会话原始事件日志，含被压缩折叠的历史事件与完整未截断的 `tool/result` 正文，支持字面/正则匹配、事件类型与序号范围过滤，自动排除当前进行中的未闭合步骤），并同步加入只读审批白名单与参数归一化。
+  - 9 段式压缩摘要末尾确定性附加 2 行幂等原文回查尾注，配合 `<conversation_transcript>` 规范提示模型按需反查被压缩的历史细节。
+- **插件详情页可视化设置面板与鉴权默认配置接口（`index.js` / `client.js` / `package.json`）**：
+  - 在鉴权 RPC 通道挂载 `/api/dsh-antigravity/defaults`（`GET` / `POST` / `PATCH` / `DELETE`），支持读取、校验更新、探测失效模型及一键恢复出厂默认。
+  - 在 DSH「插件 → Antigravity 模式 → 设置」页挂载 3 分组共 8 项可视化配置（全预设自动软压缩阈值与实时窗口触发预览、Orchestrator 默认 Planner/Executor 路由与失效警示清理、改后自动审查、连续失败回退阈值、Swarm 默认 Worktree 隔离、最大 Worker 并发上限、审批策略），支持实时保存、一键恢复默认与底部配套主题提示。
+- **全预设双约束智能软自动压缩（`compaction.js` / `projections.js` / `llm-routes.js` / `orchestrator.js`）**：
+  - 将软自动压缩从仅限 Orchestrator 扩展至整个 Antigravity 模式预设，默认采用双约束 `min(60% 窗口, 375k)`（同时覆盖普通单模型会话、Orchestrator 以及 Swarm Worker / 子智能体），兼容旧版持久化配置并支持 `/orchestrator config compact <60%+375k|300k|60%|off>`。
+  - 对齐 DSH `0.4.x` 原生 `90%` / `32k` 参数，按软阈值等比缩减摘要引用预算（`quoteTokens`），并在软阈值瞬时未收敛且仍远低于原生硬上限时静默延后，避免消耗原生失败熔断计数。
+
+### Changed
+- **提示词精简、真实模型身份注入与 DSH 原生直链文件引用（`prompt-text.js` / `orchestrator.js`）**：
+  - `harness:identity` 启用模板插值，诚实声明 DeepSeek Harness（Antigravity 模式）并动态注入当前 `{{model}}`；Orchestrator 尾部 `<orchestrator_state>` 同步透出实时激活模型 `active_model`。
+  - 文件引用规范改为 DSH 原生可点击路径格式（工作区相对路径、`C:/...` 正斜杠路径、`#L10-L20` 与空格 `%20` 编码），明确禁止 `file://` 前缀导致链接无法打开。
+  - 统一代码阅读与并行批处理提示词，消除过时行数上限与标签冲突；移除无客户端展示宿主的 `update_focus` 工具及 `focus.js`。
+- **Orchestrator 失效模型三级渐进回退（`orchestrator.js`）**：命令行显式输入不存在的模型仍直接报错；隐式读取持久化或会话内旧路由时按「降级无效推理强度 → 有效默认路由 → 当前会话模型」三级自动回退，自动清理已删除的失效默认配置并输出明确警告，同时覆盖手动切阶段、交接、退回、自动复核与 `/plan` 联动路径。
+- **Dock「停用」按钮与命令分级反馈条（`client.js`）**：
+  - `OrchestratorDock` 与 `SwarmDock` 右侧由容易混淆的纯 `×` 升级为线性电源 SVG +「停用 / Off」按钮（悬停浅红提示，运行期间保持可见并禁用防误触）。
+  - 命令反馈升级为分级展示：常规操作轻提示 4 秒后自动收起（悬停暂停、点击原地钉住不重渲染），警告采用常驻琥珀条，状态查询与报错采用常驻详情框。
+- **全新靛蓝紫矢量图标与 6 张真实 DSH 实机特点图（`icon.svg` / `package.json` / `assets/` / `screenshots.json` / `README*.md`）**：
+  - 补齐 `package.json` 顶层 `"icon": "./icon.svg"` 与 `"dsh.manifestVersion": 1`，修复 DSH `0.4.x` 插件顶栏与侧栏不显示自定义图标的问题，并换装与 `dsh-antigravity-theme` 呼应的靛蓝紫姐妹图标。
+  - 将演示画廊由 4 张手绘示意图升级为 6 张真实 DSH 实机浅色模式截图（新增步骤卡与原文回查、9 段式压缩摘要两张实机图），并在 README 与设置页底部补充零绑定的 `dsh-antigravity-theme` 配套推荐。
+
+### Fixed
+- **修复 Host 初始化异步竞态（`index.js`）**：修复 `index.js` 在 Cordis 异步 `ctx.inject` 下过早结束初始化导致会话投影注册与默认存储域未就绪的问题。
+- **单元测试扩展至 76 项**：`host-contract.test.mjs`（4 项）、`tools.test.mjs`（26 项）、`orchestrator.test.mjs`（21 项）、`swarm.test.mjs`（25 项），在 DSH `0.4.0-rc.1` 上全部通过。
+
 ## [0.8.9] - 2026-12-27
 
 ### Changed & Fixed

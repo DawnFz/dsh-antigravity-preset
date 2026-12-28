@@ -6,6 +6,8 @@
 
 import { resolveHostModule } from './adapters.js';
 import {
+  DEFAULT_COMPACT_RATIO,
+  DEFAULT_COMPACT_TOKENS,
   MAX_ORCHESTRATOR_COMPACT_RATIO,
   MAX_ORCHESTRATOR_COMPACT_TOKENS,
   MIN_ORCHESTRATOR_COMPACT_RATIO,
@@ -15,6 +17,7 @@ import {
 
 export const STORAGE_DOMAIN_NAME = 'antigravity_orchestration';
 export const DEFAULTS_TABLE = 'defaults';
+export const COMPACTION_DEFAULTS_KEY = 'compaction';
 export const ORCHESTRATOR_DEFAULTS_KEY = 'orchestrator';
 export const SWARM_DEFAULTS_KEY = 'swarm';
 
@@ -108,6 +111,75 @@ export async function acquireDefaultsDomain(ctx, zod) {
   } finally {
     if (pendingOpens.get(storageDomain) === openPromise) {
       pendingOpens.delete(storageDomain);
+    }
+  }
+}
+
+/**
+ * Synchronously read preset-wide compaction defaults from the opened storage domain,
+ * migrating seamlessly from legacy Orchestrator defaults and falling back to factory
+ * dual-constraint defaults (`min(60%, 375k)`).
+ * @param domain - open storage domain or `null`.
+ * @returns `{ compactThresholdTokens, compactThresholdRatio }`.
+ */
+export function readCompactionDefaults(domain) {
+  if (domain) {
+    const record = domain.table(DEFAULTS_TABLE).get(COMPACTION_DEFAULTS_KEY);
+    if (record && (record.compactThresholdTokens !== undefined || record.compactThresholdRatio !== undefined)) {
+      return {
+        compactThresholdTokens: record.compactThresholdTokens ?? null,
+        compactThresholdRatio: record.compactThresholdRatio ?? null,
+      };
+    }
+    const legacy = domain.table(DEFAULTS_TABLE).get(ORCHESTRATOR_DEFAULTS_KEY);
+    if (legacy && (legacy.compactThresholdTokens !== undefined || legacy.compactThresholdRatio !== undefined)) {
+      return {
+        compactThresholdTokens: legacy.compactThresholdTokens ?? null,
+        compactThresholdRatio: legacy.compactThresholdRatio ?? null,
+      };
+    }
+  }
+  return {
+    compactThresholdTokens: DEFAULT_COMPACT_TOKENS,
+    compactThresholdRatio: DEFAULT_COMPACT_RATIO,
+  };
+}
+
+/**
+ * Persist preset-wide compaction defaults into the `compaction` record.
+ * Supports dual-constraint (`ratio` + `tokens`), single-constraint, or native (`null` + `null`).
+ * @param domain - open storage domain or `null`.
+ * @param patch - `{ compactThresholdTokens?, compactThresholdRatio? }`.
+ * @returns updated `{ compactThresholdTokens, compactThresholdRatio }`.
+ */
+export async function writeCompactionDefaults(domain, patch) {
+  const current = readCompactionDefaults(domain);
+  const next = {
+    compactThresholdTokens: patch.compactThresholdTokens !== undefined
+      ? patch.compactThresholdTokens
+      : current.compactThresholdTokens,
+    compactThresholdRatio: patch.compactThresholdRatio !== undefined
+      ? patch.compactThresholdRatio
+      : current.compactThresholdRatio,
+  };
+  if (domain) {
+    await domain.table(DEFAULTS_TABLE).put(COMPACTION_DEFAULTS_KEY, next);
+  }
+  return next;
+}
+
+/**
+ * Reset all Antigravity defaults (`compaction`, `orchestrator`, `swarm`) to factory state.
+ * @param domain - open storage domain or `null`.
+ */
+export async function resetAllDefaults(domain) {
+  if (!domain) return;
+  const table = domain.table(DEFAULTS_TABLE);
+  for (const key of [COMPACTION_DEFAULTS_KEY, ORCHESTRATOR_DEFAULTS_KEY, SWARM_DEFAULTS_KEY]) {
+    if (typeof table.delete === 'function') {
+      await table.delete(key);
+    } else {
+      await table.put(key, {});
     }
   }
 }

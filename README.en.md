@@ -7,19 +7,19 @@
     <td width="50%" align="center" valign="top">
       <img src="https://raw.githubusercontent.com/DawnFz/dsh-antigravity-preset/main/assets/screenshot-1-orchestrator.png" alt="Dual-model Orchestrator cascading model and reasoning-effort picker" width="100%" />
       <br />
-      <sub><b>Dual-Model Orchestrator</b> · Cascading Model &amp; Effort Picker</sub>
+      <sub><b>Dual-Model Orchestrator</b> · Cascading Picker &amp; Power-Off Control</sub>
     </td>
     <td width="50%" align="center" valign="top">
       <img src="https://raw.githubusercontent.com/DawnFz/dsh-antigravity-preset/main/assets/screenshot-2-swarm-graph.png" alt="Swarm Graph default radial focus view and four-layout switcher" width="100%" />
       <br />
-      <sub><b>Swarm Graph</b> · Radial Focus Default &amp; 4 Layout Modes</sub>
+      <sub><b>Swarm Graph</b> · Radial Focus, Dual-Ring Folding &amp; 4 Layouts</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center" valign="top">
       <img src="https://raw.githubusercontent.com/DawnFz/dsh-antigravity-preset/main/assets/screenshot-3-swarm-board.png" alt="Swarm Message Board newest-first default and sort toggle" width="100%" />
       <br />
-      <sub><b>Swarm Message Board</b> · Newest-First Default &amp; Sort Toggle</sub>
+      <sub><b>Swarm Message Board</b> · Newest-First Default &amp; Role Cards</sub>
     </td>
     <td width="50%" align="center" valign="top">
       <img src="https://raw.githubusercontent.com/DawnFz/dsh-antigravity-preset/main/assets/screenshot-4-swarm-members.png" alt="Swarm Members roster and independent Antigravity slash menu section" width="100%" />
@@ -27,22 +27,36 @@
       <sub><b>Members Roster &amp; / Menu</b> · Dedicated Antigravity Section</sub>
     </td>
   </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="https://raw.githubusercontent.com/DawnFz/dsh-antigravity-preset/main/assets/screenshot-5-steps-recall.png" alt="update_steps checklist card, post-compaction search_transcript recall, and direct file links" width="100%" />
+      <br />
+      <sub><b>Steps Card &amp; Transcript Recall</b> · Compact Toggle &amp; Direct Links</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="https://raw.githubusercontent.com/DawnFz/dsh-antigravity-preset/main/assets/screenshot-6-compaction.png" alt="9-section Antigravity compaction summary and post-compaction transcript recall footer" width="100%" />
+      <br />
+      <sub><b>9-Section Compaction</b> · Continuation Summary &amp; Recall Footer</sub>
+    </td>
+  </tr>
 </table>
 
-**Google Antigravity Agent Mode Plugin** for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) (`v0.8.9`, requires DSH `^0.4.0-rc.1`).
+**Google Antigravity Agent Mode Plugin** for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) (`v0.8.10`, requires DSH `^0.4.0-rc.1`).
 
-Integrates Antigravity's native behavioral directives, low-level file/shell/checklist tools, and 9-section continuation compaction into DSH, alongside opt-in **dual-model Orchestrator** (`Planner <-> Executor <-> Reviewer`) and **native no-sidecar Swarm** multi-agent coordination — while fully honoring DSH sandboxing, approvals, job lifecycles, and V4 JSONL session persistence.
+> **Recommended Companion**: Pair with **[Antigravity Theme (`dsh-antigravity-theme`)](https://github.com/DawnFz/dsh-antigravity-theme)** (zero hard dependency — install or uninstall independently) for an experience closer to native Antigravity.
+
+Integrates Antigravity's native behavioral directives, low-level file/shell/checklist/transcript-recall tools, and preset-wide 9-section continuation compaction into DSH, alongside opt-in **dual-model Orchestrator** (`Planner <-> Executor <-> Reviewer`) and **native no-sidecar Swarm** multi-agent coordination — while fully honoring DSH sandboxing, approvals, job lifecycles, and V4 JSONL session persistence.
 
 ---
 
 ## Highlights
 
-- **Antigravity Directives & Core Toolset**: Economical code reading, single-turn parallel calls, restrained planning, and strict final-answer accuracy backed by `read_file`, `write_file`, `edit_file`, `run_command`, `update_steps`, and `update_focus`.
-- **Dual-Model Orchestrator (`/orchestrator`)**: Enforces read-only planning & post-mutation review on the Planner model across both the root session and delegated subagents (blocking file writes, side-effect tools, and heuristic mutating shell commands), while delegating edits to the Executor model (`fast_track: true` skips post-edit auto-review). Uses a static system prefix + append-only `<orchestrator_state>` runtime context for KV-cache stability, automatic friction hand-back (`HOT_FILE_EDIT_THRESHOLD = 4` combined with ongoing failures), configurable `300k` soft auto-compaction with verbatim `activePlan` recovery, and persisted route defaults.
+- **Antigravity Directives, Core Toolset & Transcript Recall**: Economical code reading, parallel batching, disciplined planning, and strict final-answer accuracy backed by `read_file`, `write_file`, `edit_file`, `run_command`, `update_steps`, `search_transcript`, plus native `@deepseek-ai/dsh-tool-session-query` (`session_*`) tools for post-compaction recall.
+- **Dual-Model Orchestrator (`/orchestrator`)**: Enforces read-only planning & post-mutation review on the Planner model across both the root session and delegated subagents, while delegating edits to the Executor model (`fast_track: true` skips post-edit auto-review). Uses a static system prefix + append-only `<orchestrator_state>` runtime context (including live `active_model`) for KV-cache stability, 3-level graceful fallback & auto-cleanup for deleted saved models, automatic friction hand-back, verbatim `activePlan` recovery after compaction, and persisted route defaults.
 - **Native No-Sidecar Swarm (`/swarm`)**: Coordinates multiple worker subagents directly over DSH's built-in `ctx.subagents` and session projections with a static role-neutral system section to prevent cross-agent prefix-cache thrashing. Supports one-shot `/swarm <task>` kickoff, scoped `worker` / read-only `verifier` / read-only `monitor` roles, exclusive board channel enforcement, cold-restored worker model switching, `@mention` / `@all` / `@coordinator` board wakeups, non-destructive `.agents/worktrees/<worker>` isolation with `land` merging, HTTP 429/quota `paused` state tracking, and configurable approval policies.
-- **Dedicated `/` Menu Category & Native UI**: Isolates `Orchestrator` and `Swarm` under an independent `Antigravity` section in the `/` slash menu (with custom icons, capitalized labels, and bilingual descriptions), dock status bars above the composer (keeping action buttons visible yet disabled while a turn is running), and a right-sidebar `Swarm` panel featuring collapsible asymmetric board cards, reverse-chronological flat member rows, and an interactive pan/zoom graph with uniform flowing-dot channels and breathing status dots.
-- **Zero Overhead When Off**: When neither `/orchestrator on` nor `/swarm on` is active, zero extra tools, zero prompt tokens, and zero lifecycle overhead are added.
-- **9-Section Compaction & Workflow Skill**: Custom `compaction-antigravity` engine (`Files Already Read` + `Code Map` preservation + Orchestrator soft-threshold trigger) and the DSH-adapted `workflow-orchestration` skill.
+- **Dedicated `/` Menu, Tiered Feedback & Visual Settings Panel**: Isolates `Orchestrator` and `Swarm` under an independent `Antigravity` section in the `/` slash menu; dock bars feature a linear power-SVG `Off` button (kept visible yet disabled while running) and tiered feedback (4s auto-dismiss toast with hover pause & click-to-pin, persistent amber notices, persistent query/error blocks); the DSH **Plugins → Antigravity Mode → Settings** panel exposes all 8 persisted defaults with live save and one-click Reset.
+- **Zero Overhead When Off**: When neither `/orchestrator on` nor `/swarm on` is active, zero extra orchestration/swarm tools, prompt tokens, or lifecycle overhead are added.
+- **Preset-Wide Smart Dual-Constraint Compaction & Workflow Skill**: Custom `compaction-antigravity` engine applies `min(60% window, 375k)` soft auto-compaction across single-model sessions, Orchestrator, and Swarm workers/subagents, appends a 2-line idempotent recall footer for verbatim lookup, and bundles the DSH-adapted `workflow-orchestration` skill.
 
 ---
 
@@ -53,7 +67,7 @@ flowchart LR
   subgraph Host["DSH Host Plane (Persistence & HTTP Routes)"]
     Idx["index.js<br/>SessionProjections & StorageDomain"]
     Bus["projections.js<br/>Projection Folds & Command Bus"]
-    Routes["POST /api/dsh-antigravity/commands<br/>POST /api/dsh-antigravity/command"]
+    Routes["POST /api/dsh-antigravity/commands · /command<br/>POST /api/dsh-antigravity/models · /defaults"]
   end
 
   subgraph Preset["Antigravity Preset Isolated Scope (cordis.patch.yml)"]
@@ -93,7 +107,7 @@ flowchart LR
 | `edit_file` | Core (`tools.js`) | Literal replacement with total count reporting: `Target` must be unique by default, while `AllowMultiple: true` replaces every occurrence. `Edits: [{ Target, Replacement }]` applies non-overlapping edits to one file against the pre-call snapshot; if any edit fails, none are applied and every failing edit is reported (an empty `Replacement` deletes text) |
 | `run_command` | Core (`tools.js`) | Fresh shell per invocation (PowerShell backend on Windows), requiring `Command` (optional `Summary`, `WaitMs` default `10000`, `IsDaemon`, `NotificationTimeoutSeconds`) and detaching to DSH background jobs |
 | `update_steps` | Core (`tools.js`) | Submits up to 12 imperative steps as `Steps: [{ Title, Status }]` with 5 states, rendered as a persistent checklist card |
-| `update_focus` | Focus (`focus.js`) | Submits a concise live phase status line via `Focus`, backed by V4 ignorable session records |
+| `search_transcript` | Core (`tools.js`) | Scans the full raw event log of the current session (including compacted events and full untruncated `tool/result` bodies) with literal or regex matching and returns `seq` snippets for `session_event_read` |
 | `orchestrator_handoff_to_executor` | Orchestrator | Transfers a verified plan, `replan_triggers`, or `fast_track` from Planner to Executor |
 | `orchestrator_request_replan` | Orchestrator | Hands control back from Executor to Planner with diagnostic `reason` |
 | `swarm` | Swarm | Spawns workers (`add`, `n`, `tasks`, `role`), lists routes/status, switches models (including waiting/paused cold restores), `land`s branches, and safely `kill`s finished workers |
@@ -106,7 +120,7 @@ All six core tools use PascalCase for input parameters, including nested fields 
 - **Case-insensitive fallback**: canonical fields accept any casing, such as `path`, `linecount`, `allowmultiple`, or nested `target` inside `Edits`.
 - **Semantic aliases**: `read_file` accepts `Count` / `Limit` → `LineCount`; `run_command` accepts `CommandLine` → `Command`, `ToolSummary` / `description` → `Summary` (display-only summary), and `WaitMsBeforeAsync` → `WaitMs`. Aliases are case-insensitive too.
 - **Conflicts and unknown fields**: different values for the same canonical field are rejected as a conflict, while identical duplicates are accepted once. Unlisted fields are not guessed and remain rejected as unknown; for example `timeoutMs` (a total timeout, distinct from the initial wait `WaitMs`), `workdir`, legacy `EndLine`, `justification`, `LineRange`, and `BypassSandbox` are not accepted.
-- **Stable outputs**: `update_steps` still returns lowercase `{ steps: [{ title, status }] }` and `update_focus` still returns `{ focus }`. Client tool rows and the read-only command guards in Orchestrator / Swarm recognize both canonical and legacy spellings.
+- **Stable outputs**: `update_steps` still returns lowercase `{ steps: [{ title, status }] }`. Client tool rows and the read-only command guards in Orchestrator / Swarm recognize both canonical and legacy spellings.
 
 ### Independent `/` Slash Category
 
@@ -132,7 +146,7 @@ Enable via `/orchestrator on [<planner>] <executor>` (on a fresh setup with no s
 | `/orchestrator set planner\|executor <route>` | `/orchestrator set planner deepseek-official/deepseek-reasoner` | Update and persist default Planner or Executor route into `storageDomain` (hot-switches immediately if currently in that role) |
 | `/orchestrator config auto-review on\|off` | `/orchestrator config auto-review off` | Toggle automatic read-only `reviewing` pass after Executor modifies files (persisted, default `on`) |
 | `/orchestrator config friction <1-10>` | `/orchestrator config friction 3` | Configure consecutive tool-failure threshold that triggers automatic hand-back to Planner (persisted, default `2`) |
-| `/orchestrator config compact <tokens\|percent%\|off>` | `/orchestrator config compact 300k`<br>`/orchestrator config compact 60%`<br>`/orchestrator config compact off` | Set Orchestrator soft auto-compaction threshold (`64k`–`2000k` tokens, default `300k`; or `10%`–`95%` window ratio scaling dynamically per model) or `off` to follow the native 80% window; keeps active plans intact via verbatim `<active_plan>` recovery |
+| `/orchestrator config compact <tokens\|percent%\|percent%+tokens\|off>` | `/orchestrator config compact 60%+375k`<br>`/orchestrator config compact 300k`<br>`/orchestrator config compact 60%`<br>`/orchestrator config compact off` | Configure preset-wide soft auto-compaction (default dual constraint `min(60%, 375k)`, single token `64k`–`2000k`, single ratio `10%`–`95%`, or `off` for native 90%) across single-model, Orchestrator, and Swarm worker / subagent sessions |
 | `/orchestrator phase planning\|executing` | `/orchestrator phase executing` | Manually switch the active phase and select its matching Planner/Executor model route |
 
 ---
@@ -178,14 +192,14 @@ Right-sidebar **`Swarm`** panel features:
 
 ## Testing
 
-All **72 automated unit tests** live in the GitHub source repository (omitted from the slim npm runtime tarball) and run against the bundled DSH Node/Electron host modules (`host-contract.test.mjs`: 4, `tools.test.mjs`: 24, `orchestrator.test.mjs`: 19, `swarm.test.mjs`: 25):
+All **76 automated unit tests** live in the GitHub source repository (omitted from the slim npm runtime tarball) and run against the bundled DSH Node/Electron host modules (`host-contract.test.mjs`: 4, `tools.test.mjs`: 26, `orchestrator.test.mjs`: 21, `swarm.test.mjs`: 25):
 
 ```powershell
 # 1. Syntax & manifest check
 Get-ChildItem *.js | ForEach-Object { node --check $_.FullName }
 node -e "JSON.parse(require('fs').readFileSync('package.json', 'utf8'))"
 
-# 2. Run all 72 tests on Windows using DSH's Electron Node runtime (pipe to Out-String)
+# 2. Run all 76 tests on Windows using DSH's Electron Node runtime (pipe to Out-String)
 $env:ELECTRON_RUN_AS_NODE = "1"
 $env:DSH_INSTALL_DIR = "<DSH_INSTALL_ROOT>\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh"
 $env:AG_PRESET_TEST_DIR = (Get-Location).Path

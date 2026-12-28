@@ -68,8 +68,12 @@ test('1. core host module exports relied upon by dsh-antigravity-preset', () => 
 
   const sessionStore = host('@deepseek-ai/dsh-session-store');
   assert.equal(typeof sessionStore.Session, 'function');
+  assert.equal(typeof sessionStore.Session.prototype.readEvents, 'function');
   assert.equal(typeof sessionStore.SessionStore, 'function');
   assert.equal(typeof sessionStore.appendPluginRecord, 'function');
+
+  const sessionQueryTool = host('@deepseek-ai/dsh-tool-session-query');
+  assert.ok(sessionQueryTool && typeof (sessionQueryTool.apply ?? sessionQueryTool.default) === 'function');
 
   const sessionDataPersisted = host('@deepseek-ai/dsh-session-data-persisted');
   assert.ok(sessionDataPersisted && typeof (sessionDataPersisted.default ?? sessionDataPersisted) === 'function');
@@ -117,6 +121,14 @@ test('2. compaction and subagent runtime prototype contracts', () => {
 test('3. cordis.patch.yml enabled host packages resolve and package.json engines.dsh matches host', async () => {
   const pkg = JSON.parse(await readFile(join(packageDir, 'package.json'), 'utf8'));
   const dshPkg = JSON.parse(await readFile(join(dshInstallDir, 'package.json'), 'utf8'));
+  assert.equal(pkg.icon, './icon.svg', 'package.json must declare top-level icon for DSH 0.4.x bundle hero/sidebar');
+  assert.equal(pkg.dsh?.manifestVersion, 1, 'package.json must declare dsh.manifestVersion = 1');
+  assert.ok(pkg.dsh?.client?.inject?.includes('@deepseek-ai/dsh-client-ui-plugin-manager'), 'client inject must include dsh-client-ui-plugin-manager for plugins.bundle.config');
+  assert.equal(pkg.exports?.['./focus'], undefined, 'Removed focus.js must not remain in exports');
+  assert.equal(pkg.files?.includes('focus.js'), false, 'Removed focus.js must not remain in files');
+  const iconSvg = await readFile(join(packageDir, 'icon.svg'), 'utf8');
+  assert.match(iconSvg, /viewBox="0 0 36 36"/, 'icon.svg must match 36x36 sister icon geometry');
+  assert.match(iconSvg, /#4f46e5/i, 'icon.svg must use Indigo-Violet Scheme 1 palette');
   assert.ok(pkg.engines?.dsh, 'package.json must declare engines.dsh');
   assert.equal(
     semver.satisfies(dshPkg.version, pkg.engines.dsh, { includePrerelease: true }),
@@ -163,9 +175,14 @@ test('3. cordis.patch.yml enabled host packages resolve and package.json engines
     false,
     'Removed DSH 0.3 workflow-ptc / tool-workflow entries must not exist in cordis.patch.yml',
   );
-  for (const requiredId of ['tool-subagent-control', 'tool-subagent', 'tool-subagent-fork']) {
+  for (const requiredId of ['tool-subagent-control', 'tool-subagent', 'tool-subagent-fork', 'tool-session-query']) {
     assert.ok(activeRows.some((r) => r.id === requiredId), `Enabled cordis.patch.yml row "${requiredId}" must exist`);
   }
+  assert.equal(
+    presetRow.config?.plugins?.some((r) => r.id === 'tool-focus' || r.name === 'dsh-antigravity-preset/focus'),
+    false,
+    'Removed tool-focus entry must not exist in cordis.patch.yml',
+  );
 
   for (const row of activeRows) {
     if (typeof row.name !== 'string') continue;
@@ -200,6 +217,7 @@ test('4. lifecycle hook names and client UI slot/service contracts exist in DSH 
     'dsh-client-ui-tool',
     'dsh-client-ui-sidebar-right',
     'dsh-client-ui-input-trigger',
+    'dsh-client-ui-plugin-manager',
   ];
   const combinedClientUi = (await Promise.all(
     clientUiDirs.map((dir) => readJsTreeText(join(dshScopeDir, dir, 'lib'))),
@@ -212,6 +230,7 @@ test('4. lifecycle hook names and client UI slot/service contracts exist in DSH 
     'tool.call.toolview',
     'sidebar.right.pane.tab',
     'sidebar.right.pane.tab.title',
+    'plugins.bundle.config',
     'sidebarRight',
     'sidebarRightTabs',
     'inputTriggers',

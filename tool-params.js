@@ -56,9 +56,16 @@ const TOOL_SPECS = {
     aliases: {},
     nested: { Steps: { items: STEP_FIELDS } },
   },
-  update_focus: {
-    fields: ['Focus'],
-    aliases: {},
+  search_transcript: {
+    fields: ['query', 'is_regex', 'case_sensitive', 'event_types', 'seq_from', 'seq_to', 'limit'],
+    aliases: {
+      isregex: 'is_regex',
+      regex: 'is_regex',
+      casesensitive: 'case_sensitive',
+      eventtypes: 'event_types',
+      seqfrom: 'seq_from',
+      seqto: 'seq_to',
+    },
   },
 };
 

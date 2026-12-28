@@ -20,8 +20,13 @@ export const READ_ONLY_TOOLS = new Set([
   'list_agents',
   'swarm',
   'swarm_post',
-  'update_focus',
   'update_steps',
+  'search_transcript',
+  'session_search',
+  'session_event_search',
+  'session_trace',
+  'session_event_trace',
+  'session_event_read',
 ]);
 
 /**

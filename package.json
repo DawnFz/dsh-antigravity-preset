@@ -1,7 +1,8 @@
 {
   "name": "dsh-antigravity-preset",
-  "version": "0.8.9",
+  "version": "0.8.10",
   "description": "Google Antigravity 行为规范与工具集，支持双模型 Orchestrator、原生 Swarm 协作与 9 段式压缩。",
+  "icon": "./icon.svg",
   "keywords": [
     "dsh",
     "dsh-plugin",
@@ -32,7 +33,6 @@
     "./icon": "./icon.svg",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json",
-    "./focus": "./focus.js",
     "./orchestrator": "./orchestrator.js",
     "./swarm": "./swarm.js",
     "./swarm-worktree": "./swarm-worktree.js",
@@ -48,7 +48,6 @@
     "prompt-text.js",
     "sections.js",
     "compaction.js",
-    "focus.js",
     "orchestrator.js",
     "swarm.js",
     "swarm-worktree.js",
@@ -69,13 +68,20 @@
     "access": "public"
   },
   "dsh": {
+    "manifestVersion": 1,
     "bundle": {
       "patch": "./cordis.patch.yml"
     },
     "client": {
       "platform": "web",
       "immediately": true,
-      "inject": ["@deepseek-ai/dsh-client-ui-conversation", "@deepseek-ai/dsh-client-ui-chat", "@deepseek-ai/dsh-client-ui-tool", "@deepseek-ai/dsh-client-locale"]
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-chat",
+        "@deepseek-ai/dsh-client-ui-tool",
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
+        "@deepseek-ai/dsh-client-locale"
+      ]
     }
   }
 }

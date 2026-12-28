@@ -32,13 +32,18 @@ const v4Format = host('@deepseek-ai/dsh-session-format-v3-to-v4');
 
 const adaptersMod = await import(pathToFileURL(join(packageDir, 'adapters.js')).href);
 const compactionMod = await import(pathToFileURL(join(packageDir, 'compaction.js')).href);
-const focusMod = await import(pathToFileURL(join(packageDir, 'focus.js')).href);
 const projectionsMod = await import(pathToFileURL(join(packageDir, 'projections.js')).href);
 const routesMod = await import(pathToFileURL(join(packageDir, 'llm-routes.js')).href);
 const orchestratorMod = await import(pathToFileURL(join(packageDir, 'orchestrator.js')).href);
 const hostIndexMod = await import(pathToFileURL(join(packageDir, 'index.js')).href);
 
-const { createAntigravityCompactionEngineClass } = compactionMod;
+const {
+  TRANSCRIPT_RECALL_FOOTER,
+  appendRecallFooter,
+  createAntigravityCompactionEngineClass,
+  extractSummaryBlocks,
+  resolveSoftCompactThreshold,
+} = compactionMod;
 
 const { resolveHostModule } = adaptersMod;
 
@@ -54,8 +59,11 @@ const {
   formatAvailableRoutes,
   listAvailableRoutes,
   parseRouteSpec,
+  readCompactionDefaults,
   readOrchestratorDefaults,
   validateRoute,
+  writeCompactionDefaults,
+  writeOrchestratorDefaults,
 } = routesMod;
 
 const tempRoot = await mkdtemp(join(tmpdir(), 'ag-orch-test-'));
@@ -600,6 +608,14 @@ test('4. /orchestrator commands and persistent defaults via storageDomain', asyn
     const state3 = h3.readState(sess3);
     assert.equal(state3.compactThresholdTokens, null);
     assert.equal(state3.compactThresholdRatio, 0.5);
+
+    // Dual-constraint syntax: 60%+375k stores both ratio and tokens
+    const dualRes = await h3.runCommand(agent3, '/orchestrator config compact 60%+375k');
+    assert.equal(dualRes.result.kind, 'success');
+    assert.match(dualRes.result.text, /min\(60%, 375k\)/);
+    const dualSaved = readCompactionDefaults(h3.app.storageDomain.get(STORAGE_DOMAIN_NAME));
+    assert.deepEqual(dualSaved, { compactThresholdTokens: 375000, compactThresholdRatio: 0.6 });
+    assert.match((await h3.runCommand(agent3, '/orchestrator status')).result.text, /Auto-compact: min\(60%, 375k\)/);
   } finally {
     await h3.cleanup();
   }
@@ -620,11 +636,11 @@ test('5 & 6. read-only hard guard in planning/reviewing and handoff to executor'
       toolSet.dispose();
     }
 
-    // Prompt section stays static while runtime context carries phase state
+    // Prompt section stays static while runtime context carries phase state and live active_model
     const { rendered: planningPrompt, context: planningContext } = await h.renderPromptSections(agent);
     assert.match(planningPrompt, /<orchestrator_mode>/);
     assert.doesNotMatch(planningPrompt, /phase="/);
-    assert.match(planningContext, /<orchestrator_state phase="planning"/);
+    assert.match(planningContext, /<orchestrator_state phase="planning" active_model="workbuddy\/gemini-4-carbon@high"/);
 
     // Read-only guard blocks write/edit during planning, allows read/run_command
     assert.equal((await h.dispatchPreExecute({ name: 'write_file', arguments: { Path: 'a.js' }, agent })).kind, 'deny');
@@ -645,7 +661,7 @@ test('5 & 6. read-only hard guard in planning/reviewing and handoff to executor'
     assert.equal((await h.dispatchPreExecute({ name: 'edit_file', arguments: { Path: 'a.js' }, agent })).kind, 'allow');
     const { rendered: executingPrompt, context: executingContext } = await h.renderPromptSections(agent);
     assert.equal(executingPrompt, planningPrompt, 'System prompt prefix must stay byte-identical on planning -> executing');
-    assert.match(executingContext, /<orchestrator_state phase="executing"/);
+    assert.match(executingContext, /<orchestrator_state phase="executing" active_model="workbuddy\/deepseek-v4\.1-flash@low"/);
 
     // Also verify reviewing phase blocks mutations and keeps system prompt byte-identical
     appendPluginRecord(session, ORCHESTRATOR_EVENTS.phase, { phase: 'reviewing', reason: 'test review' });
@@ -807,14 +823,14 @@ test('10. dsh-plan-mode coordination via exit_plan_mode post-execute and non-ree
 
     // (b) Real SessionStore session.append('plan/mode', { active: true }) must NOT throw re-entrancy
     assert.doesNotThrow(() => session.append('plan/mode', { active: true }));
-    await Promise.resolve();
+    await new Promise((r) => setImmediate(r));
     assert.equal(h.readState(session).phase, 'planning');
     assert.deepEqual(agent.model.current(), PLANNER_ROUTE);
 
     // (c) /plan off between turns (openTurnStartSeq === null) stays in planning
     h.turnBoundary.openTurnStartSeq = null;
     session.append('plan/mode', { active: false });
-    await Promise.resolve();
+    await new Promise((r) => setImmediate(r));
     assert.equal(h.readState(session).phase, 'planning');
   } finally {
     await h.cleanup();
@@ -889,91 +905,27 @@ test('12. adapters.js resolveHostModule safely handles strict Cordis proxies wit
   assert.equal(typeof pathMod.join, 'function');
 });
 
-test('13. focus.js writes ignorable V4 plugin records that survive JSONL cold reload', async () => {
-  const focusPersistenceDir = join(tempRoot, 'focus-persist-roundtrip');
-  const app = new Context();
-  app.baseUrl = pathToFileURL(join(process.env.DSH_INSTALL_DIR, 'package.json')).href;
+test('13. compaction recall footer is idempotent and dual-constraint threshold scales across window sizes', async () => {
+  const extracted = extractSummaryBlocks([
+    { type: 'text', text: '<analysis>scratch</analysis><summary>\n1. Task Overview\n- Ship v0.8.10\n</summary>' },
+  ]);
+  assert.equal(extracted[0].text, '1. Task Overview\n- Ship v0.8.10');
 
-  const fibers = [];
-  const focusDisposers = [];
-  const mount = async (plugin, config) => {
-    const fiber = app.plugin(plugin, config);
-    fibers.push(fiber);
-    await fiber;
-    return fiber;
-  };
+  const once = appendRecallFooter(extracted);
+  assert.ok(once[0].text.endsWith(TRANSCRIPT_RECALL_FOOTER));
+  const twice = appendRecallFooter(once);
+  assert.equal(twice[0].text, once[0].text, 'Repeated compaction must not stack duplicate recall footers');
 
-  let registeredFocusDef = null;
-  let focusProjectionHandle = null;
-  try {
-    await mount(SessionStore);
-    await mount(persistenceJsonlMod.default ?? persistenceJsonlMod, { root: focusPersistenceDir });
-    await mount(sessionDataPersistedMod.default ?? sessionDataPersistedMod);
-    await mount(SessionProjectionRegistry);
-    await mount(SystemPrompt, { personaPrefix: '' });
-    await mount(ToolsService);
-    await mount(toolRegistryNativeMod.default ?? toolRegistryNativeMod);
-
-    const origRegister = app.sessionProjections.register.bind(app.sessionProjections);
-    app.sessionProjections.register = async (def) => {
-      const handle = await origRegister(def);
-      if (def?.key === 'focus') {
-        registeredFocusDef = def;
-        focusProjectionHandle = handle;
-      }
-      return handle;
-    };
-
-    await mount(focusMod);
-    assert.ok(registeredFocusDef, 'focus projection definition should register');
-
-    const { session, closeHandle } = await createTestSession(app, 'focus-persist-sess', {}, focusDisposers);
-    const agent = createFakeAgent(session, PLANNER_ROUTE);
-
-    const tool = app.tools.get('update_focus', agent);
-    assert.ok(tool, 'update_focus tool should be registered');
-    await tool.execute(
-      { Focus: 'Verifying checkout validation' },
-      { callId: 'focus-c1', rootCallId: 'focus-c1', agent, signal: new AbortController().signal },
-    );
-    assert.equal(focusProjectionHandle.stateOf(session), 'Verifying checkout validation');
-
-    await app.sessions.flush(session);
-    await closeHandle();
-
-    const reopen = await app.sessionPersistence.open(session.id, 'read');
-    const cold = await reopen.read(0);
-    await reopen.close();
-
-    assert.ok(
-      cold.events.some(
-        (e) => e.type === 'plugin:dsh-antigravity-preset/focus/update'
-          && e.ignorable === true
-          && e.data?.focus === 'Verifying checkout validation',
-      ),
-      'cold JSONL log should persist ignorable plugin focus record',
-    );
-
-    let replayed = registeredFocusDef.init();
-    for (const ev of cold.events) replayed = registeredFocusDef.apply(replayed, ev);
-    assert.equal(replayed, 'Verifying checkout validation');
-
-    const legacyReplayed = registeredFocusDef.apply(null, {
-      type: 'focus/update',
-      data: { focus: 'Legacy focus' },
-    });
-    assert.equal(legacyReplayed, 'Legacy focus');
-  } finally {
-    for (const close of focusDisposers) {
-      await close();
-    }
-    for (const fiber of fibers.reverse()) {
-      await fiber.dispose();
-    }
-  }
+  // Dual-constraint min(60%, 375k) across 128k / 200k / 400k / 1M / 2M windows
+  assert.equal(resolveSoftCompactThreshold(128000, 375000, 0.6), 76800);
+  assert.equal(resolveSoftCompactThreshold(200000, 375000, 0.6), 120000);
+  assert.equal(resolveSoftCompactThreshold(400000, 375000, 0.6), 240000);
+  assert.equal(resolveSoftCompactThreshold(1000000, 375000, 0.6), 375000);
+  assert.equal(resolveSoftCompactThreshold(2000000, 375000, 0.6), 375000);
+  assert.equal(resolveSoftCompactThreshold(1000000, null, null), null);
 });
 
-test('14. client.js registers all 8 tool rows plus OrchestratorDock and OrchestratorCommandCard', async () => {
+test('14. client.js registers all 10 tool rows, OrchestratorDock power-off button, tiered feedback, and Settings panel', async () => {
   const collectText = (node) => {
     if (node == null || typeof node === 'boolean') return '';
     if (typeof node === 'string' || typeof node === 'number') return String(node);
@@ -1088,15 +1040,15 @@ test('14. client.js registers all 8 tool rows plus OrchestratorDock and Orchestr
       'orchestrator_request_replan',
       'read_file',
       'run_command',
+      'search_transcript',
       'swarm',
       'swarm_post',
-      'update_focus',
       'update_steps',
       'write_file',
     ]);
 
     for (const [toolName, key, val, expected] of [
-      ['update_focus', 'focus', 'Reviewing codebase', 'Reviewing codebase'],
+      ['search_transcript', 'query', 'ERROR_CODE_42', 'ERROR_CODE_42'],
       ['orchestrator_handoff_to_executor', 'plan', 'Edit a.js\nRun tests', 'Edit a.js'],
       ['orchestrator_request_replan', 'reason', 'Missing SPEC\nExtra', 'Missing SPEC'],
     ]) {
@@ -1161,8 +1113,63 @@ test('14. client.js registers all 8 tool rows plus OrchestratorDock and Orchestr
     const orchLocaleEntry = registeredLocales.find((entry) => entry.ns === 'antigravity-orchestrator');
     assert.equal(orchLocaleEntry?.dict?.zh?.planning, '规划中');
     assert.equal(orchLocaleEntry?.dict?.zh?.reviewing, '审查中');
+    assert.equal(orchLocaleEntry?.dict?.zh?.turnOff, '停用');
     assert.equal(orchLocaleEntry?.dict?.en?.planning, 'Planning');
     assert.equal(orchLocaleEntry?.dict?.en?.reviewing, 'Reviewing');
+    assert.equal(orchLocaleEntry?.dict?.en?.turnOff, 'Off');
+
+    // Verify tiered feedback classification: toast (routine), notice (warning), query (status)
+    for (const listener of listeners.get('command/executed') ?? []) {
+      listener('sess-dock-toast', 'orchestrator', {
+        kind: 'success',
+        text: 'Orchestrator disabled. Staying on workbuddy/gemini-4-carbon.',
+      });
+      listener('sess-dock-notice', 'orchestrator', {
+        kind: 'success',
+        text: 'Orchestrator enabled\nWarning: Planner route old/deleted is unavailable; fell back to current model.',
+      });
+    }
+    const toastRender = dockSlot.component({
+      sessionId: 'sess-dock-toast',
+      useSession: () => false,
+      useProjection: () => null,
+      t: (k) => k,
+    });
+    const noticeRender = dockSlot.component({
+      sessionId: 'sess-dock-notice',
+      useSession: () => false,
+      useProjection: () => null,
+      t: (k) => k,
+    });
+    const findDivByClass = (node, cls) => {
+      const out = [];
+      const walk = (n) => {
+        if (!n || typeof n !== 'object') return;
+        if (Array.isArray(n)) { n.forEach(walk); return; }
+        if (n.type === 'div' && n.props?.className === cls) out.push(n);
+        walk(n.children ?? n.props?.children);
+      };
+      walk(node);
+      return out[0];
+    };
+    assert.equal(findDivByClass(toastRender, 'antigravity-orch-output')?.props?.['data-tier'], 'toast');
+    assert.equal(findDivByClass(noticeRender, 'antigravity-orch-output')?.props?.['data-tier'], 'notice');
+    assert.equal(findDivByClass(outputRender, 'antigravity-orch-output')?.props?.['data-tier'], 'query');
+
+    // Verify plugins.bundle.config Settings Panel registers with all 3 groups and companion hint
+    const settingsSlot = registeredSlots.find(
+      (s) => s.meta?.name === 'plugins.bundle.config' && s.meta?.key === 'dsh-antigravity-preset',
+    );
+    assert.ok(settingsSlot, 'plugins.bundle.config slot should register dsh-antigravity-preset');
+    const settingsLocaleEntry = registeredLocales.find((entry) => entry.ns === 'antigravity-settings');
+    assert.match(settingsLocaleEntry?.dict?.zh?.companionHint ?? '', /dsh-antigravity-theme/);
+    assert.match(settingsLocaleEntry?.dict?.en?.companionHint ?? '', /dsh-antigravity-theme/);
+    const settingsTree = settingsSlot.component({ t: (k) => settingsLocaleEntry.dict.zh[k] ?? k });
+    const settingsText = collectText(settingsTree);
+    assert.match(settingsText, /上下文与自动压缩/);
+    assert.match(settingsText, /Orchestrator 双模型编排/);
+    assert.match(settingsText, /Swarm 蜂群协作/);
+    assert.match(settingsText, /推荐搭配主题插件 \(dsh-antigravity-theme\)/);
 
     const activeRender = dockSlot.component({
       sessionId: 'sess-dock-active',
@@ -1217,6 +1224,9 @@ test('14. client.js registers all 8 tool rows plus OrchestratorDock and Orchestr
 
     const offButton = buttons.find((b) => collectText(b).trim() === 'turnOff');
     assert.ok(offButton && typeof offButton.props?.onClick === 'function');
+    assert.equal(offButton.props.className, 'antigravity-orch-off-btn');
+    assert.ok(findElements(offButton, 'svg').length === 1, 'Off button should render linear power SVG');
+    assert.equal(collectVisibleText(offButton).trim(), 'turnOff', 'Off button should render visible turnOff label');
     await offButton.props.onClick();
     assert.deepEqual(executedRemote, [['sess-dock-active', '/orchestrator off']]);
 
@@ -1324,14 +1334,16 @@ test('15. runtime context recovers verbatim activePlan only after compaction/sum
   }
 });
 
-test('16. AntigravityCompactionEngine applies Orchestrator soft threshold with fallback protection', async () => {
-  const h = await createOrchestratorHarness();
+test('16. AntigravityCompactionEngine applies preset-wide dual-constraint min(60%, 375k) across single-model, Orchestrator, and subagents', async () => {
+  const storageDir = join(tempRoot, 'compact-defaults-storage');
+  const h = await createOrchestratorHarness({ withHostIndex: true, storageDir });
   try {
     let contextWindow = 1000000;
     const seqTokens = new Map();
     const compactApp = new Context();
     compactApp.provide('sessions', h.app.sessions);
     compactApp.provide('sessionProjections', h.app.sessionProjections);
+    compactApp.provide('storageDomain', h.app.storageDomain);
     compactApp.provide('llm', {
       resolveModelInfo: async () => ({
         context: { contextWindow },
@@ -1356,8 +1368,8 @@ test('16. AntigravityCompactionEngine applies Orchestrator soft threshold with f
       content: [{ type: 'text', text }],
       source: { kind: 'user', form: 'message' },
     });
-    engine.compactRange = async (start, end, ag) => {
-      compactCalls.push({ start, end });
+    engine.compactRange = async (start, end, ag, opts) => {
+      compactCalls.push({ start, end, quoteTokens: opts?.quoteTokens });
       const shadowed = ag.session.surface.nodes.filter((seq) => seq >= start && seq <= end);
       const ev = ag.session.append('user/message', makeMsg('compacted summary'), {
         surfaceOp: { op: 'replace', startSeq: start, endSeq: end },
@@ -1368,8 +1380,8 @@ test('16. AntigravityCompactionEngine applies Orchestrator soft threshold with f
       return { shadowedSeqs: shadowed, shadowedRange: { start, end }, shadowedTokenCount: 250000 };
     };
 
-    const seedMessages = async (id, sizes) => {
-      const { session, agent } = await h.registerAgent(id);
+    const seedMessages = async (id, sizes, sessionOpts = {}) => {
+      const { session, agent } = await h.registerAgent(id, PLANNER_ROUTE, sessionOpts);
       for (let i = 0; i < sizes.length; i += 1) {
         const ev = i % 2 === 0
           ? session.append('user/message', makeMsg(`turn-${i}`), { surfaceOp: 'append' })
@@ -1386,94 +1398,70 @@ test('16. AntigravityCompactionEngine applies Orchestrator soft threshold with f
       return { session, agent };
     };
 
-    // (a) 1M window, 350k tokens with Orchestrator OFF -> does NOT trigger at 300k (native 80% = 800k)
     const header = { config: { provider: 'workbuddy', model: 'gemini-4-carbon' } };
     const signal = new AbortController().signal;
-    const caseA = await seedMessages('comp-off', Array(7).fill(50000));
+
+    // (a) Single-model root session (Orchestrator OFF!) on 1M window: 350k stays below default 375k, 400k triggers!
+    const caseA = await seedMessages('comp-single-1m', Array(7).fill(50000)); // 350k < 375k
     assert.equal(await engine.compactPressure(caseA.agent, header, signal, false), null);
-    assert.equal(compactCalls.length, 0);
+    const extraEv = caseA.session.append('user/message', makeMsg('push-over'), { surfaceOp: 'append' });
+    seqTokens.set(extraEv.seq, 50000); // now 400k >= 375k
+    const resA = await engine.compactPressure(caseA.agent, header, signal, false);
+    assert.ok(resA, 'Single-model session should trigger preset-wide default 375k soft cap on 1M window');
+    assert.equal(compactCalls.at(-1).quoteTokens, 32768, 'Large threshold keeps full 32k quoteTokens');
 
-    // (b) Turn Orchestrator ON (default 300k) -> 350k triggers soft compaction leaving ~45k tail (< 160k native retain)
-    await h.runCommand(caseA.agent, '/orchestrator on workbuddy/gemini-4-carbon@high workbuddy/deepseek-v4.1-flash@low');
-    const resB = await engine.compactPressure(caseA.agent, header, signal, false);
-    assert.ok(resB, 'Soft 300k threshold should trigger compaction on 1M window');
-    assert.equal(compactCalls.length, 1);
-    assert.equal(caseA.agent.session.surface.nodes.length, 2, 'Should compact 6 leading nodes and retain 1 tail node (50k >= 45k)');
+    // (b) Subagent / Swarm worker (origin === 'subagent') ALSO applies preset-wide dual-constraint (200k -> 60% = 120k)
+    contextWindow = 200000;
+    const caseSub = await seedMessages('comp-subagent-200k', Array(5).fill(26000), {
+      meta: { origin: 'subagent', parentSession: caseA.session.id, delegationDepth: 1 },
+    }); // 130k >= 120k (60% of 200k)
+    const resSub = await engine.compactPressure(caseSub.agent, header, signal, false);
+    assert.ok(resSub, 'Subagent / Swarm worker must trigger preset-wide min(60%, 375k) = 120k on 200k window');
+    assert.equal(compactCalls.at(-1).quoteTokens, 18000, '200k window (120k soft cap) scales quoteTokens to 15% = 18k');
 
-    // (c) /orchestrator config compact off -> disables custom 300k soft cap
-    const caseC = await seedMessages('comp-disabled', Array(7).fill(50000));
+    // (c) Global preset setting change to native (null, null) disables soft cap immediately on next step
+    const domain = h.app.storageDomain.get(STORAGE_DOMAIN_NAME);
+    await writeCompactionDefaults(domain, { compactThresholdTokens: null, compactThresholdRatio: null });
+    contextWindow = 1000000;
+    const caseNative = await seedMessages('comp-native-only', Array(8).fill(50000)); // 400k < 900k native
+    assert.equal(await engine.compactPressure(caseNative.agent, header, signal, false), null);
+    await writeCompactionDefaults(domain, { compactThresholdTokens: 375000, compactThresholdRatio: 0.6 });
+
+    // (d) Orchestrator per-session `/orchestrator config compact off` overrides preset default
+    const caseC = await seedMessages('comp-orch-off', Array(8).fill(50000)); // 400k
     await h.runCommand(caseC.agent, '/orchestrator on workbuddy/gemini-4-carbon@high workbuddy/deepseek-v4.1-flash@low');
     await h.runCommand(caseC.agent, '/orchestrator config compact off');
     assert.equal(await engine.compactPressure(caseC.agent, header, signal, false), null);
+    await writeCompactionDefaults(domain, { compactThresholdTokens: 375000, compactThresholdRatio: 0.6 });
 
-    // (d) Small 128k context window uses native 80% (~102.4k) instead of 300k
+    // (e) Small 128k window under dual constraint min(60%, 375k) = 76.8k triggers at 84k (below native 95k)
     contextWindow = 128000;
-    const caseD = await seedMessages('comp-small-win', Array(6).fill(20000)); // 120k >= 102.4k
-    await h.runCommand(caseD.agent, '/orchestrator on workbuddy/gemini-4-carbon@high workbuddy/deepseek-v4.1-flash@low');
-    await h.runCommand(caseD.agent, '/orchestrator config compact 300k');
+    const caseD = await seedMessages('comp-small-128k', Array(6).fill(14000)); // 84k >= 76.8k
     const resD = await engine.compactPressure(caseD.agent, header, signal, false);
-    assert.ok(resD, '128k model should still compact under its smaller native threshold');
+    assert.ok(resD, '128k model should compact at 60% = 76.8k with scaled quoteTokens');
+    assert.equal(compactCalls.at(-1).quoteTokens, Math.floor(76800 * 0.15));
 
-    // (e) Model switch (requireBelowThreshold=true) with uncompactable 320k single tail node below native 800k falls back cleanly instead of throwing
+    // (f) Soft convergence failure while still well below native 90% returns null cleanly (no thrown error burning pressureFailures)
     contextWindow = 1000000;
-    const caseE = await seedMessages('comp-fallback', [320000]);
-    await h.runCommand(caseE.agent, '/orchestrator on workbuddy/gemini-4-carbon@high workbuddy/deepseek-v4.1-flash@low');
-    await assert.doesNotReject(() => engine.compactPressure(caseE.agent, header, signal, true));
+    const caseSoftDefer = await seedMessages('comp-soft-defer', [420000]); // single uncompactable node > 375k, < 900k native
+    const origCompactRange = engine.compactRange;
+    engine.compactRange = async () => { throw new Error('compaction still above threshold'); };
+    const deferred = await engine.compactPressure(caseSoftDefer.agent, header, signal, false);
+    assert.equal(deferred, null, 'Transient soft-threshold error below native hard floor must defer quietly');
+    engine.compactRange = origCompactRange;
 
-    // (f) Percentage threshold (50% of 200k = 100k) triggers early compaction at 110k (below native 160k & pressure budget 126k)
+    // (g) Model switch (requireBelowThreshold=true) with uncompactable 420k node below native 900k falls back cleanly
+    await assert.doesNotReject(() => engine.compactPressure(caseSoftDefer.agent, header, signal, true));
+
+    // (h) Orchestrator percentage override (50% of 200k = 100k) triggers at 110k
     contextWindow = 200000;
-    const compactCallsBeforeF = compactCalls.length;
+    const compactCallsBeforeH = compactCalls.length;
     const caseF = await seedMessages('comp-pct-50', Array(5).fill(22000)); // 110k
     await h.runCommand(caseF.agent, '/orchestrator on workbuddy/gemini-4-carbon@high workbuddy/deepseek-v4.1-flash@low');
     await h.runCommand(caseF.agent, '/orchestrator config compact 50%');
     const resF = await engine.compactPressure(caseF.agent, header, signal, false);
     assert.ok(resF, '50% soft threshold (100k on 200k window) should trigger compaction at 110k');
-    assert.equal(compactCalls.length, compactCallsBeforeF + 1);
-
-    // (g) Percentage above native thresholdRatio (90% > 80%) falls back to native threshold (110k does not trigger)
-    const caseG = await seedMessages('comp-pct-90', Array(5).fill(22000)); // 110k
-    await h.runCommand(caseG.agent, '/orchestrator on workbuddy/gemini-4-carbon@high workbuddy/deepseek-v4.1-flash@low');
-    await h.runCommand(caseG.agent, '/orchestrator config compact 90%');
-    assert.equal(await engine.compactPressure(caseG.agent, header, signal, false), null);
-
-    // (h) Small window (32k, 10% = 3.2k soft threshold) keeps softRetainTokens < softThreshold without TargetPressureConfigError
-    const smallApp = new Context();
-    smallApp.provide('sessions', h.app.sessions);
-    smallApp.provide('sessionProjections', h.app.sessionProjections);
-    smallApp.provide('llm', {
-      resolveModelInfo: async () => ({
-        context: { contextWindow: 32000 },
-        defaultMaxTokens: 4096,
-      }),
-    });
-    smallApp.provide('tokenMeter', {
-      measure: (sess) => {
-        const nodes = sess.surface.nodes.map((seq) => ({ seq, tokens: seqTokens.get(seq) ?? 2000 }));
-        const totalTokens = nodes.reduce((sum, item) => sum + item.tokens, 0);
-        return { totalTokens, nodes };
-      },
-    });
-    const smallFiber = await smallApp.plugin(AntigravityEngine, { auto: false, headroomTokens: 4096, maxTokens: 4096 });
-    const smallEngine = smallFiber.ctx.get('compaction') ?? smallApp.get('compaction');
-    let smallCompacted = 0;
-    smallEngine.compactRange = async (start, end, ag) => {
-      smallCompacted += 1;
-      const shadowed = ag.session.surface.nodes.filter((seq) => seq >= start && seq <= end);
-      const ev = ag.session.append('user/message', makeMsg('small summary'), {
-        surfaceOp: { op: 'replace', startSeq: start, endSeq: end },
-        sourceEventSeqs: shadowed,
-      });
-      seqTokens.set(ev.seq, 500);
-      ag.session.append('compaction/summary', { compacted: true });
-      return { shadowedSeqs: shadowed, shadowedRange: { start, end }, shadowedTokenCount: 7500 };
-    };
-    const caseH = await seedMessages('comp-pct-tiny', Array(5).fill(2000)); // 10k > 3.2k
-    await h.runCommand(caseH.agent, '/orchestrator on workbuddy/gemini-4-carbon@high workbuddy/deepseek-v4.1-flash@low');
-    await h.runCommand(caseH.agent, '/orchestrator config compact 10%');
-    const resH = await smallEngine.compactPressure(caseH.agent, header, signal, false);
-    assert.ok(resH, '10% soft threshold on 32k window should safely compact without retain>=threshold conflict');
-    assert.equal(smallCompacted, 1);
-    await smallFiber.dispose();
+    assert.equal(compactCalls.length, compactCallsBeforeH + 1);
 
     await engineFiber.dispose();
   } finally {
@@ -1909,6 +1897,125 @@ test('20. edit-fail oscillation triggers friction hand-back without false positi
     assert.match(failCycle2.additionalContexts[0].content[0].text, /src\/osc\.js/);
     assert.deepEqual(agent.model.current(), PLANNER_ROUTE);
     assert.equal(h.readState(session).phase, 'planning');
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('21. stale saved/session routes cascade through 3-level fallback, auto-clean defaults, and guard transitions while explicit CLI typos still fail', async () => {
+  const storageDir = join(tempRoot, 'stale-fallback-storage');
+  const h = await createOrchestratorHarness({ withHostIndex: true, storageDir });
+  try {
+    const domain = h.app.storageDomain.get(STORAGE_DOMAIN_NAME);
+    const { session, agent } = await h.registerAgent('stale-sess', PLANNER_ROUTE);
+
+    // Explicit CLI typo must still fail loudly (never silent fallback)
+    const explicitTypo = await h.runCommand(agent, '/orchestrator on workbuddy/does-not-exist');
+    assert.equal(explicitTypo.result.kind, 'error');
+    assert.match(explicitTypo.result.text, /Unknown model route/);
+
+    // Level 1: invalid reasoningEffort on saved default keeps the model, drops effort, and updates saved default
+    await writeOrchestratorDefaults(domain, {
+      planner: { provider: 'workbuddy', model: 'gemini-4-carbon', reasoningEffort: 'ultra' },
+      executor: EXECUTOR_ROUTE,
+    });
+    const effortFallback = await h.runCommand(agent, '/orchestrator on');
+    assert.equal(effortFallback.result.kind, 'success');
+    assert.match(effortFallback.result.text, /Warning:.*downgraded to workbuddy\/gemini-4-carbon/);
+    assert.deepEqual(readOrchestratorDefaults(domain).planner, { provider: 'workbuddy', model: 'gemini-4-carbon' });
+    assert.deepEqual(h.readState(session).planner, { provider: 'workbuddy', model: 'gemini-4-carbon' });
+
+    // Level 3: completely deleted saved route falls back to currentRoute, clears stale saved default, and warns
+    const { session: sess2, agent: agent2 } = await h.registerAgent('stale-sess-2', ALT_ROUTE);
+    await writeOrchestratorDefaults(domain, {
+      planner: { provider: 'deleted-relay', model: 'gone-model', reasoningEffort: 'high' },
+      executor: EXECUTOR_ROUTE,
+    });
+    const modelFallback = await h.runCommand(agent2, '/orchestrator on');
+    assert.equal(modelFallback.result.kind, 'success');
+    assert.match(modelFallback.result.text, /Warning: Planner route deleted-relay\/gone-model@high is unavailable; fell back to current model deepseek-official\/deepseek-pro/);
+    assert.equal(readOrchestratorDefaults(domain).planner, undefined, 'Stale saved planner should be cleared');
+    assert.deepEqual(readOrchestratorDefaults(domain).executor, EXECUTOR_ROUTE, 'Valid saved executor stays intact');
+    assert.deepEqual(h.readState(sess2).planner, ALT_ROUTE);
+    assert.deepEqual(h.readState(sess2).executor, EXECUTOR_ROUTE);
+
+    // Level 2 & mid-session guard: stale session route falls back to valid saved default or currentRoute on /orchestrator phase & handoff
+    appendPluginRecord(sess2, ORCHESTRATOR_EVENTS.config, {
+      executor: { provider: 'deleted-relay', model: 'gone-exec' },
+    });
+    const phaseSafe = await h.runCommand(agent2, '/orchestrator phase executing');
+    assert.equal(phaseSafe.result.kind, 'success');
+    assert.deepEqual(agent2.model.current(), EXECUTOR_ROUTE, 'Stale session executor fell back to valid saved EXECUTOR_ROUTE');
+    assert.match(phaseSafe.result.text, /Warning:/);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('22. host /api/dsh-antigravity/defaults RPC reads, detects stale models, validates updates, and resets defaults', async () => {
+  const storageDir = join(tempRoot, 'defaults-rpc-storage');
+  const h = await createOrchestratorHarness({ withHostIndex: true, storageDir });
+  try {
+    const route = h.fetchRoutes.get('/api/dsh-antigravity/defaults');
+    assert.ok(route, 'index.js should register /api/dsh-antigravity/defaults');
+
+    const callRpc = async (method, body) => (await route.fetch({
+      method,
+      json: async () => body,
+      signal: new AbortController().signal,
+    })).json();
+
+    // 1. Factory GET
+    const initial = await callRpc('GET');
+    assert.equal(initial.ok, true);
+    assert.deepEqual(initial.value.compaction, { compactThresholdTokens: 375000, compactThresholdRatio: 0.6 });
+    assert.equal(initial.value.orchestrator.autoReview, true);
+    assert.equal(initial.value.orchestrator.frictionThreshold, 2);
+    assert.equal(initial.value.swarm.defaultWorktree, false);
+    assert.equal(initial.value.swarm.maxWorkers, 8);
+    assert.equal(initial.value.swarm.approvalPolicy, 'delegate-root');
+    assert.deepEqual(initial.value.stale, { planner: false, executor: false });
+
+    // 2. Partial POST update across all 3 groups + stale detection on deleted route
+    const updated = await callRpc('POST', {
+      compaction: { compactThresholdTokens: 300000, compactThresholdRatio: 0.5 },
+      orchestrator: {
+        planner: { provider: 'removed', model: 'ghost' },
+        executor: EXECUTOR_ROUTE,
+        autoReview: false,
+        frictionThreshold: 4,
+      },
+      swarm: { defaultWorktree: true, maxWorkers: 6, approvalPolicy: 'auto-read' },
+    });
+    assert.equal(updated.ok, true);
+    assert.deepEqual(updated.value.compaction, { compactThresholdTokens: 300000, compactThresholdRatio: 0.5 });
+    assert.equal(updated.value.orchestrator.autoReview, false);
+    assert.equal(updated.value.orchestrator.frictionThreshold, 4);
+    assert.equal(updated.value.swarm.defaultWorktree, true);
+    assert.equal(updated.value.swarm.maxWorkers, 6);
+    assert.equal(updated.value.swarm.approvalPolicy, 'auto-read');
+    assert.deepEqual(updated.value.stale, { planner: true, executor: false });
+
+    // 3. Invalid bounds rejected cleanly
+    const badFriction = await callRpc('POST', { orchestrator: { frictionThreshold: 99 } });
+    assert.equal(badFriction.ok, false);
+    const badWorkers = await callRpc('POST', { swarm: { maxWorkers: 0 } });
+    assert.equal(badWorkers.ok, false);
+    const badPolicy = await callRpc('POST', { swarm: { approvalPolicy: 'yolo' } });
+    assert.equal(badPolicy.ok, false);
+
+    // 4. Reset restores all factory defaults
+    const resetRes = await callRpc('POST', { reset: true });
+    assert.equal(resetRes.ok, true);
+    assert.deepEqual(resetRes.value.compaction, { compactThresholdTokens: 375000, compactThresholdRatio: 0.6 });
+    assert.equal(resetRes.value.orchestrator.planner, null);
+    assert.equal(resetRes.value.orchestrator.executor, null);
+    assert.equal(resetRes.value.orchestrator.autoReview, true);
+    assert.equal(resetRes.value.orchestrator.frictionThreshold, 2);
+    assert.equal(resetRes.value.swarm.defaultWorktree, false);
+    assert.equal(resetRes.value.swarm.maxWorkers, 8);
+    assert.equal(resetRes.value.swarm.approvalPolicy, 'delegate-root');
+    assert.deepEqual(resetRes.value.stale, { planner: false, executor: false });
   } finally {
     await h.cleanup();
   }

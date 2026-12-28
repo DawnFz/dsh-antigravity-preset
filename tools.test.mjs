@@ -104,7 +104,7 @@ async function call(name, args, execution = exec()) {
   return { value: detached, rendered: tool.output.render(args, detached), meta };
 }
 
-test('registers the six tools with closed PascalCase signatures and closed edit grants', async () => {
+test('registers the six tools with closed signatures and closed edit grants', async () => {
   const keys = Object.fromEntries([...definitions].map(([name, def]) => [name, Object.keys(def.parameters.properties)]));
   assert.deepEqual(keys, {
     read_file: ['Path', 'StartLine', 'LineCount', 'ByteOffset'],
@@ -112,6 +112,7 @@ test('registers the six tools with closed PascalCase signatures and closed edit 
     edit_file: ['Path', 'Target', 'Replacement', 'Edits', 'AllowMultiple', 'ArtifactMetadata'],
     run_command: ['Command', 'Summary', 'WaitMs', 'IsDaemon', 'NotificationTimeoutSeconds'],
     update_steps: ['Steps'],
+    search_transcript: ['query', 'is_regex', 'case_sensitive', 'event_types', 'seq_from', 'seq_to', 'limit'],
   });
   assert.ok([...definitions.values()].every((tool) => tool.parameters.additionalProperties === false));
   const edit = definitions.get('edit_file').parameters;
@@ -140,7 +141,7 @@ test('canonical PascalCase calls and lowercase or legacy aliases execute through
     Path: 'a.js', Edits: [{ Target: 'old', Replacement: 'new' }], ArtifactMetadata: { Summary: 's', UserFacing: true, RequestFeedback: false },
   });
   assert.deepEqual(normalizeToolArguments('update_steps', { steps: [{ Title: 'A', status: 'done' }] }), { Steps: [{ Title: 'A', Status: 'done' }] });
-  assert.deepEqual(normalizeToolArguments('update_focus', { focus: 'Checking' }), { Focus: 'Checking' });
+  assert.deepEqual(normalizeToolArguments('search_transcript', { Query: 'panic', isRegex: true, caseSensitive: false }), { query: 'panic', is_regex: true, case_sensitive: false });
   assert.deepEqual(normalizeToolArguments('read_file', { PATH: 'a', count: 2, LIMIT: 2, startline: 3, byteoffset: 0 }), {
     Path: 'a', LineCount: 2, StartLine: 3, ByteOffset: 0,
   });
@@ -625,7 +626,7 @@ test('five-status checklist is persisted and the Web module contributes one repl
   assert.deepEqual(plain(definition.match['turn/start'](startTurn(30, 4))), { id: '4', role: 'start' });
   assert.deepEqual(plain(definition.match['step/start'](startStep(9))), { id: '3', role: 'update' });
   assert.deepEqual(plain(definition.match['tool/call'](startCall('a', 11))), { id: '3', role: 'update' });
-  assert.equal(definition.match['tool/call'](startCall('f1', 10, 3, 'update_focus')), null);
+  assert.equal(definition.match['tool/call'](startCall('f1', 10, 3, 'search_transcript')), null);
   assert.equal(definition.match['tool/call']({ data: { turn: 3, name: 'some-other-tool' } }), null);
   assert.deepEqual(plain(definition.match['assistant/message'](assistantMsg(10, [{ type: 'text', text: 'Intro' }]))), { id: '3', role: 'update' });
   assert.equal(definition.match['assistant/message'](assistantMsg(10, [{ type: 'reasoning', text: 'Thinking' }])), null);
@@ -895,7 +896,6 @@ test('client registers all Antigravity tool rows with localized action titles', 
   const keys = [...slots.values()].filter(({ options }) => options.name === 'tool.call.toolview');
   assert.deepEqual(keys.map(({ options }) => options.key), [
     ...definitions.keys(),
-    'update_focus',
     'orchestrator_handoff_to_executor',
     'orchestrator_request_replan',
     'swarm',
@@ -907,7 +907,7 @@ test('client registers all Antigravity tool rows with localized action titles', 
     '编辑文件',
     '运行命令',
     '更新步骤',
-    '更新进度',
+    '检索会话原文',
     '交接给执行模型',
     '退回规划模型',
     '蜂群管理',
@@ -1035,10 +1035,10 @@ test('client tool rows accept canonical PascalCase arguments and legacy lowercas
     assert.equal(summaryNodes.length, 1);
     assert.ok(textOf(summaryNodes[0]).startsWith('A command summary'));
   }
-  for (const args of [{ Focus: 'Tracing PascalCase rows' }, { focus: 'Tracing PascalCase rows' }]) {
-    const focusRow = renderRow('update_focus', args);
-    const summaryNodes = findAll(focusRow, (node) => node.props?.className === 'antigravity-tool-summary' && node.type === 'span');
-    assert.equal(textOf(summaryNodes[0]), 'Tracing PascalCase rows');
+  for (const args of [{ query: 'needle' }, { Query: 'needle' }]) {
+    const transcriptRow = renderRow('search_transcript', args);
+    const summaryNodes = findAll(transcriptRow, (node) => node.props?.className === 'antigravity-tool-summary' && node.type === 'span');
+    assert.equal(textOf(summaryNodes[0]), 'needle');
   }
   const readWithLine = renderRow('read_file', { Path: longPath, StartLine: 7 });
   openedLine = undefined;
@@ -1082,4 +1082,87 @@ test('20 MiB three-line lookup reads only one bounded page and benchmarks the ac
   }
   const median = (values) => { const sorted = values.toSorted((a, b) => a - b); return ((sorted[5] + sorted[6]) / 2).toFixed(2); };
   t.diagnostic(`Warm-cache 20 MiB, 3 lines, 12 paired runs: old whole-file algorithm p50=${median(elapsed.old)}ms vs bounded tool p50=${median(elapsed.current)}ms; bytes 20971520 vs 46081`);
+});
+
+test('search_transcript scans full untruncated tool/result bodies, compacted history, regex, filters, and excludes open step', async () => {
+  const hugeTail = `${'x'.repeat(6000)}\nERROR_CODE_9876: deep-tail-marker\n${'y'.repeat(1000)}`;
+  const rawEvents = [
+    { seq: 0, type: 'user/message', time: 1700000000000, data: { content: [{ type: 'text', text: 'Investigate build issue' }] } },
+    { seq: 1, type: 'assistant/message', time: 1700000001000, data: { message: { content: [{ type: 'reasoning', text: 'Checking deep_reason_token' }, { type: 'text', text: 'Running diagnostics now' }] } } },
+    { seq: 2, type: 'tool/call', time: 1700000002000, data: { name: 'run_command', arguments: '{"Command":"npm test"}' } },
+    { seq: 3, type: 'tool/result', time: 1700000003000, data: { message: { content: [{ type: 'text', text: hugeTail }], error: { code: 'EXIT_NONZERO', message: 'failed' } } } },
+    { seq: 4, type: 'compaction/summary', time: 1700000004000, data: { summary: [{ type: 'text', text: 'Short compacted summary' }] } },
+    { seq: 5, type: 'step/start', time: 1700000005000, data: { turn: 2, step: 1 } },
+    { seq: 6, type: 'tool/call', time: 1700000006000, data: { name: 'search_transcript', arguments: '{"query":"deep-tail-marker"}' } },
+  ];
+  const fakeSession = {
+    seq: rawEvents.length,
+    eventAt: (s) => rawEvents[s],
+    readEvents: async (fromSeq, toSeq) => rawEvents.filter((e) => e.seq >= fromSeq && e.seq < toSeq),
+  };
+  const ex = exec({ agent: { session: fakeSession } });
+
+  // 1. Finds needle > 4KB deep inside compacted-over tool/result and excludes current open step (seq >= 5)
+  const hit = await call('search_transcript', { query: 'deep-tail-marker' }, ex);
+  assert.equal(hit.value.total_scanned, 5);
+  assert.equal(hit.value.total_matches, 1);
+  assert.equal(hit.value.matches[0].seq, 3);
+  assert.equal(hit.value.matches[0].event_type, 'tool-result');
+  assert.match(hit.value.matches[0].snippet, /ERROR_CODE_9876: deep-tail-marker/);
+  assert.ok(hit.value.matches[0].snippet.length <= 325);
+  assert.match(hit.rendered[0].text, /session_event_read/);
+
+  // 2. Regex matching + case_sensitive + event_types + seq_from/seq_to
+  const regexHit = await call('search_transcript', { query: 'ERROR_CODE_\\d{4}', is_regex: true, case_sensitive: true, event_types: ['tool-result'] }, ex);
+  assert.equal(regexHit.value.total_matches, 1);
+  assert.equal(regexHit.value.matches[0].seq, 3);
+  const wrongCase = await call('search_transcript', { query: 'error_code_\\d{4}', is_regex: true, case_sensitive: true }, ex);
+  assert.equal(wrongCase.value.total_matches, 0);
+
+  const thinkingOnly = await call('search_transcript', { query: 'deep_reason_token', event_types: ['thinking'] }, ex);
+  assert.equal(thinkingOnly.value.total_matches, 1);
+  assert.equal(thinkingOnly.value.matches[0].seq, 1);
+  const rangedMiss = await call('search_transcript', { query: 'deep_reason_token', seq_from: 2, seq_to: 4 }, ex);
+  assert.equal(rangedMiss.value.total_matches, 0);
+
+  // 3. Invalid regex, over-long regex, and empty query reject cleanly
+  await assert.rejects(call('search_transcript', { query: '[unclosed', is_regex: true }, ex), /Invalid regular expression/);
+  await assert.rejects(call('search_transcript', { query: 'a'.repeat(257), is_regex: true }, ex), /exceeds maximum length/);
+  await assert.rejects(call('search_transcript', { query: '' }, ex), /must not be empty/);
+  await assert.rejects(call('search_transcript', { query: 'x', seq_from: 3, seq_to: 1 }, ex), /seq_to/);
+});
+
+test('prompt-text.js injects {{model}} truthfully, forbids file:// links, unifies reading rules, and adds transcript recall guidance', async () => {
+  const promptMod = await import(pathToFileURL(join(packageDir, 'prompt-text.js')).href);
+  const sectionsMod = await import(pathToFileURL(join(packageDir, 'sections.js')).href);
+  const sections = [];
+  promptMod.apply({
+    effect: (fn) => fn(),
+    systemPrompt: {
+      getSectionOrder: (name) => (name === 'HARNESS_IDENTITY' ? 10 : 20),
+      section: (spec) => sections.push(spec),
+    },
+  });
+  const idSec = sections.find((s) => s.name === 'harness:identity');
+  const personaSec = sections.find((s) => s.name === 'deployment:persona-prefix');
+  assert.ok(idSec && personaSec);
+  assert.equal(idSec.interpolate, true, 'harness:identity must enable {{model}} interpolation');
+  assert.match(idSec.text, /\{\{model\}\}/);
+  assert.match(idSec.text, /DeepSeek Harness/);
+  assert.doesNotMatch(idSec.text, /Google Deepmind/i);
+  assert.doesNotMatch(idSec.text, /<USER_REQUEST>/);
+
+  assert.equal(personaSec.interpolate, false, 'deployment:persona-prefix must keep interpolate: false');
+  assert.doesNotMatch(personaSec.text, /<USER_REQUEST>/);
+  assert.doesNotMatch(personaSec.text, /Never one call per turn/i);
+  assert.doesNotMatch(personaSec.text, /under about 200 lines/i);
+  assert.match(personaSec.text, /NEVER use the `file:\/\/` scheme/);
+  assert.match(personaSec.text, /\[notes\.md\]\(C:\/path\/to\/notes\.md#L10-L20\)/);
+  assert.match(personaSec.text, /<conversation_transcript>/);
+  assert.match(personaSec.text, /search_transcript/);
+  assert.match(personaSec.text, /session_event_read/);
+  assert.match(personaSec.text, /<code_quality>/);
+  assert.match(personaSec.text, /<final_answer_accuracy>/);
+  assert.match(personaSec.text, /Maintain documentation integrity/);
+  assert.equal(sectionsMod.NOT_PORTED_CONVERSATION_TRANSCRIPT, false);
 });

@@ -6,15 +6,19 @@
  * `dsh-antigravity-preset`, so every other preset stays untouched.
  *
  * Subclasses `BasicCompactionEngine` at load time to inherit DSH's token-meter
- * pricing, retention policy, pressure / overflow recovery, `/compact`, and
- * durable checkpoint locking, while replacing the trailing compaction prompt
- * with Antigravity's continuation-summary structure and stripping the
- * `<summary>` wrapper so only clean text enters the checkpoint.
+ * pricing, retention/quote policy, pressure / overflow recovery, `/compact`, and
+ * durable checkpoint locking, while:
+ * 1. Replacing the trailing compaction prompt with Antigravity's 9-section
+ *    continuation summary and appending an idempotent 2-line recall footer;
+ * 2. Applying preset-wide dual-constraint soft auto-compaction (`min(60%, 375k)`
+ *    by default) across single-model sessions, Orchestrator sessions, and
+ *    subagents / Swarm workers.
  * @module dsh-antigravity-preset/compaction
  */
 
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
+import { STORAGE_DOMAIN_NAME, readCompactionDefaults } from './llm-routes.js';
 import { readOrchestratorStateFromSession } from './projections.js';
 
 /** Cordis plugin name. */
@@ -24,11 +28,25 @@ export const name = 'compaction-antigravity';
 export const inject = ['llm', 'tokenMeter', 'sessions', 'sessionProjections'];
 
 const COMPACTION_BASIC_SPECIFIER = '@deepseek-ai/dsh-compaction-basic';
+const DEFAULT_NATIVE_THRESHOLD_RATIO = 0.9;
+const DEFAULT_NATIVE_HEADROOM_TOKENS = 32768;
+const DEFAULT_NATIVE_QUOTE_TOKENS = 32768;
+
+/**
+ * Deterministic 2-line recall footer appended to every compacted summary so the
+ * successor window remembers that shadowed history remains searchable verbatim.
+ */
+export const TRANSCRIPT_RECALL_FOOTER = [
+  'Conversation recall: Earlier turns and tool outputs shadowed by this compaction remain stored in the session log.',
+  'Use `session_event_search` / `session_search` for general or cross-session lookup, `search_transcript` for full untruncated `tool/result` bodies or regex search, and `session_event_read(seq, before, after)` to read verbatim events.',
+].join('\n');
+
+const RECALL_FOOTER_STRIP_RE = /(?:\r?\n)*Conversation recall: Earlier turns and tool outputs shadowed by this compaction remain stored in the session log\.\r?\nUse `session_event_search` \/ `session_search`[^\n]*(?:\r?\n)*/gu;
 
 /**
  * Compaction prompt ported from Antigravity's per-model
- * `session_summary_prompt_override` (see `prompt-text.js` for the extraction
- * notes) and adapted to DSH's `<compacted-summary>` checkpoint tags.
+ * `session_summary_prompt_override` and adapted to DSH's `<compacted-summary>`
+ * checkpoint tags.
  */
 export const ANTIGRAVITY_COMPACTION_INSTRUCTION = `You have been working on the task described above but have not yet completed it. Write a continuation summary that will allow you (or another instance of yourself) to resume work efficiently in a future context window where the full conversation history will NOT be available — only this summary.
 
@@ -130,6 +148,23 @@ export function extractSummaryBlocks(blocks) {
 }
 
 /**
+ * Deterministically append the 2-line transcript recall footer once, stripping
+ * any prior copy so repeated compactions never stack duplicate footers.
+ * @param blocks - extracted summary text blocks.
+ * @returns summary blocks ending with exactly one recall footer.
+ */
+export function appendRecallFooter(blocks) {
+  if (!Array.isArray(blocks) || blocks.length === 0) return blocks;
+  const rawText = blocks
+    .filter((block) => block?.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('\n');
+  const cleaned = rawText.replace(RECALL_FOOTER_STRIP_RE, '\n\n').trim();
+  if (cleaned.length === 0) return blocks;
+  return [{ type: 'text', text: `${cleaned}\n\n${TRANSCRIPT_RECALL_FOOTER}` }];
+}
+
+/**
  * Replace only the trailing `user` compaction directive message while keeping all
  * preceding `input.messages` untouched by reference for KV-cache prefix alignment.
  */
@@ -147,10 +182,31 @@ export function replaceTrailingCompactionInstruction(messages, instruction = ANT
 }
 
 /**
+ * Compute the effective soft auto-compaction threshold for a model context window
+ * under optional dual-constraint (`min(floor(contextWindow * ratio), tokens)`).
+ * @param contextWindow - model context window in tokens.
+ * @param configuredTokens - optional absolute token cap (`null` disables).
+ * @param configuredRatio - optional window ratio cap (`null` disables).
+ * @returns soft threshold in tokens, or `null` when both constraints are disabled.
+ */
+export function resolveSoftCompactThreshold(contextWindow, configuredTokens, configuredRatio) {
+  if (!Number.isInteger(contextWindow) || contextWindow <= 0) return null;
+  const candidates = [];
+  if (typeof configuredTokens === 'number' && Number.isFinite(configuredTokens) && configuredTokens > 0) {
+    candidates.push(Math.floor(configuredTokens));
+  }
+  if (typeof configuredRatio === 'number' && Number.isFinite(configuredRatio) && configuredRatio > 0) {
+    candidates.push(Math.floor(contextWindow * configuredRatio));
+  }
+  if (candidates.length === 0) return null;
+  return Math.min(...candidates);
+}
+
+/**
  * Derive a subclass of `BasicCompactionEngine` that overrides `summarize()` to
- * swap in the Antigravity compaction prompt and unwrap `<summary>`, and
- * overrides `compactPressure()` to apply Orchestrator's configurable soft
- * auto-compaction threshold when active.
+ * swap in the Antigravity compaction prompt + idempotent recall footer, and
+ * overrides `compactPressure()` to apply preset-wide dual-constraint soft
+ * auto-compaction across root sessions, Orchestrator sessions, and subagents.
  */
 export function createAntigravityCompactionEngineClass(BasicCompactionEngine, logger) {
   if (typeof BasicCompactionEngine !== 'function') {
@@ -176,17 +232,32 @@ export function createAntigravityCompactionEngineClass(BasicCompactionEngine, lo
       signal,
       requireBelowThreshold,
     ) {
-      if (agent?.session?.header?.origin === 'subagent') {
+      const target = header?.config;
+      if (!target?.provider || !target?.model) {
         return baseCompactPressure.call(this, agent, header, signal, requireBelowThreshold);
       }
 
-      const orchState = readOrchestratorStateFromSession(agent?.session);
-      const configuredTokens = orchState?.enabled === true ? orchState.compactThresholdTokens : null;
-      const configuredRatio = orchState?.enabled === true ? orchState.compactThresholdRatio : null;
-      const target = header?.config;
+      const isSubagent = agent?.session?.header?.origin === 'subagent';
+      const orchState = isSubagent ? null : readOrchestratorStateFromSession(agent?.session);
+      const storageDomain = typeof this.ctx?.get === 'function'
+        ? this.ctx.get('storageDomain')
+        : this.ctx?.storageDomain;
+      const domain = storageDomain?.get?.(STORAGE_DOMAIN_NAME) ?? null;
+
+      let configuredTokens;
+      let configuredRatio;
+      if (orchState?.enabled === true && orchState?.compactOverridden === true) {
+        configuredTokens = orchState.compactThresholdTokens;
+        configuredRatio = orchState.compactThresholdRatio;
+      } else {
+        const presetDefaults = readCompactionDefaults(domain);
+        configuredTokens = presetDefaults.compactThresholdTokens;
+        configuredRatio = presetDefaults.compactThresholdRatio;
+      }
+
       const hasCustomTokens = typeof configuredTokens === 'number' && configuredTokens > 0;
       const hasCustomRatio = typeof configuredRatio === 'number' && configuredRatio > 0;
-      if ((!hasCustomTokens && !hasCustomRatio) || !target?.provider || !target?.model) {
+      if (!hasCustomTokens && !hasCustomRatio) {
         return baseCompactPressure.call(this, agent, header, signal, requireBelowThreshold);
       }
 
@@ -196,40 +267,45 @@ export function createAntigravityCompactionEngineClass(BasicCompactionEngine, lo
         return baseCompactPressure.call(this, agent, header, signal, requireBelowThreshold);
       }
 
-      const baseConfig = this.config;
+      const baseConfig = this.config ?? {};
       const baseOverride = Array.isArray(baseConfig.modelPolicies)
         ? baseConfig.modelPolicies.find((policy) => policy.provider === target.provider && policy.model === target.model)
         : undefined;
-      const baseRatio = baseOverride?.thresholdRatio ?? baseConfig.thresholdRatio ?? 0.8;
-      const softThreshold = hasCustomRatio
-        ? Math.floor(contextWindow * configuredRatio)
-        : configuredTokens;
-      if (!Number.isFinite(softThreshold) || softThreshold < 1024 || softThreshold >= Math.floor(contextWindow * baseRatio)) {
+      const baseRatio = baseOverride?.thresholdRatio ?? baseConfig.thresholdRatio ?? DEFAULT_NATIVE_THRESHOLD_RATIO;
+      const baseHeadroom = baseOverride?.headroomTokens ?? baseConfig.headroomTokens ?? DEFAULT_NATIVE_HEADROOM_TOKENS;
+      const nativeHard = Math.floor(Math.min(contextWindow * baseRatio, Math.max(0, contextWindow - baseHeadroom)));
+      const softThreshold = resolveSoftCompactThreshold(contextWindow, configuredTokens, configuredRatio);
+
+      if (!Number.isFinite(softThreshold) || softThreshold < 1024 || softThreshold >= nativeHard) {
         return baseCompactPressure.call(this, agent, header, signal, requireBelowThreshold);
       }
 
       const softRatio = Math.max(0.01, Math.min(baseRatio, (softThreshold + 0.1) / contextWindow));
-      const maxRetain = Math.max(0, softThreshold - Math.min(4096, Math.floor(softThreshold * 0.5)));
-      const desiredRetain = Math.min(48000, Math.floor(softThreshold * 0.15));
-      const softRetainTokens = Math.min(maxRetain, Math.max(Math.min(4096, maxRetain), desiredRetain));
+      const baseQuoteTokens = baseOverride?.quoteTokens ?? baseConfig.quoteTokens ?? DEFAULT_NATIVE_QUOTE_TOKENS;
+      const softQuoteTokens = Math.max(0, Math.min(baseQuoteTokens, Math.floor(softThreshold * 0.15)));
+
+      const adaptPolicy = (policy) => {
+        const copy = {
+          ...policy,
+          thresholdRatio: softRatio,
+          quoteTokens: softQuoteTokens,
+        };
+        if (copy.retainTail === true) {
+          const maxRetain = Math.max(0, softThreshold - Math.min(4096, Math.floor(softThreshold * 0.5)));
+          const desiredRetain = Math.min(48000, Math.floor(softThreshold * 0.15));
+          copy.retainTokens = Math.min(maxRetain, Math.max(Math.min(4096, maxRetain), desiredRetain));
+          delete copy.retainRatio;
+        }
+        return copy;
+      };
+
       const softPolicies = Array.isArray(baseConfig.modelPolicies)
-        ? baseConfig.modelPolicies.map((policy) => {
-          const policyCopy = {
-            ...policy,
-            thresholdRatio: softRatio,
-            retainTokens: softRetainTokens,
-          };
-          delete policyCopy.retainRatio;
-          return policyCopy;
-        })
+        ? baseConfig.modelPolicies.map(adaptPolicy)
         : [];
       const softConfig = {
-        ...baseConfig,
-        thresholdRatio: softRatio,
-        retainTokens: softRetainTokens,
+        ...adaptPolicy(baseConfig),
         modelPolicies: softPolicies,
       };
-      delete softConfig.retainRatio;
 
       const self = Object.create(this, {
         config: {
@@ -242,10 +318,22 @@ export function createAntigravityCompactionEngineClass(BasicCompactionEngine, lo
       try {
         return await baseCompactPressure.call(self, agent, header, signal, requireBelowThreshold);
       } catch (error) {
-        if (requireBelowThreshold && !signal?.aborted) {
+        if (signal?.aborted) throw error;
+        if (requireBelowThreshold) {
           return baseCompactPressure.call(this, agent, header, signal, true);
         }
-        throw error;
+        // Protect DSH's native 90% hard safety net from false pressureFailures
+        // circuit-breaking when a transient large unread step prevents reducing
+        // below the soft threshold while total usage is still well below nativeHard.
+        const currentTokens = this.ctx.tokenMeter?.measure?.(agent.session, header)?.totalTokens;
+        if (typeof currentTokens === 'number' && currentTokens < nativeHard) {
+          logger?.warn?.(
+            `compaction-antigravity: soft compaction deferred at ${softThreshold} tokens `
+            + `(current ${currentTokens} < native ${nativeHard}): ${String(error)}`,
+          );
+          return null;
+        }
+        return baseCompactPressure.call(this, agent, header, signal, false);
       }
     };
   }
@@ -283,7 +371,7 @@ export function createAntigravityCompactionEngineClass(BasicCompactionEngine, lo
       const result = await baseSummarize.call(self, input, agent, signal);
       return {
         ...result,
-        summary: extractSummaryBlocks(result.summary),
+        summary: appendRecallFooter(extractSummaryBlocks(result.summary)),
       };
     };
   }
@@ -293,13 +381,6 @@ export function createAntigravityCompactionEngineClass(BasicCompactionEngine, lo
 
 /**
  * Resolve `BasicCompactionEngine` through the host's own module resolution.
- *
- * Order matters. `ctx.baseUrl` is the composed config file URL, so `createRequire`
- * on it resolves from the profile scope — the same place every other
- * `@deepseek-ai/*` import in the preset resolves from. Only when that fails do we
- * fall back to the loader: `EntryTree#import(name, getOuterStack)` takes an
- * error-stack callback as its second parameter, not a base URL, so it must be
- * called with the specifier alone.
  */
 async function loadBasicCompactionEngine(ctx) {
   const attempts = [];

@@ -24,7 +24,7 @@ window.__ModuleLoader__.load({
     const toolEn = {
       read_file: 'Read file', write_file: 'Write file', edit_file: 'Edit file',
       run_command: 'Run command', update_steps: 'Update steps',
-      update_focus: 'Update focus',
+      search_transcript: 'Search transcript',
       orchestrator_handoff_to_executor: 'Handoff to executor',
       orchestrator_request_replan: 'Request replan',
       swarm: 'Manage swarm',
@@ -35,7 +35,7 @@ window.__ModuleLoader__.load({
     const toolZh = {
       read_file: '读取文件', write_file: '写入文件', edit_file: '编辑文件',
       run_command: '运行命令', update_steps: '更新步骤',
-      update_focus: '更新进度',
+      search_transcript: '检索会话原文',
       orchestrator_handoff_to_executor: '交接给执行模型',
       orchestrator_request_replan: '退回规划模型',
       swarm: '蜂群管理',
@@ -49,7 +49,7 @@ window.__ModuleLoader__.load({
       edit_file: 'M7.5 3.5H3v10h10V8.5 M7 9.5l.7-2.6 4.8-4.8 1.8 1.8-4.8 4.8z M11.4 3.2l1.8 1.8',
       run_command: 'M3 2.8h10a1.5 1.5 0 0 1 1.5 1.5v7.4a1.5 1.5 0 0 1-1.5 1.5H3a1.5 1.5 0 0 1-1.5-1.5V4.3A1.5 1.5 0 0 1 3 2.8z M4.3 6l2 2-2 2 M8.4 10h3',
       update_steps: 'm2 4 1.3 1.4 2.3-2.6 M7.6 4.2h6.3 M2 8l1.3 1.4 2.3-2.6 M7.6 8.2h6.3 M2.3 12.2h3 M7.6 12.2h6.3',
-      update_focus: 'M8 2.5v2 M8 11.5v2 M2.5 8h2 M11.5 8h2 M8 4.5a3.5 3.5 0 1 0 0 7a3.5 3.5 0 1 0 0-7z',
+      search_transcript: 'M2.5 3.5h8 M2.5 6.8h5.5 M2.5 10.1h4.5 M10.5 7.5a2.8 2.8 0 1 0 0 5.6a2.8 2.8 0 1 0 0-5.6z M12.5 12.1 14.3 13.9',
       orchestrator_handoff_to_executor: 'M2.5 8h8.5 M8 4.5 11.5 8 8 11.5 M13.5 3.5v9',
       orchestrator_request_replan: 'M13.5 8H5 M8 4.5 4.5 8 8 11.5 M2.5 3.5v9',
       swarm: 'M8 3.2a1.7 1.7 0 1 0 0 3.4a1.7 1.7 0 1 0 0-3.4z M3.6 10.2a1.6 1.6 0 1 0 0 3.2a1.6 1.6 0 1 0 0-3.2z M12.4 10.2a1.6 1.6 0 1 0 0 3.2a1.6 1.6 0 1 0 0-3.2z M7.1 6.4 4.5 10.4 M8.9 6.4 11.5 10.4 M5.2 11.8h5.6',
@@ -237,7 +237,7 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       const base = command
         ? firstLine(commandSummary || (phase === 'preparing' ? '' : firstTextPrefix(args, ['Command', 'command', 'CommandLine', 'commandLine'], 400)))
         : file ? path
-        : toolName === 'update_focus' ? argSummary('Focus', 'focus')
+        : toolName === 'search_transcript' ? argSummary('query', 'Query')
         : toolName === 'orchestrator_handoff_to_executor' ? argSummary('plan')
         : toolName === 'orchestrator_request_replan' ? argSummary('reason')
         : toolName === 'swarm' ? (swarmTarget ? `${swarmAction} · ${swarmTarget}` : swarmAction)
@@ -442,6 +442,8 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       turnOff: 'Off',
       dismiss: 'Dismiss',
       ok: 'OK',
+      notice: 'Notice',
+      pinned: 'Pinned',
       error: 'Error',
       running: 'Running…',
       pickPlanner: 'Planner model',
@@ -472,9 +474,11 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       handoffs: '交接',
       toExecuting: '切到执行',
       toPlanning: '切回规划',
-      turnOff: '关闭',
-      dismiss: '关闭提示',
+      turnOff: '停用',
+      dismiss: '收起提示',
       ok: '完成',
+      notice: '提示',
+      pinned: '已锁定',
       error: '错误',
       running: '执行中…',
       pickPlanner: '选择规划模型',
@@ -555,14 +559,29 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
 .antigravity-orch-icon-btn { width:28px; height:28px; border:none; border-radius:999px; background:transparent; color:var(--dsw-alias-label-tertiary); cursor:pointer; display:inline-flex; align-items:center; justify-content:center; padding:0; transition:background .12s ease, color .12s ease; }
 .antigravity-orch-icon-btn:hover:not(:disabled) { background:var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.10)); color:var(--dsw-alias-label-secondary); }
 .antigravity-orch-icon-btn:disabled { opacity:.45; cursor:not-allowed; }
+.antigravity-orch-off-btn { border:1px solid var(--dsw-alias-border-l1); border-radius:999px; background:transparent; color:var(--dsw-alias-label-secondary); font:inherit; font-size:12px; font-weight:500; height:26px; padding:0 9px 0 7px; cursor:pointer; display:inline-flex; align-items:center; gap:4px; white-space:nowrap; transition:background .12s ease, color .12s ease, border-color .12s ease; }
+.antigravity-orch-off-btn:hover:not(:disabled) { border-color:color-mix(in srgb, var(--dsw-alias-state-error-primary, #e5484d) 40%, transparent); background:color-mix(in srgb, var(--dsw-alias-state-error-primary, #e5484d) 10%, transparent); color:var(--dsw-alias-state-error-primary, #e5484d); }
+.antigravity-orch-off-btn:disabled { opacity:.45; cursor:not-allowed; }
 .antigravity-orch-sr { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
-.antigravity-orch-output { isolation:isolate; box-sizing:border-box; border:0; border-radius:var(--dsw-radius-md, 10px); --dsw-elevation-stroke-color:var(--dsw-alias-border-l1); box-shadow:var(--dsw-elevation-panel, 0 1px 3px rgba(0,0,0,.06), 0 0 0 1px var(--dsw-alias-border-l1)); padding:8px 10px 10px; position:relative; min-width:0; }
+.antigravity-orch-output { isolation:isolate; box-sizing:border-box; border:0; border-radius:var(--dsw-radius-md, 10px); --dsw-elevation-stroke-color:var(--dsw-alias-border-l1); box-shadow:var(--dsw-elevation-panel, 0 1px 3px rgba(0,0,0,.06), 0 0 0 1px var(--dsw-alias-border-l1)); padding:8px 10px 10px; position:relative; min-width:0; overflow:hidden; }
 .antigravity-orch-output::before { z-index:-1; border-radius:inherit; background:var(--dsw-specific-menu, var(--dsw-alias-bg-layer-1)); backdrop-filter:var(--dsw-menu-backdrop-filter); content:""; pointer-events:none; position:absolute; inset:0; }
+.antigravity-orch-output[data-tier="toast"] { padding:6px 6px 8px 10px; }
+.antigravity-orch-output[data-tier="notice"] { --dsw-elevation-stroke-color:color-mix(in srgb, var(--dsw-alias-state-warning-primary, #d97706) 45%, transparent); }
 .antigravity-orch-output[data-kind="error"] { --dsw-elevation-stroke-color:color-mix(in srgb, var(--dsw-alias-state-error-primary, #e5484d) 45%, transparent); }
-.antigravity-orch-output-head { display:flex; align-items:center; justify-content:space-between; gap:8px; min-height:24px; }
-.antigravity-orch-output-title { display:flex; align-items:center; gap:6px; font-size:12.5px; font-weight:500; color:var(--dsw-alias-label-primary); }
-.antigravity-orch-pill { font-size:11px; padding:1px 7px; border-radius:999px; background:var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.08)); color:var(--dsw-alias-label-secondary); font-weight:500; }
+.antigravity-orch-output-head { display:flex; align-items:center; justify-content:space-between; gap:8px; min-height:24px; min-width:0; }
+.antigravity-orch-output-title { display:flex; align-items:center; gap:6px; font-size:12.5px; font-weight:500; color:var(--dsw-alias-label-primary); min-width:0; flex:1; }
+.antigravity-orch-toast-summary { min-width:0; flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; font-weight:400; color:var(--dsw-alias-label-secondary); user-select:text; }
+.antigravity-orch-pill { font-size:11px; padding:1px 7px; border-radius:999px; background:var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.08)); color:var(--dsw-alias-label-secondary); font-weight:500; flex:none; }
+.antigravity-orch-output[data-tier="notice"] .antigravity-orch-pill { color:var(--dsw-alias-state-warning-primary, #d97706); background:color-mix(in srgb, var(--dsw-alias-state-warning-primary, #d97706) 13%, transparent); }
 .antigravity-orch-output[data-kind="error"] .antigravity-orch-pill { color:var(--dsw-alias-state-error-primary, #e5484d); background:color-mix(in srgb, var(--dsw-alias-state-error-primary, #e5484d) 12%, transparent); }
+.antigravity-orch-pinned-pill { display:none; font-size:11px; padding:1px 6px; border-radius:999px; background:rgba(59,130,246,.12); color:#2563eb; font-weight:500; flex:none; }
+.antigravity-orch-output[data-pinned="true"] .antigravity-orch-pinned-pill { display:inline-flex; align-items:center; }
+.antigravity-orch-toast-track { position:absolute; left:0; right:0; bottom:0; height:2px; background:rgba(127,127,127,.10); overflow:hidden; pointer-events:none; }
+.antigravity-orch-toast-bar { height:100%; width:100%; transform-origin:left center; background:rgba(59,130,246,.55); animation:antigravity-toast-drain 4000ms linear forwards; }
+.antigravity-orch-output[data-paused="true"] .antigravity-orch-toast-bar { animation-play-state:paused; }
+.antigravity-orch-output[data-pinned="true"] .antigravity-orch-toast-track { display:none; }
+@keyframes antigravity-toast-drain { from { transform:scaleX(1); } to { transform:scaleX(0); } }
+@media (prefers-reduced-motion: reduce) { .antigravity-orch-toast-bar { animation:none; } }
 .antigravity-orch-pre { margin:6px 0 0; padding:8px 10px; max-height:220px; overflow:auto; border-radius:6px; border:none; background:var(--dsw-alias-markdown-code-block, rgba(127,127,127,.05)); white-space:pre-wrap; overflow-wrap:anywhere; user-select:text; font-family:ui-monospace, "Cascadia Mono", "SFMono-Regular", Consolas, monospace; font-size:12px; line-height:1.5; color:var(--dsw-alias-label-primary); }
 .antigravity-orch-output[data-kind="error"] .antigravity-orch-pre { color:var(--dsw-alias-state-error-primary, #e5484d); }
 .antigravity-orch-cmd { min-width:0; font-size:var(--dsh-content-font-size-secondary,13px); color:var(--dsw-alias-label-secondary); }
@@ -703,6 +722,8 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       turnOff: 'Off',
       dismiss: 'Dismiss',
       ok: 'OK',
+      notice: 'Notice',
+      pinned: 'Pinned',
       error: 'Error',
       running: 'Running…',
       working: 'working',
@@ -774,9 +795,11 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       on: '运行中',
       off: '未开启',
       panel: '面板',
-      turnOff: '关闭',
-      dismiss: '关闭提示',
+      turnOff: '停用',
+      dismiss: '收起提示',
       ok: '完成',
+      notice: '提示',
+      pinned: '已锁定',
       error: '错误',
       running: '执行中…',
       working: '执行中',
@@ -860,6 +883,7 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
             seq,
             kind: payload?.kind === 'error' ? 'error' : 'success',
             text: typeof payload?.text === 'string' ? payload.text : '',
+            subcommand: typeof payload?.subcommand === 'string' ? payload.subcommand : '',
           });
           notify();
         },
@@ -882,10 +906,37 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
     const orchOutputStore = createCommandOutputStore();
     const swarmOutputStore = createCommandOutputStore();
 
+    const PERSISTENT_QUERY_SUBCMDS = new Set(['status', 'models', 'help', 'board']);
+    const TOAST_AUTO_DISMISS_MS = 4000;
+
+    function classifyCommandOutput(output) {
+      if (!output) return 'toast';
+      if (output.kind === 'error') return 'error';
+      const text = typeof output.text === 'string' ? output.text : '';
+      const sub = typeof output.subcommand === 'string' ? output.subcommand.toLowerCase() : '';
+      if (PERSISTENT_QUERY_SUBCMDS.has(sub)) return 'query';
+      if (/(?:^|\n)(?:Warning|Note|Tip):/im.test(text) || /dirty worktree|fell back|unavailable/i.test(text)) {
+        return 'notice';
+      }
+      const lineCount = text ? text.split(/\r?\n/).length : 0;
+      if (
+        lineCount > 5
+        || /^(?:Orchestrator:\s*(?:ON|OFF)|Swarm:\s*(?:ON|OFF)|Current model:|Usage:|Recent board|Swarm board)/m.test(text)
+      ) {
+        return 'query';
+      }
+      return 'toast';
+    }
+
     function useCommandFeedback(store, sessionId, running) {
       const [output, setOutput] = useState(() => store.get(sessionId));
       const [busy, setBusy] = useState(false);
       const prevRunningRef = useRef(false);
+      const boxRef = useRef(null);
+      const toastTimerRef = useRef(null);
+      const toastRemainRef = useRef(TOAST_AUTO_DISMISS_MS);
+      const toastStartRef = useRef(0);
+      const toastPinnedRef = useRef(false);
 
       useEffect(() => {
         setOutput(store.get(sessionId));
@@ -902,7 +953,79 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
         prevRunningRef.current = running;
       }, [store, running, sessionId]);
 
-      return { output, busy, setBusy };
+      const tier = classifyCommandOutput(output);
+      const isToast = Boolean(output && tier === 'toast');
+      const outputSeq = output?.seq ?? 0;
+
+      useEffect(() => {
+        if (toastTimerRef.current) {
+          clearTimeout(toastTimerRef.current);
+          toastTimerRef.current = null;
+        }
+        toastPinnedRef.current = false;
+        toastRemainRef.current = TOAST_AUTO_DISMISS_MS;
+        const el = boxRef.current;
+        if (el?.dataset) {
+          delete el.dataset.pinned;
+          delete el.dataset.paused;
+        }
+        if (!isToast || !sessionId || typeof setTimeout !== 'function') return undefined;
+        toastStartRef.current = Date.now();
+        toastTimerRef.current = setTimeout(() => {
+          toastTimerRef.current = null;
+          if (!toastPinnedRef.current) store.clear(sessionId);
+        }, TOAST_AUTO_DISMISS_MS);
+        return () => {
+          if (toastTimerRef.current) {
+            clearTimeout(toastTimerRef.current);
+            toastTimerRef.current = null;
+          }
+        };
+      }, [store, sessionId, isToast, outputSeq]);
+
+      const pauseToast = () => {
+        if (!isToast || toastPinnedRef.current) return;
+        if (toastTimerRef.current) {
+          clearTimeout(toastTimerRef.current);
+          toastTimerRef.current = null;
+          const elapsed = Math.max(0, Date.now() - toastStartRef.current);
+          toastRemainRef.current = Math.max(150, toastRemainRef.current - elapsed);
+        }
+        if (boxRef.current?.dataset) boxRef.current.dataset.paused = 'true';
+      };
+
+      const resumeToast = () => {
+        if (!isToast || toastPinnedRef.current || toastTimerRef.current || !sessionId) return;
+        if (boxRef.current?.dataset) delete boxRef.current.dataset.paused;
+        if (typeof setTimeout !== 'function') return;
+        toastStartRef.current = Date.now();
+        toastTimerRef.current = setTimeout(() => {
+          toastTimerRef.current = null;
+          if (!toastPinnedRef.current) store.clear(sessionId);
+        }, toastRemainRef.current);
+      };
+
+      // Pin in place via dataset mutation (no React state re-render) so text
+      // drag-selection inside the toast is never interrupted.
+      const pinToastInPlace = () => {
+        if (!isToast || toastPinnedRef.current) return;
+        toastPinnedRef.current = true;
+        if (toastTimerRef.current) {
+          clearTimeout(toastTimerRef.current);
+          toastTimerRef.current = null;
+        }
+        if (boxRef.current?.dataset) {
+          boxRef.current.dataset.pinned = 'true';
+          delete boxRef.current.dataset.paused;
+        }
+      };
+
+      return {
+        output,
+        busy,
+        setBusy,
+        feedbackControls: { boxRef, tier, isToast, pauseToast, resumeToast, pinToastInPlace },
+      };
     }
 
     async function executeDockCommand(getRemoteRunner, store, sessionId, line, clearOnSuccess, setBusy) {
@@ -942,19 +1065,53 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       }, h('path', { d: 'M4.5 4.5l7 7 M11.5 4.5l-7 7' }));
     }
 
-    function renderCommandOutputBox({ commandName, output, onDismiss, t }) {
+    function renderPowerGlyph() {
+      return h('svg', {
+        width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none',
+        stroke: 'currentColor', strokeWidth: 1.3, strokeLinecap: 'round', strokeLinejoin: 'round',
+        'aria-hidden': true, focusable: 'false',
+      }, h('path', { d: 'M8 2.4v4.6 M4.9 4.5a4.8 4.8 0 1 0 6.2 0' }));
+    }
+
+    function renderCommandOutputBox({ commandName, output, onDismiss, controls, t }) {
       if (!output) return null;
-      return h('div', { className: 'antigravity-orch-output', 'data-kind': output.kind },
-        h('div', { className: 'antigravity-orch-output-head' },
-          h('div', { className: 'antigravity-orch-output-title' },
-            h('span', null, `>_ /${commandName}`),
-            h('span', { className: 'antigravity-orch-pill' }, output.kind === 'error' ? t('error') : t('ok'))),
-          h('button', {
-            type: 'button', className: 'antigravity-orch-icon-btn',
-            title: t('dismiss'), 'aria-label': t('dismiss'),
-            onClick: onDismiss,
-          }, renderCloseGlyph(), h('span', { className: 'antigravity-orch-sr' }, t('dismiss')))),
-        output.text && h('pre', { className: 'antigravity-orch-pre' }, output.text));
+      const tier = controls?.tier ?? classifyCommandOutput(output);
+      const isToast = controls ? controls.isToast : tier === 'toast';
+      const pillText = tier === 'error'
+        ? t('error')
+        : tier === 'notice'
+          ? t('notice')
+          : t('ok');
+      const summaryLine = firstLine(output.text || '');
+
+      return h('div', {
+        ref: controls?.boxRef,
+        key: `cmd-out-${output.seq ?? 0}`,
+        className: 'antigravity-orch-output',
+        'data-kind': output.kind,
+        'data-tier': tier,
+        onMouseEnter: isToast ? controls?.pauseToast : undefined,
+        onMouseLeave: isToast ? controls?.resumeToast : undefined,
+        onPointerDown: isToast ? controls?.pinToastInPlace : undefined,
+      },
+      h('div', { className: 'antigravity-orch-output-head' },
+        h('div', { className: 'antigravity-orch-output-title' },
+          h('span', { style: { flex: 'none' } }, `>_ /${commandName}`),
+          h('span', { className: 'antigravity-orch-pill' }, pillText),
+          isToast && h('span', { className: 'antigravity-orch-pinned-pill' }, t('pinned')),
+          isToast && summaryLine && h('span', {
+            className: 'antigravity-orch-toast-summary',
+            title: output.text,
+          }, summaryLine)),
+        h('button', {
+          type: 'button', className: 'antigravity-orch-icon-btn',
+          title: t('dismiss'), 'aria-label': t('dismiss'),
+          onPointerDown: (event) => { event?.stopPropagation?.(); },
+          onClick: onDismiss,
+        }, renderCloseGlyph(), h('span', { className: 'antigravity-orch-sr' }, t('dismiss')))),
+      !isToast && output.text && h('pre', { className: 'antigravity-orch-pre' }, output.text),
+      isToast && h('div', { className: 'antigravity-orch-toast-track', 'aria-hidden': true },
+        h('div', { className: 'antigravity-orch-toast-bar' })));
     }
 
     function formatShortRoute(route) {
@@ -1006,7 +1163,7 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       return function OrchestratorDock({ sessionId, useSession, useProjection, t }) {
         const state = typeof useProjection === 'function' ? useProjection('antigravityOrchestrator') : null;
         const running = typeof useSession === 'function' ? Boolean(useSession((s) => s?.running)) : false;
-        const { output, busy, setBusy } = useCommandFeedback(orchOutputStore, sessionId, running);
+        const { output, busy, setBusy, feedbackControls } = useCommandFeedback(orchOutputStore, sessionId, running);
 
         const [openRole, setOpenRole] = useState(null);
         const [anchorRect, setAnchorRect] = useState(null);
@@ -1154,7 +1311,7 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
         const plannerDisplay = resolveRouteDisplay(state?.planner, catalogState.groups);
         const executorDisplay = resolveRouteDisplay(state?.executor, catalogState.groups);
         const routeSummary = `${plannerDisplay.canonical} → ${executorDisplay.canonical}`;
-        const closeGlyph = renderCloseGlyph();
+        const powerGlyph = renderPowerGlyph();
         const swapGlyph = h('svg', {
           width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none',
           stroke: 'currentColor', strokeWidth: 1.3, strokeLinecap: 'round', strokeLinejoin: 'round',
@@ -1422,15 +1579,16 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
                 onClick: () => runQuick(phase === 'executing' ? '/orchestrator phase planning' : '/orchestrator phase executing'),
               }, swapGlyph, h('span', { className: 'antigravity-orch-sr' }, switchPhaseLabel)),
               h('button', {
-                type: 'button', className: 'antigravity-orch-icon-btn', disabled: actionDisabled,
+                type: 'button', className: 'antigravity-orch-off-btn', disabled: actionDisabled,
                 title: t('turnOff'), 'aria-label': t('turnOff'),
                 onClick: () => runQuick('/orchestrator off', true),
-              }, closeGlyph, h('span', { className: 'antigravity-orch-sr' }, t('turnOff'))))),
+              }, powerGlyph, h('span', null, t('turnOff'))))),
           popoverElement,
           renderCommandOutputBox({
             commandName: 'orchestrator',
             output,
             onDismiss: () => orchOutputStore.clear(sessionId),
+            controls: feedbackControls,
             t,
           }));
       };
@@ -1446,7 +1604,7 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       return function SwarmDock({ sessionId, useSession, useProjection, t }) {
         const state = typeof useProjection === 'function' ? useProjection('antigravitySwarm') : null;
         const running = typeof useSession === 'function' ? Boolean(useSession((s) => s?.running)) : false;
-        const { output, busy, setBusy } = useCommandFeedback(swarmOutputStore, sessionId, running);
+        const { output, busy, setBusy, feedbackControls } = useCommandFeedback(swarmOutputStore, sessionId, running);
 
         const enabled = Boolean(state && state.enabled);
         if (!enabled && !output) return null;
@@ -1483,14 +1641,15 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
                 onClick: () => openSwarmTab(sessionId),
               }, t('panel')),
               runRemoteCommand && sessionId && h('button', {
-                type: 'button', className: 'antigravity-orch-icon-btn', disabled: actionDisabled,
+                type: 'button', className: 'antigravity-orch-off-btn', disabled: actionDisabled,
                 title: t('turnOff'), 'aria-label': t('turnOff'),
                 onClick: () => runQuick('/swarm off', true),
-              }, renderCloseGlyph(), h('span', { className: 'antigravity-orch-sr' }, t('turnOff'))))),
+              }, renderPowerGlyph(), h('span', null, t('turnOff'))))),
           renderCommandOutputBox({
             commandName: 'swarm',
             output,
             onDismiss: () => swarmOutputStore.clear(sessionId),
+            controls: feedbackControls,
             t,
           }));
       };
@@ -3090,6 +3249,660 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       }, h('path', { d: toolIcons.swarm }));
     }
 
+    const settingsLocale = 'antigravity-settings';
+    const settingsEn = {
+      title: 'Antigravity Mode Defaults',
+      subtitle: 'Saved automatically. Context compaction takes effect on the next step; Orchestrator and Swarm defaults apply to newly enabled sessions.',
+      saved: 'Saved',
+      saving: 'Saving…',
+      synced: 'Synced',
+      loadError: 'Failed to load defaults',
+      saveError: 'Failed to save setting',
+      reset: 'Reset defaults',
+      resetDone: 'Defaults restored',
+      groupCompaction: 'Context & Auto-Compaction',
+      groupOrchestrator: 'Orchestrator (Dual-Model)',
+      groupSwarm: 'Swarm Collaboration',
+      compactTitle: 'Soft auto-compaction threshold',
+      compactDesc: 'Triggers 9-section compaction early across single-model sessions, Orchestrator, and Swarm workers / subagents.',
+      modeDual: 'Smart dual (Recommended)',
+      modeTokens: 'Fixed tokens',
+      modeRatio: 'Window %',
+      modeNative: 'Native (90%)',
+      ratioCapLabel: 'Window cap',
+      tokenCapLabel: 'Token cap',
+      takeMin: 'min of both',
+      presetsLabel: 'Presets',
+      customLabel: 'Custom',
+      nativeHint: 'Delegates auto-compaction to DSH native model window pressure (~90%).',
+      plannerTitle: 'Default Planner model',
+      plannerDesc: 'Used for read-only planning and post-edit review; leave unset to follow the current session model.',
+      executorTitle: 'Default Executor model',
+      executorDesc: 'Used to apply code edits and run commands; leave unset to follow the current session model.',
+      followCurrent: 'Follow current session model',
+      followCurrentOpt: 'Follow current session model (unset)',
+      clearRoute: 'Clear saved model',
+      staleBadge: 'Unavailable',
+      staleNotice: 'This saved model is no longer in the DSH model list; starting Orchestrator will fall back to the current session model.',
+      clearStale: 'Clear stale model',
+      autoReviewTitle: 'Auto-review after file edits',
+      autoReviewDesc: 'Automatically hands back to Planner for read-only review after Executor modifies workspace files.',
+      frictionTitle: 'Consecutive failure hand-back threshold',
+      frictionDesc: 'Returns control to Planner for replanning after this many consecutive tool/command failures (1–10).',
+      timesUnit: '×',
+      worktreeTitle: 'Enable Git Worktree isolation by default',
+      worktreeDesc: 'Spawns Swarm workers in isolated Git worktrees by default to avoid concurrent edit conflicts.',
+      maxWorkersTitle: 'Maximum concurrent workers',
+      maxWorkersDesc: 'Upper limit on active Swarm workers (1–16, default 8); also bounded by host subagent concurrency.',
+      workersUnit: '',
+      approvalTitle: 'Worker write approval policy',
+      approvalDesc: 'Controls how high-privilege file writes and shell mutations from Swarm workers are approved.',
+      policyDelegate: 'Delegate root',
+      policyAutoRead: 'Auto-read',
+      policyStrict: 'Strict',
+      policyDelegateDesc: 'Root session approves worker actions under the active session permission policy (default).',
+      policyAutoReadDesc: 'Read-only inspection is auto-allowed; file edits and mutating commands still prompt.',
+      policyStrictDesc: 'Every approval-gated worker tool call prompts explicitly.',
+      loadingModels: 'Loading models…',
+      noModels: 'No models available',
+      companionHint: 'Recommended companion: Antigravity theme (dsh-antigravity-theme) for an experience closer to native Antigravity.',
+    };
+    const settingsZh = {
+      title: 'Antigravity 模式默认配置',
+      subtitle: '修改后实时自动保存。软压缩设置下一步立即生效；编排器与 Swarm 默认项对新开启的会话生效，不打断运行中的会话。',
+      saved: '已自动保存',
+      saving: '正在保存…',
+      synced: '已与本地存储同步',
+      loadError: '加载默认配置失败',
+      saveError: '保存配置失败',
+      reset: '恢复默认',
+      resetDone: '已恢复出厂默认',
+      groupCompaction: '上下文与自动压缩',
+      groupOrchestrator: 'Orchestrator 双模型编排',
+      groupSwarm: 'Swarm 蜂群协作',
+      compactTitle: '自动软压缩阈值',
+      compactDesc: '在上下文接近物理上限前自动触发 9 段式压缩；同时对普通单模型会话、Orchestrator 及 Swarm Worker / 子智能体生效。',
+      modeDual: '智能双约束（推荐）',
+      modeTokens: '仅固定 Token',
+      modeRatio: '仅窗口百分比',
+      modeNative: '跟随原生（90%）',
+      ratioCapLabel: '比例上限',
+      tokenCapLabel: 'Token 封顶',
+      takeMin: '取较小值',
+      presetsLabel: '快捷预设',
+      customLabel: '自定义',
+      nativeHint: '不设额外软阈值，完全交给当前模型在 DSH 内的原生上下文窗口（约 90%）触发压缩。',
+      plannerTitle: '默认 Planner 模型',
+      plannerDesc: '负责规划方案、拆解步骤与改后审查；未固定时自动沿用当前会话模型。',
+      executorTitle: '默认 Executor 模型',
+      executorDesc: '负责按计划修改代码与执行命令；未固定时自动沿用当前会话模型。',
+      followCurrent: '跟随当前会话模型',
+      followCurrentOpt: '跟随当前会话模型（不固定）',
+      clearRoute: '清除固定模型，恢复跟随当前会话',
+      staleBadge: '已失效',
+      staleNotice: '该模型已从当前 DSH 模型列表中移除；开启编排器时会自动回退到当前会话模型并清理此项。',
+      clearStale: '清除失效项',
+      autoReviewTitle: '改完文件自动触发审查',
+      autoReviewDesc: 'Executor 修改工作区文件后，本轮结束自动切回 Planner 只读复核改动。',
+      frictionTitle: '连续失败自动回退阈值',
+      frictionDesc: 'Executor 连续触发工具或命令失败达到该次数后，自动切回 Planner 重新规划（范围 1–10）。',
+      timesUnit: ' 次',
+      worktreeTitle: '默认启用 Git Worktree 隔离工作区',
+      worktreeDesc: '新建 Swarm 成员默认使用独立 Git Worktree 分支，避免多 Worker 并发写冲突；派发时仍可单独覆盖。',
+      maxWorkersTitle: '最大 Worker 并发上限',
+      maxWorkersDesc: '单次 Swarm 允许同时活跃的 Worker 数量上限（1–16，默认 8）；实际并发同时受宿主子智能体上限约束。',
+      workersUnit: ' 个',
+      approvalTitle: 'Worker 写操作审批策略',
+      approvalDesc: '控制蜂群成员调用文件变更与高权限命令时的审批流转方式。',
+      policyDelegate: '主会话代审',
+      policyAutoRead: '只读免批',
+      policyStrict: '严格审批',
+      policyDelegateDesc: '由主会话按当前工作区权限策略统一代审，协作最流畅（默认）。',
+      policyAutoReadDesc: '只读查询自动放行；文件写入与变更命令仍需人工确认。',
+      policyStrictDesc: '所有需要审批的工具调用均逐项弹窗确认，安全边界最严格。',
+      loadingModels: '正在加载模型列表…',
+      noModels: '暂无可用模型',
+      companionHint: '推荐搭配主题插件 (dsh-antigravity-theme)，体验更接近原生 Antigravity。',
+    };
+
+    const settingsStyles = `
+.ag-cfg { display:flex; flex-direction:column; gap:18px; color:var(--dsw-alias-label-primary); font-size:13px; padding:4px 0 6px; min-width:0; }
+.ag-cfg-head { display:flex; flex-wrap:wrap; align-items:flex-start; justify-content:space-between; gap:10px; }
+.ag-cfg-head-text { display:flex; flex-direction:column; gap:3px; min-width:0; flex:1; }
+.ag-cfg-title-row { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+.ag-cfg-title { margin:0; font-size:14px; font-weight:600; color:var(--dsw-alias-label-primary); line-height:1.4; }
+.ag-cfg-sub { margin:0; font-size:12px; color:var(--dsw-alias-label-secondary); line-height:1.5; }
+.ag-cfg-pill { display:inline-flex; align-items:center; gap:5px; padding:1px 8px; border-radius:999px; font-size:11.5px; line-height:18px; background:var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.08)); color:var(--dsw-alias-label-secondary); }
+.ag-cfg-pill[data-tone="ok"] { color:var(--dsw-alias-state-success-primary, #059669); background:color-mix(in srgb, var(--dsw-alias-state-success-primary, #10b981) 12%, transparent); }
+.ag-cfg-pill[data-tone="err"] { color:var(--dsw-alias-state-error-primary, #e5484d); background:color-mix(in srgb, var(--dsw-alias-state-error-primary, #e5484d) 12%, transparent); }
+.ag-cfg-pill[data-tone="warn"] { color:var(--dsw-alias-state-warning-primary, #d97706); background:color-mix(in srgb, var(--dsw-alias-state-warning-primary, #f59e0b) 14%, transparent); font-weight:500; }
+.ag-cfg-btn { display:inline-flex; align-items:center; justify-content:center; gap:5px; height:30px; padding:0 11px; border-radius:8px; border:1px solid var(--dsw-alias-border-l1); background:var(--dsw-alias-bg-base, transparent); color:var(--dsw-alias-label-primary); font:inherit; font-size:12px; font-weight:500; cursor:pointer; transition:background .12s ease, border-color .12s ease, opacity .12s ease; white-space:nowrap; }
+.ag-cfg-btn:hover:not(:disabled) { background:var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.08)); }
+.ag-cfg-btn:disabled { opacity:.45; cursor:not-allowed; }
+.ag-cfg-section { display:flex; flex-direction:column; gap:8px; min-width:0; }
+.ag-cfg-section-head { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:0 2px; }
+.ag-cfg-section-title { font-size:12px; font-weight:600; color:var(--dsw-alias-label-secondary); letter-spacing:.01em; }
+.ag-cfg-list { display:flex; flex-direction:column; gap:8px; min-width:0; }
+.ag-cfg-row { display:flex; flex-direction:column; gap:10px; padding:12px 14px; border-radius:12px; border:1px solid var(--dsw-alias-border-l1); background:color-mix(in srgb, var(--dsw-alias-label-primary) 2.5%, var(--dsw-alias-bg-layer-1, transparent)); min-width:0; }
+.ag-cfg-row[data-stale="true"] { border-color:color-mix(in srgb, var(--dsw-alias-state-warning-primary, #f59e0b) 42%, transparent); background:color-mix(in srgb, var(--dsw-alias-state-warning-primary, #f59e0b) 6%, var(--dsw-alias-bg-layer-1, transparent)); }
+.ag-cfg-row-main { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px 14px; min-width:0; }
+.ag-cfg-row-info { display:flex; flex-direction:column; gap:2px; min-width:0; flex:1 1 240px; }
+.ag-cfg-row-title { display:flex; flex-wrap:wrap; align-items:center; gap:6px; font-size:13.5px; font-weight:500; color:var(--dsw-alias-label-primary); line-height:1.4; }
+.ag-cfg-row-desc { font-size:12px; color:var(--dsw-alias-label-secondary); line-height:1.45; }
+.ag-cfg-row-ctrl { display:flex; align-items:center; gap:6px; flex:none; position:relative; }
+.ag-cfg-row-sub { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px 12px; padding-top:9px; border-top:1px solid var(--dsw-alias-border-l1); font-size:12px; color:var(--dsw-alias-label-secondary); }
+.ag-cfg-toggle { position:relative; width:38px; height:22px; border-radius:999px; border:none; padding:0; background:color-mix(in srgb, var(--dsw-alias-label-primary) 20%, transparent); cursor:pointer; flex:none; transition:background .15s ease; }
+.ag-cfg-toggle[aria-checked="true"] { background:var(--dsw-alias-label-primary); }
+.ag-cfg-toggle-thumb { position:absolute; top:2px; left:2px; width:18px; height:18px; border-radius:50%; background:var(--dsw-alias-bg-base, #fff); transition:transform .15s ease; box-shadow:0 1px 2px rgba(0,0,0,.18); }
+.ag-cfg-toggle[aria-checked="true"] .ag-cfg-toggle-thumb { transform:translateX(16px); }
+.ag-cfg-stepper { display:inline-flex; align-items:center; gap:4px; }
+.ag-cfg-step-btn { width:28px; height:28px; padding:0; border-radius:8px; border:1px solid var(--dsw-alias-border-l1); background:var(--dsw-alias-bg-base, transparent); color:var(--dsw-alias-label-primary); font:inherit; font-size:14px; cursor:pointer; display:inline-flex; align-items:center; justify-content:center; }
+.ag-cfg-step-btn:hover:not(:disabled) { background:var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.08)); }
+.ag-cfg-step-btn:disabled { opacity:.4; cursor:not-allowed; }
+.ag-cfg-step-val { min-width:48px; text-align:center; font-size:12.5px; font-weight:500; font-variant-numeric:tabular-nums; color:var(--dsw-alias-label-primary); }
+.ag-cfg-seg { display:inline-flex; flex-wrap:wrap; align-items:center; gap:2px; padding:2px; border-radius:8px; border:1px solid var(--dsw-alias-border-l1); background:var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.06)); max-width:100%; }
+.ag-cfg-seg-btn { border:none; border-radius:6px; background:transparent; color:var(--dsw-alias-label-secondary); font:inherit; font-size:11.5px; padding:4px 7px; cursor:pointer; transition:background .12s ease, color .12s ease; white-space:nowrap; }
+.ag-cfg-seg-btn:hover:not([data-active="true"]) { color:var(--dsw-alias-label-primary); }
+.ag-cfg-seg-btn[data-active="true"] { background:var(--dsw-alias-bg-base, #fff); color:var(--dsw-alias-label-primary); font-weight:500; box-shadow:0 1px 2px rgba(0,0,0,.08); }
+.ag-cfg-field { display:inline-flex; align-items:center; gap:4px; white-space:nowrap; }
+.ag-cfg-chip { border:1px solid var(--dsw-alias-border-l1); border-radius:6px; background:var(--dsw-alias-bg-base, transparent); color:var(--dsw-alias-label-secondary); font:inherit; font-size:12px; padding:3px 8px; cursor:pointer; font-variant-numeric:tabular-nums; }
+.ag-cfg-chip:hover { color:var(--dsw-alias-label-primary); }
+.ag-cfg-chip[data-active="true"] { border-color:rgba(59,130,246,.55); background:rgba(59,130,246,.11); color:#2563eb; font-weight:500; }
+.ag-cfg-input { width:56px; height:28px; padding:0 6px; border-radius:6px; border:1px solid var(--dsw-alias-border-l1); background:var(--dsw-alias-bg-base, transparent); color:var(--dsw-alias-label-primary); font:inherit; font-size:12px; font-variant-numeric:tabular-nums; text-align:right; }
+.ag-cfg-input:focus { outline:none; border-color:#3b82f6; }
+.ag-cfg-picker-btn { display:inline-flex; align-items:center; gap:6px; height:30px; max-width:300px; padding:0 9px; border-radius:8px; border:1px solid var(--dsw-alias-border-l1); background:var(--dsw-alias-bg-base, transparent); color:var(--dsw-alias-label-primary); font:inherit; font-size:12px; cursor:pointer; }
+.ag-cfg-picker-btn:hover { background:var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.07)); }
+.ag-cfg-picker-clear { width:28px; height:28px; padding:0; border-radius:8px; border:1px solid var(--dsw-alias-border-l1); background:var(--dsw-alias-bg-base, transparent); color:var(--dsw-alias-label-secondary); cursor:pointer; display:inline-flex; align-items:center; justify-content:center; }
+.ag-cfg-picker-clear:hover { color:var(--dsw-alias-label-primary); background:var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.08)); }
+.ag-cfg-popover { position:absolute; right:0; top:calc(100% + 6px); z-index:90; width:300px; max-width:calc(100vw - 48px); max-height:310px; overflow-y:auto; padding:6px; border-radius:12px; border:1px solid var(--dsw-alias-border-l1); background:var(--dsw-specific-menu, var(--dsw-alias-bg-layer-1, #fff)); box-shadow:var(--dsw-elevation-panel, 0 10px 28px rgba(0,0,0,.15)); display:flex; flex-direction:column; gap:4px; }
+.ag-cfg-pop-group { padding:5px 8px 2px; font-size:11px; font-weight:600; color:var(--dsw-alias-label-tertiary); }
+.ag-cfg-pop-item { border:none; border-radius:8px; background:transparent; color:var(--dsw-alias-label-primary); font:inherit; font-size:12px; padding:6px 8px; text-align:left; cursor:pointer; display:flex; align-items:center; justify-content:space-between; gap:8px; width:100%; }
+.ag-cfg-pop-item:hover { background:var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.08)); }
+.ag-cfg-pop-item[data-active="true"] { background:rgba(59,130,246,.10); color:#2563eb; font-weight:500; }
+.ag-cfg-pop-efforts { display:flex; flex-wrap:wrap; gap:4px; padding:2px 8px 5px; }
+.ag-cfg-stale-line { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; padding-top:8px; border-top:1px solid color-mix(in srgb, var(--dsw-alias-state-warning-primary, #f59e0b) 25%, transparent); font-size:12px; color:var(--dsw-alias-state-warning-primary, #d97706); }
+.ag-cfg-companion { margin:2px 0 0; padding-top:10px; border-top:1px solid var(--dsw-alias-border-l1); font-size:12px; color:var(--dsw-alias-label-tertiary); line-height:1.5; }
+`;
+
+    function detectCompactMode(compaction) {
+      const hasTok = typeof compaction?.compactThresholdTokens === 'number' && compaction.compactThresholdTokens > 0;
+      const hasRat = typeof compaction?.compactThresholdRatio === 'number' && compaction.compactThresholdRatio > 0;
+      if (hasTok && hasRat) return 'dual';
+      if (hasTok) return 'tokens';
+      if (hasRat) return 'ratio';
+      return 'native';
+    }
+
+    function isAtFactoryDefaults(data) {
+      if (!data) return true;
+      const f = data.factoryDefaults ?? {
+        compaction: { compactThresholdTokens: 375000, compactThresholdRatio: 0.6 },
+        orchestrator: { planner: null, executor: null, autoReview: true, frictionThreshold: 2 },
+        swarm: { defaultWorktree: false, maxWorkers: 8, approvalPolicy: 'delegate-root' },
+      };
+      return (
+        (data.compaction?.compactThresholdTokens ?? null) === f.compaction.compactThresholdTokens
+        && (data.compaction?.compactThresholdRatio ?? null) === f.compaction.compactThresholdRatio
+        && (data.orchestrator?.planner ?? null) === null
+        && (data.orchestrator?.executor ?? null) === null
+        && (data.orchestrator?.autoReview ?? true) === f.orchestrator.autoReview
+        && (data.orchestrator?.frictionThreshold ?? 2) === f.orchestrator.frictionThreshold
+        && (data.swarm?.defaultWorktree ?? false) === f.swarm.defaultWorktree
+        && (data.swarm?.maxWorkers ?? 8) === f.swarm.maxWorkers
+        && (data.swarm?.approvalPolicy ?? 'delegate-root') === f.swarm.approvalPolicy
+      );
+    }
+
+    function formatDualPreview(ratio, tokens) {
+      const windows = [
+        { label: '128k', size: 128000 },
+        { label: '200k', size: 200000 },
+        { label: '400k', size: 400000 },
+        { label: '1M', size: 1000000 },
+      ];
+      return windows.map((w) => {
+        const eff = Math.min(Math.floor(w.size * ratio), tokens);
+        const k = Math.round(eff / 1000);
+        return `${w.label}→${k}k`;
+      }).join(' · ');
+    }
+
+    function createSettingsPanel(fetchModelCatalog, fetchDefaultsApi) {
+      return function AntigravitySettingsPanel({ t }) {
+        const [data, setData] = useState(null);
+        const [status, setStatus] = useState({ tone: 'idle', text: '' });
+        const [models, setModels] = useState({ status: 'idle', groups: [] });
+        const [openRole, setOpenRole] = useState(null);
+        const [draftTokK, setDraftTokK] = useState('375');
+        const [draftRatioPct, setDraftRatioPct] = useState('60');
+
+        const syncDrafts = (next) => {
+          if (typeof next?.compaction?.compactThresholdTokens === 'number') {
+            setDraftTokK(String(Math.round(next.compaction.compactThresholdTokens / 1000)));
+          }
+          if (typeof next?.compaction?.compactThresholdRatio === 'number') {
+            setDraftRatioPct(String(Math.round(next.compaction.compactThresholdRatio * 100)));
+          }
+        };
+
+        useEffect(() => {
+          let cancelled = false;
+          fetchDefaultsApi('GET').then((res) => {
+            if (cancelled) return;
+            if (res?.ok && res.value) {
+              setData(res.value);
+              syncDrafts(res.value);
+              setStatus({ tone: 'ok', text: t('synced') });
+            } else {
+              setStatus({ tone: 'err', text: res?.error || t('loadError') });
+            }
+          }).catch(() => {
+            if (!cancelled) setStatus({ tone: 'err', text: t('loadError') });
+          });
+          if (typeof fetchModelCatalog === 'function') {
+            fetchModelCatalog(false).then((res) => {
+              if (!cancelled && res?.ok && Array.isArray(res.groups)) {
+                setModels({ status: 'ready', groups: res.groups });
+              }
+            }).catch(() => {});
+          }
+          return () => { cancelled = true; };
+        }, []);
+
+        useEffect(() => {
+          if (!openRole || typeof document === 'undefined') return undefined;
+          const onKey = (ev) => { if (ev?.key === 'Escape') setOpenRole(null); };
+          document.addEventListener('keydown', onKey);
+          return () => document.removeEventListener('keydown', onKey);
+        }, [openRole]);
+
+        const applyPatch = async (payload, okMsg) => {
+          setStatus({ tone: 'idle', text: t('saving') });
+          try {
+            const res = await fetchDefaultsApi('POST', payload);
+            if (res?.ok && res.value) {
+              setData(res.value);
+              syncDrafts(res.value);
+              setStatus({ tone: 'ok', text: okMsg || t('saved') });
+            } else {
+              setStatus({ tone: 'err', text: res?.error || t('saveError') });
+            }
+          } catch {
+            setStatus({ tone: 'err', text: t('saveError') });
+          }
+        };
+
+        const current = data ?? {
+          compaction: { compactThresholdTokens: 375000, compactThresholdRatio: 0.6 },
+          orchestrator: { planner: null, executor: null, autoReview: true, frictionThreshold: 2 },
+          swarm: { defaultWorktree: false, maxWorkers: 8, approvalPolicy: 'delegate-root' },
+          stale: { planner: false, executor: false },
+        };
+
+        const compactMode = detectCompactMode(current.compaction);
+        const curTokens = current.compaction?.compactThresholdTokens ?? 375000;
+        const curRatio = current.compaction?.compactThresholdRatio ?? 0.6;
+        const atFactory = isAtFactoryDefaults(data);
+
+        const setCompactMode = (mode) => {
+          const safeTok = Math.min(2000000, Math.max(64000, Number(curTokens) || 375000));
+          const safeRat = Math.min(0.95, Math.max(0.1, Number(curRatio) || 0.6));
+          if (mode === 'dual') {
+            void applyPatch({ compaction: { compactThresholdTokens: safeTok, compactThresholdRatio: safeRat } });
+          } else if (mode === 'tokens') {
+            void applyPatch({ compaction: { compactThresholdTokens: safeTok, compactThresholdRatio: null } });
+          } else if (mode === 'ratio') {
+            void applyPatch({ compaction: { compactThresholdTokens: null, compactThresholdRatio: safeRat } });
+          } else {
+            void applyPatch({ compaction: { compactThresholdTokens: null, compactThresholdRatio: null } });
+          }
+        };
+
+        const commitTokensK = (rawK, keepRatio) => {
+          const clampedK = Math.min(2000, Math.max(64, Math.round(Number(rawK) || 375)));
+          setDraftTokK(String(clampedK));
+          void applyPatch({
+            compaction: {
+              compactThresholdTokens: clampedK * 1000,
+              compactThresholdRatio: keepRatio ? (current.compaction?.compactThresholdRatio ?? 0.6) : null,
+            },
+          });
+        };
+
+        const commitRatioPct = (rawPct, keepTokens) => {
+          const clampedPct = Math.min(95, Math.max(10, Math.round(Number(rawPct) || 60)));
+          setDraftRatioPct(String(clampedPct));
+          void applyPatch({
+            compaction: {
+              compactThresholdTokens: keepTokens ? (current.compaction?.compactThresholdTokens ?? 375000) : null,
+              compactThresholdRatio: Math.round(clampedPct * 100) / 10000,
+            },
+          });
+        };
+
+        const renderRouteRow = (role, titleKey, descKey) => {
+          const route = current.orchestrator?.[role] ?? null;
+          const stale = Boolean(current.stale?.[role]);
+          const display = route ? resolveRouteDisplay(route, models.groups) : null;
+          const isOpen = openRole === role;
+
+          return h('div', { className: 'ag-cfg-row', 'data-stale': stale ? 'true' : undefined, 'data-role': role },
+            h('div', { className: 'ag-cfg-row-main' },
+              h('div', { className: 'ag-cfg-row-info' },
+                h('div', { className: 'ag-cfg-row-title' },
+                  h('span', null, t(titleKey)),
+                  stale && h('span', { className: 'ag-cfg-pill', 'data-tone': 'warn' }, t('staleBadge'))),
+                h('div', { className: 'ag-cfg-row-desc' }, t(descKey))),
+              h('div', { className: 'ag-cfg-row-ctrl' },
+                h('button', {
+                  type: 'button',
+                  className: 'ag-cfg-picker-btn',
+                  'aria-expanded': isOpen ? 'true' : 'false',
+                  onClick: () => {
+                    const nextOpen = isOpen ? null : role;
+                    setOpenRole(nextOpen);
+                    if (nextOpen && models.status === 'idle' && typeof fetchModelCatalog === 'function') {
+                      setModels((prev) => ({ ...prev, status: 'loading' }));
+                      fetchModelCatalog(false).then((res) => {
+                        if (res?.ok && Array.isArray(res.groups)) setModels({ status: 'ready', groups: res.groups });
+                        else setModels((prev) => ({ ...prev, status: 'ready' }));
+                      }).catch(() => setModels((prev) => ({ ...prev, status: 'ready' })));
+                    }
+                  },
+                },
+                display
+                  ? h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '5px', minWidth: 0, overflow: 'hidden' } },
+                    display.providerLabel && h('span', { className: 'antigravity-orch-provider-tag' }, display.providerLabel),
+                    h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', textDecoration: stale ? 'line-through' : undefined } }, display.modelLabel),
+                    display.effortLabel && h('span', { className: 'antigravity-orch-effort-tag' }, display.effortLabel))
+                  : h('span', { style: { color: 'var(--dsw-alias-label-secondary)' } }, t('followCurrent')),
+                h('span', { style: { opacity: 0.65, flex: 'none' }, 'aria-hidden': true }, '▾')),
+                route && h('button', {
+                  type: 'button',
+                  className: 'ag-cfg-picker-clear',
+                  title: t('clearRoute'),
+                  'aria-label': t('clearRoute'),
+                  onClick: () => {
+                    setOpenRole(null);
+                    void applyPatch({ orchestrator: { [role]: null } });
+                  },
+                }, '×'),
+                isOpen && h('div', { className: 'ag-cfg-popover', role: 'dialog' },
+                  h('button', {
+                    type: 'button',
+                    className: 'ag-cfg-pop-item',
+                    'data-active': !route ? 'true' : undefined,
+                    onClick: () => {
+                      setOpenRole(null);
+                      void applyPatch({ orchestrator: { [role]: null } });
+                    },
+                  }, h('span', null, t('followCurrentOpt')), !route && h('span', null, '✓')),
+                  models.status === 'loading' && models.groups.length === 0
+                    ? h('div', { style: { padding: '10px', textAlign: 'center', color: 'var(--dsw-alias-label-secondary)', fontSize: '12px' } }, t('loadingModels'))
+                    : models.groups.length === 0
+                      ? h('div', { style: { padding: '10px', textAlign: 'center', color: 'var(--dsw-alias-label-secondary)', fontSize: '12px' } }, t('noModels'))
+                      : models.groups.map((group) => h('div', { key: group.id },
+                        h('div', { className: 'ag-cfg-pop-group' }, group.name || group.id),
+                        (group.models ?? []).map((model) => {
+                          const isModel = Boolean(route && route.provider === group.id && route.model === model.id);
+                          const efforts = Array.isArray(model.reasoning?.efforts) ? model.reasoning.efforts : [];
+                          return h('div', { key: `${group.id}/${model.id}` },
+                            h('button', {
+                              type: 'button',
+                              className: 'ag-cfg-pop-item',
+                              'data-active': isModel && !route?.reasoningEffort ? 'true' : undefined,
+                              onClick: () => {
+                                setOpenRole(null);
+                                const defEff = model.reasoning?.defaultEffort;
+                                void applyPatch({
+                                  orchestrator: {
+                                    [role]: { provider: group.id, model: model.id, ...(defEff ? { reasoningEffort: defEff } : {}) },
+                                  },
+                                });
+                              },
+                            }, h('span', null, model.name || model.id), isModel && !route?.reasoningEffort && h('span', null, '✓')),
+                            efforts.length > 0 && h('div', { className: 'ag-cfg-pop-efforts' },
+                              efforts.map((eff) => h('button', {
+                                key: eff.id,
+                                type: 'button',
+                                className: 'ag-cfg-chip',
+                                'data-active': isModel && route?.reasoningEffort === eff.id ? 'true' : undefined,
+                                onClick: () => {
+                                  setOpenRole(null);
+                                  void applyPatch({
+                                    orchestrator: { [role]: { provider: group.id, model: model.id, reasoningEffort: eff.id } },
+                                  });
+                                },
+                              }, eff.name || eff.id))));
+                        }),
+                      ),
+                    ),
+                ),
+              ),
+            ),
+            stale && h('div', { className: 'ag-cfg-stale-line' },
+              h('span', null, t('staleNotice')),
+              h('button', {
+                type: 'button',
+                className: 'ag-cfg-btn',
+                onClick: () => void applyPatch({ orchestrator: { [role]: null } }),
+              }, t('clearStale'))));
+        };
+
+        const policy = current.swarm?.approvalPolicy ?? 'delegate-root';
+        const policyDesc = policy === 'auto-read'
+          ? t('policyAutoReadDesc')
+          : policy === 'strict'
+            ? t('policyStrictDesc')
+            : t('policyDelegateDesc');
+
+        return h('div', { className: 'ag-cfg' },
+          h('style', null, `${orchStyles}\n${settingsStyles}`),
+          // Header
+          h('div', { className: 'ag-cfg-head' },
+            h('div', { className: 'ag-cfg-head-text' },
+              h('div', { className: 'ag-cfg-title-row' },
+                h('h3', { className: 'ag-cfg-title' }, t('title')),
+                status.text && h('span', { className: 'ag-cfg-pill', 'data-tone': status.tone }, status.text)),
+              h('p', { className: 'ag-cfg-sub' }, t('subtitle'))),
+            h('button', {
+              type: 'button',
+              className: 'ag-cfg-btn',
+              disabled: atFactory,
+              onClick: () => void applyPatch({ reset: true }, t('resetDone')),
+            }, t('reset'))),
+
+          // Group 1: Context & Auto-Compaction (1 item)
+          h('section', { className: 'ag-cfg-section' },
+            h('div', { className: 'ag-cfg-section-head' },
+              h('span', { className: 'ag-cfg-section-title' }, t('groupCompaction'))),
+            h('div', { className: 'ag-cfg-list' },
+              h('div', { className: 'ag-cfg-row', 'data-setting': 'compaction' },
+                h('div', { className: 'ag-cfg-row-main' },
+                  h('div', { className: 'ag-cfg-row-info' },
+                    h('div', { className: 'ag-cfg-row-title' }, t('compactTitle')),
+                    h('div', { className: 'ag-cfg-row-desc' }, t('compactDesc'))),
+                  h('div', { className: 'ag-cfg-seg', role: 'group' },
+                    [
+                      ['dual', 'modeDual'],
+                      ['tokens', 'modeTokens'],
+                      ['ratio', 'modeRatio'],
+                      ['native', 'modeNative'],
+                    ].map(([mode, labelKey]) => h('button', {
+                      key: mode,
+                      type: 'button',
+                      className: 'ag-cfg-seg-btn',
+                      'data-mode': mode,
+                      'data-active': compactMode === mode ? 'true' : undefined,
+                      onClick: () => setCompactMode(mode),
+                    }, t(labelKey))))),
+                compactMode === 'dual' && h('div', { className: 'ag-cfg-row-sub' },
+                  h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px 8px' } },
+                    h('span', { className: 'ag-cfg-field' },
+                      h('span', null, t('ratioCapLabel')),
+                      h('input', {
+                        type: 'number', min: 10, max: 95, step: 5, className: 'ag-cfg-input',
+                        value: draftRatioPct,
+                        onChange: (ev) => setDraftRatioPct(ev?.target?.value ?? ''),
+                        onBlur: () => commitRatioPct(draftRatioPct, true),
+                      }),
+                      h('span', null, '%')),
+                    h('span', { className: 'ag-cfg-pill' }, t('takeMin')),
+                    h('span', { className: 'ag-cfg-field' },
+                      h('span', null, t('tokenCapLabel')),
+                      h('input', {
+                        type: 'number', min: 64, max: 2000, step: 25, className: 'ag-cfg-input',
+                        value: draftTokK,
+                        onChange: (ev) => setDraftTokK(ev?.target?.value ?? ''),
+                        onBlur: () => commitTokensK(draftTokK, true),
+                      }),
+                      h('span', null, 'k tok'))),
+                  h('span', { style: { fontFamily: 'ui-monospace, Consolas, monospace', fontSize: '11.5px' } },
+                    formatDualPreview(curRatio, curTokens))),
+                compactMode === 'tokens' && h('div', { className: 'ag-cfg-row-sub' },
+                  h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px' } },
+                    h('span', null, t('presetsLabel')),
+                    [200, 300, 375, 500].map((k) => h('button', {
+                      key: k,
+                      type: 'button',
+                      className: 'ag-cfg-chip',
+                      'data-active': curTokens === k * 1000 ? 'true' : undefined,
+                      onClick: () => commitTokensK(k, false),
+                    }, `${k}k`))),
+                  h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
+                    h('span', null, t('customLabel')),
+                    h('input', {
+                      type: 'number', min: 64, max: 2000, step: 25, className: 'ag-cfg-input',
+                      value: draftTokK,
+                      onChange: (ev) => setDraftTokK(ev?.target?.value ?? ''),
+                      onBlur: () => commitTokensK(draftTokK, false),
+                    }),
+                    h('span', null, 'k tok'))),
+                compactMode === 'ratio' && h('div', { className: 'ag-cfg-row-sub' },
+                  h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px' } },
+                    h('span', null, t('presetsLabel')),
+                    [40, 60, 75, 85].map((pct) => h('button', {
+                      key: pct,
+                      type: 'button',
+                      className: 'ag-cfg-chip',
+                      'data-active': Math.round(curRatio * 100) === pct ? 'true' : undefined,
+                      onClick: () => commitRatioPct(pct, false),
+                    }, `${pct}%`))),
+                  h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
+                    h('span', null, t('customLabel')),
+                    h('input', {
+                      type: 'number', min: 10, max: 95, step: 5, className: 'ag-cfg-input',
+                      value: draftRatioPct,
+                      onChange: (ev) => setDraftRatioPct(ev?.target?.value ?? ''),
+                      onBlur: () => commitRatioPct(draftRatioPct, false),
+                    }),
+                    h('span', null, '%'))),
+                compactMode === 'native' && h('div', { className: 'ag-cfg-row-sub' }, t('nativeHint'))))),
+
+          // Group 2: Orchestrator (4 items)
+          h('section', { className: 'ag-cfg-section' },
+            h('div', { className: 'ag-cfg-section-head' },
+              h('span', { className: 'ag-cfg-section-title' }, t('groupOrchestrator'))),
+            h('div', { className: 'ag-cfg-list' },
+              renderRouteRow('planner', 'plannerTitle', 'plannerDesc'),
+              renderRouteRow('executor', 'executorTitle', 'executorDesc'),
+              h('div', { className: 'ag-cfg-row' },
+                h('div', { className: 'ag-cfg-row-main' },
+                  h('div', { className: 'ag-cfg-row-info' },
+                    h('div', { className: 'ag-cfg-row-title' }, t('autoReviewTitle')),
+                    h('div', { className: 'ag-cfg-row-desc' }, t('autoReviewDesc'))),
+                  h('button', {
+                    type: 'button',
+                    role: 'switch',
+                    className: 'ag-cfg-toggle',
+                    'aria-checked': current.orchestrator?.autoReview !== false ? 'true' : 'false',
+                    'aria-label': t('autoReviewTitle'),
+                    onClick: () => void applyPatch({ orchestrator: { autoReview: !(current.orchestrator?.autoReview !== false) } }),
+                  }, h('span', { className: 'ag-cfg-toggle-thumb' })))),
+              h('div', { className: 'ag-cfg-row' },
+                h('div', { className: 'ag-cfg-row-main' },
+                  h('div', { className: 'ag-cfg-row-info' },
+                    h('div', { className: 'ag-cfg-row-title' }, t('frictionTitle')),
+                    h('div', { className: 'ag-cfg-row-desc' }, t('frictionDesc'))),
+                  h('div', { className: 'ag-cfg-stepper' },
+                    h('button', {
+                      type: 'button',
+                      className: 'ag-cfg-step-btn',
+                      disabled: (current.orchestrator?.frictionThreshold ?? 2) <= 1,
+                      onClick: () => void applyPatch({ orchestrator: { frictionThreshold: Math.max(1, (current.orchestrator?.frictionThreshold ?? 2) - 1) } }),
+                    }, '−'),
+                    h('span', { className: 'ag-cfg-step-val' }, `${current.orchestrator?.frictionThreshold ?? 2}${t('timesUnit')}`),
+                    h('button', {
+                      type: 'button',
+                      className: 'ag-cfg-step-btn',
+                      disabled: (current.orchestrator?.frictionThreshold ?? 2) >= 10,
+                      onClick: () => void applyPatch({ orchestrator: { frictionThreshold: Math.min(10, (current.orchestrator?.frictionThreshold ?? 2) + 1) } }),
+                    }, '+')))))),
+
+          // Group 3: Swarm (3 items)
+          h('section', { className: 'ag-cfg-section' },
+            h('div', { className: 'ag-cfg-section-head' },
+              h('span', { className: 'ag-cfg-section-title' }, t('groupSwarm'))),
+            h('div', { className: 'ag-cfg-list' },
+              h('div', { className: 'ag-cfg-row' },
+                h('div', { className: 'ag-cfg-row-main' },
+                  h('div', { className: 'ag-cfg-row-info' },
+                    h('div', { className: 'ag-cfg-row-title' }, t('worktreeTitle')),
+                    h('div', { className: 'ag-cfg-row-desc' }, t('worktreeDesc'))),
+                  h('button', {
+                    type: 'button',
+                    role: 'switch',
+                    className: 'ag-cfg-toggle',
+                    'aria-checked': Boolean(current.swarm?.defaultWorktree) ? 'true' : 'false',
+                    'aria-label': t('worktreeTitle'),
+                    onClick: () => void applyPatch({ swarm: { defaultWorktree: !current.swarm?.defaultWorktree } }),
+                  }, h('span', { className: 'ag-cfg-toggle-thumb' })))),
+              h('div', { className: 'ag-cfg-row' },
+                h('div', { className: 'ag-cfg-row-main' },
+                  h('div', { className: 'ag-cfg-row-info' },
+                    h('div', { className: 'ag-cfg-row-title' }, t('maxWorkersTitle')),
+                    h('div', { className: 'ag-cfg-row-desc' }, t('maxWorkersDesc'))),
+                  h('div', { className: 'ag-cfg-stepper' },
+                    h('button', {
+                      type: 'button',
+                      className: 'ag-cfg-step-btn',
+                      disabled: (current.swarm?.maxWorkers ?? 8) <= 1,
+                      onClick: () => void applyPatch({ swarm: { maxWorkers: Math.max(1, (current.swarm?.maxWorkers ?? 8) - 1) } }),
+                    }, '−'),
+                    h('span', { className: 'ag-cfg-step-val' }, `${current.swarm?.maxWorkers ?? 8}${t('workersUnit')}`),
+                    h('button', {
+                      type: 'button',
+                      className: 'ag-cfg-step-btn',
+                      disabled: (current.swarm?.maxWorkers ?? 8) >= 16,
+                      onClick: () => void applyPatch({ swarm: { maxWorkers: Math.min(16, (current.swarm?.maxWorkers ?? 8) + 1) } }),
+                    }, '+')))),
+              h('div', { className: 'ag-cfg-row' },
+                h('div', { className: 'ag-cfg-row-main' },
+                  h('div', { className: 'ag-cfg-row-info' },
+                    h('div', { className: 'ag-cfg-row-title' }, t('approvalTitle')),
+                    h('div', { className: 'ag-cfg-row-desc' }, t('approvalDesc'))),
+                  h('div', { className: 'ag-cfg-seg', role: 'group' },
+                    [
+                      ['delegate-root', 'policyDelegate'],
+                      ['auto-read', 'policyAutoRead'],
+                      ['strict', 'policyStrict'],
+                    ].map(([val, labelKey]) => h('button', {
+                      key: val,
+                      type: 'button',
+                      className: 'ag-cfg-seg-btn',
+                      'data-policy': val,
+                      'data-active': policy === val ? 'true' : undefined,
+                      onClick: () => void applyPatch({ swarm: { approvalPolicy: val } }),
+                    }, t(labelKey))))),
+                h('div', { className: 'ag-cfg-row-sub' },
+                  h('span', null, policyDesc),
+                  h('span', { style: { fontFamily: 'ui-monospace, Consolas, monospace', fontSize: '11.5px' } }, policy))))),
+
+          // Minimalist companion plugin recommendation
+          h('p', { className: 'ag-cfg-companion' }, t('companionHint')));
+      };
+    }
+
     return {
       inject: ['slots', 'locale', 'uiConversation'],
       apply(ctx) {
@@ -3106,11 +3919,14 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
         });
 
         const availableCache = new Map();
-        const recordCommandFeedback = (sessionId, cmdName, result) => {
+        const recordCommandFeedback = (sessionId, cmdName, result, line = '') => {
           if (!sessionId) return;
+          const parts = typeof line === 'string' ? line.trim().split(/\s+/u) : [];
+          const subcommand = parts.length >= 2 ? parts[1].toLowerCase() : '';
           const payload = {
             kind: result?.kind === 'error' ? 'error' : 'success',
             text: typeof result?.text === 'string' ? result.text : '',
+            subcommand,
           };
           if (cmdName === 'orchestrator') orchOutputStore.set(sessionId, payload);
           else if (cmdName === 'swarm') swarmOutputStore.set(sessionId, payload);
@@ -3201,7 +4017,7 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
               }
               const exec = data.value;
               if (recordOutput && exec?.result) {
-                recordCommandFeedback(sessionId, exec.name, exec.result);
+                recordCommandFeedback(sessionId, exec.name, exec.result, line);
               }
               return { ok: true, value: { result: exec?.result } };
             } catch (error) {
@@ -3251,11 +4067,36 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
 
         ctx.effect(() => ctx.locale.register(orchLocale, { en: orchEn, zh: orchZh }), 'antigravity: orchestrator locale');
         ctx.effect(() => ctx.locale.register(swarmLocale, { en: swarmEn, zh: swarmZh }), 'antigravity: swarm locale');
+        ctx.effect(() => ctx.locale.register(settingsLocale, { en: settingsEn, zh: settingsZh }), 'antigravity: settings locale');
+
+        const fetchDefaultsApi = async (method = 'GET', payload) => {
+          if (typeof fetch !== 'function') {
+            return { ok: false, error: 'Defaults RPC unavailable.' };
+          }
+          try {
+            const response = await fetch('api/dsh-antigravity/defaults', {
+              method,
+              ...(payload !== undefined
+                ? { headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) }
+                : {}),
+            });
+            const json = await response.json().catch(() => null);
+            if (response.ok && json?.ok === true) return { ok: true, value: json.value };
+            return { ok: false, error: json?.error?.message || `HTTP ${response.status}` };
+          } catch (error) {
+            return { ok: false, error: error instanceof Error ? error.message : String(error) };
+          }
+        };
 
         const getRunner = () => runAntigravityCommand;
         const OrchestratorDock = createOrchestratorDock(getRunner, fetchModelCatalog);
         const SwarmDock = createSwarmDock(getRunner, openSwarmTab);
         const SwarmPanel = createSwarmPanel(getRunner);
+        const SettingsPanel = createSettingsPanel(fetchModelCatalog, fetchDefaultsApi);
+
+        ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
+          name: 'plugins.bundle.config', key: 'dsh-antigravity-preset', locale: settingsLocale,
+        }, SettingsPanel));
 
         ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({
           name: 'conversation.input.dock', id: 'antigravity-orchestrator', order: 15, locale: orchLocale,

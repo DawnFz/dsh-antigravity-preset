@@ -1,20 +1,18 @@
 /**
  * Antigravity prompt sections that DSH places separately from the persona.
  *
- * Only one rule needs its own slot. The rest of Antigravity's prompt is
- * assembled in `prompt-text.js`; nothing here is rewritten.
+ * All portable behavioral sections (including DSH-native direct file link rules
+ * without `file://` and `<conversation_transcript>` recall guidance backed by
+ * `@deepseek-ai/dsh-tool-session-query` + `search_transcript`) are assembled in
+ * `prompt-text.js`.
  *
- * Why `<artifacts>`' file-link rules are not re-hosted: Antigravity's
- * communication_style section already carries the file:// link requirement,
- * which the persona includes. The link guidance inside `<artifacts>` is bound
- * to its artifact directory (`<appDataDir>/brain/<conversation-id>`), a
- * mechanism DSH does not have, so carrying it over would describe paths that do
- * not exist here.
+ * Why `<artifacts>`' brain-directory rules are not re-hosted: those rules are
+ * bound to Antigravity's `<appDataDir>/brain/<conversation-id>` directory, a
+ * mechanism DSH does not have.
  */
 
 /**
- * Antigravity's `<conversation_transcript>` section has no DSH equivalent: it
- * documents `transcript.jsonl` paths under Antigravity's brain directory and a
- * `conversation://` link scheme. Exported only so the omission is explicit.
+ * Retained as `false` for backward export compatibility now that DSH-native
+ * `<conversation_transcript>` recall guidance is ported in `prompt-text.js`.
  */
-export const NOT_PORTED_CONVERSATION_TRANSCRIPT = true;
+export const NOT_PORTED_CONVERSATION_TRANSCRIPT = false;
