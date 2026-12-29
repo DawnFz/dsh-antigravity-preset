@@ -7,7 +7,9 @@
  * @module dsh-antigravity-preset/projections
  */
 
-export const ORCHESTRATOR_PROJECTION_KEY = 'antigravityOrchestrator';
+// Retained agents still own the old key. Version the derived view, never the persisted events below.
+const ORCHESTRATOR_STATE_VERSION = 5;
+export const ORCHESTRATOR_PROJECTION_KEY = `antigravityOrchestratorV${ORCHESTRATOR_STATE_VERSION}`;
 export const SWARM_PROJECTION_KEY = 'antigravitySwarm';
 
 export const DEFAULT_COMPACT_TOKENS = 375000;
@@ -601,7 +603,7 @@ export function readOrchestratorStateFromSession(session) {
 }
 
 /**
- * Build the `antigravityOrchestrator` session projection definition using host `zod`.
+ * Build the versioned Orchestrator session projection using host `zod`.
  * @param zod - `z` exported by host `zod`.
  * @returns DSH session projection definition.
  */
@@ -662,7 +664,7 @@ export function createOrchestratorProjection(zod) {
 
   return {
     key: ORCHESTRATOR_PROJECTION_KEY,
-    stateVersion: 5,
+    stateVersion: ORCHESTRATOR_STATE_VERSION,
     stateSchema,
     init: createInitialOrchestratorState,
     apply: foldOrchestratorEvent,

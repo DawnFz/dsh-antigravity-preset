@@ -41,7 +41,7 @@
   </tr>
 </table>
 
-为 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 打造的 **Google Antigravity 智能体模式插件**（当前版本 `v0.8.10`，需 DSH `^0.4.0-rc.1`）。
+为 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 打造的 **Google Antigravity 智能体模式插件**（当前版本 `v0.9.0`，需 DSH `^0.4.0-rc.1`）。
 
 > **推荐配套**：可按需搭配姐妹主题插件 **[Antigravity 主题 (`dsh-antigravity-theme`)](https://github.com/DawnFz/dsh-antigravity-theme)**（零依赖绑定，独立装卸），获得更接近原生 Antigravity 的桌面视觉体验。
 
@@ -226,6 +226,12 @@ flowchart LR
 
 ## 安装指南
 
+### 从 0.8.9 或 0.8.10 更新
+
+在 DSH 的 **插件 → Antigravity 模式** 中直接更新到 `0.9.0`。不需要先停用或卸载；此前更新失败、退回 `0.8.9` 的用户也可以跳过 `0.8.10`。
+
+看到「已安装，重启后生效」时，可能仍有会话在使用旧版。请等当前任务结束后重启 DSH，不必重复安装。如果显示「更新失败，已恢复到旧版」，则这次更新没有成功。
+
 ### 方式一：通过 npm / 插件市场安装（推荐）
 
 ```powershell
@@ -255,21 +261,23 @@ dsh plugin add dsh-antigravity-preset
 dsh-antigravity-preset/
 ├── package.json                       # 插件清单、exports 与 DSH 客户端注入声明
 ├── cordis.patch.yml                   # Antigravity 模式 Cordis 分组与插件装配配置
-├── index.js                           # Host 入口：投影注册、Defaults 域与 HTTP 命令路由
 ├── client.js                          # Web 客户端：工具行、Dock、Slash 菜单与 Swarm 面板
-├── adapters.js                        # 跨作用域安全模块解析器 (`resolveHostModule`)
-├── tools.js                           # Antigravity 风格基础工具实现（含 search_transcript）与路径/边界保护
-├── projections.js                     # Orchestrator & Swarm 会话投影及命令总线
-├── llm-routes.js                      # 路由规格解析、模型目录枚举与持久化 Defaults
-├── orchestrator.js                    # 双模型规划/执行/审查编排、状态上下文与护栏插件
-├── swarm.js                           # 原生无 Sidecar Swarm 核心与 @mention 调度
-├── swarm-worktree.js                  # .agents/worktrees/<worker> 隔离管理与路径校验
-├── swarm-approval.js                  # Worker approval/request 审批桥接器
-├── compaction.js                      # 继承 BasicCompactionEngine 的 9 段式压缩与软阈值控制
-├── prompt-text.js / sections.js       # 移植系统提示词与按段注入组装
+├── runtime-0.9.0/                     # Host 与预设代码，目录名随发布版本更新
+│   ├── index.js                       # Host 入口：投影注册、Defaults 域与 HTTP 命令路由
+│   ├── adapters.js                    # 跨作用域安全模块解析器 (`resolveHostModule`)
+│   ├── tools.js / tool-params.js       # 工具实现与参数归一化
+│   ├── projections.js                 # Orchestrator & Swarm 会话投影及命令总线
+│   ├── llm-routes.js                  # 路由规格解析、模型目录枚举与持久化 Defaults
+│   ├── orchestrator.js                # 双模型规划/执行/审查编排、状态上下文与护栏插件
+│   ├── swarm.js                       # 原生无 Sidecar Swarm 核心与 @mention 调度
+│   ├── swarm-worktree.js              # .agents/worktrees/<worker> 隔离管理与路径校验
+│   ├── swarm-approval.js              # Worker approval/request 审批桥接器
+│   ├── compaction.js                  # 继承 BasicCompactionEngine 的 9 段式压缩与软阈值控制
+│   └── prompt-text.js / sections.js   # 移植系统提示词与按段注入组装
 ├── locale/                            # 插件标题与精简说明本地化 (`en.json`, `zh.json`)
 ├── skills/workflow-orchestration/     # DSH 原生 workflow 编排技能文档 (`SKILL.md`)
-├── host-contract.test.mjs               # DSH ^0.4.0-rc.1 宿主导出、压缩与 UI 槽位契约测试 (仅源码仓，4 项)
+├── host-contract.test.mjs             # 宿主导出、压缩、UI 槽位与发版目录检查 (5 项)
+├── upgrade.test.mjs / test-support/   # 跨版本更新、回退后重试与会话恢复 (5 项)
 ├── tools.test.mjs                     # 基础工具、分页、原文搜索、步骤卡与客户端行测试 (仅源码仓，26 项)
 ├── orchestrator.test.mjs              # Orchestrator 状态机、失效模型回退、默认设置 RPC、全预设双约束软压缩与选模 UI 测试 (仅源码仓，21 项)
 ├── swarm.test.mjs                     # Swarm 看板、Worktree、审批、角色/限流、缓存与 UI 测试 (仅源码仓，25 项)
@@ -280,18 +288,18 @@ dsh-antigravity-preset/
 
 ## 开发与测试
 
-全套共 **76 项自动化测试**（随 GitHub 源码仓库提供，未打入精简版 npm 运行包；依赖 DSH 运行时宿主模块解析）：
+全套共 **82 项自动化测试**，仅随源码提供。升级测试需要完整的 Git 历史、`tar` 和 `node`。它在临时 `DSH_HOME` 中运行 DSH 自带的更新器和会话服务，仅用离线文件模拟包查询、安装与移除，不连接 npm，也不操作桌面端配置。
 
 ```powershell
 # 1. JS 语法与清单校验
-Get-ChildItem *.js | ForEach-Object { node --check $_.FullName }
-node -e "JSON.parse(require('fs').readFileSync('package.json', 'utf8'))"
+Get-ChildItem -File *.js, *.mjs, runtime-*/*.js, test-support/*.mjs | ForEach-Object { node --check $_.FullName }
+node -e "for (const file of ['package.json', 'locale/zh.json', 'locale/en.json']) JSON.parse(require('fs').readFileSync(file, 'utf8'))"
 
-# 2. 运行全部 76 项单元测试 (Windows 需使用 DSH 内置 Electron Node 运行时，并管道至 Out-String)
+# 2. 运行全部测试 (Windows 需使用 DSH 内置 Electron Node 运行时，并管道至 Out-String)
 $env:ELECTRON_RUN_AS_NODE = "1"
 $env:DSH_INSTALL_DIR = "<DSH_INSTALL_ROOT>\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh"
 $env:AG_PRESET_TEST_DIR = (Get-Location).Path
-& "<DSH_INSTALL_ROOT>\DeepSeek Harness.exe" --test host-contract.test.mjs tools.test.mjs orchestrator.test.mjs swarm.test.mjs | Out-String
+& "<DSH_INSTALL_ROOT>\DeepSeek Harness.exe" --test host-contract.test.mjs tools.test.mjs orchestrator.test.mjs swarm.test.mjs upgrade.test.mjs | Out-String
 ```
 
 ---

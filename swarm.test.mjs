@@ -3,14 +3,14 @@ import { execFile } from 'node:child_process';
 import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { after, test } from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import { loadRuntime, packageDir } from './test-support/runtime.mjs';
 
 const execFileAsync = promisify(execFile);
 
-const packageDir = process.env.AG_PRESET_TEST_DIR ?? dirname(fileURLToPath(import.meta.url));
 const host = createRequire(join(process.env.DSH_INSTALL_DIR, 'package.json'));
 
 const { Context } = host('@deepseek-ai/cordis');
@@ -32,11 +32,11 @@ const toolRegistryNativeMod = host('@deepseek-ai/dsh-tool-registry-native');
 const { scopeChainOf, scopeTarget } = host('@deepseek-ai/dsh-scope');
 const { leakedServices } = host('@deepseek-ai/dsh-agent-preset-registry');
 
-const projectionsMod = await import(pathToFileURL(join(packageDir, 'projections.js')).href);
-const routesMod = await import(pathToFileURL(join(packageDir, 'llm-routes.js')).href);
-const worktreeMod = await import(pathToFileURL(join(packageDir, 'swarm-worktree.js')).href);
-const swarmMod = await import(pathToFileURL(join(packageDir, 'swarm.js')).href);
-const hostIndexMod = await import(pathToFileURL(join(packageDir, 'index.js')).href);
+const projectionsMod = await loadRuntime('projections.js');
+const routesMod = await loadRuntime('llm-routes.js');
+const worktreeMod = await loadRuntime('swarm-worktree.js');
+const swarmMod = await loadRuntime('swarm.js');
+const hostIndexMod = await loadRuntime('index.js');
 
 const {
   SWARM_EVENTS,
@@ -1081,11 +1081,16 @@ test('10. client.js Phase 3 Swarm UI registers tools, SwarmDock, sidebar tab, an
 
     // Board tab
     forcedPanelTab = 'board';
+    const panelKeys = new Set();
     const boardView = sidebarBody.component({
       sessionId: 'sw-2',
-      useProjection: (key) => (key === 'antigravitySwarm' ? sampleSwarm : null),
+      useProjection: (key) => {
+        panelKeys.add(key);
+        return key === projectionsMod.SWARM_PROJECTION_KEY ? sampleSwarm : null;
+      },
       t: (k) => k,
     });
+    assert.deepEqual(panelKeys, new Set([projectionsMod.SWARM_PROJECTION_KEY, projectionsMod.ORCHESTRATOR_PROJECTION_KEY]));
     assert.match(collectText(boardView), /Please inspect auth\.js/);
 
     // Members tab + Kill button

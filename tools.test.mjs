@@ -5,13 +5,12 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { after, test } from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runInNewContext } from 'node:vm';
+import { loadRuntime, packageDir } from './test-support/runtime.mjs';
 
-const packageDir = process.env.AG_PRESET_TEST_DIR ?? dirname(fileURLToPath(import.meta.url));
 const host = createRequire(join(process.env.DSH_INSTALL_DIR, 'package.json'));
-const { apply } = await import(pathToFileURL(join(packageDir, 'tools.js')).href);
-const { normalizeToolArguments, commandArgumentForGuard } = await import(pathToFileURL(join(packageDir, 'tool-params.js')).href);
+const { apply } = await loadRuntime('tools.js');
+const { normalizeToolArguments, commandArgumentForGuard } = await loadRuntime('tool-params.js');
 const { assertSupportedJsonSchema, validateJsonSchemaValue } = host('@deepseek-ai/dsh-tools');
 const { Context } = host('@deepseek-ai/cordis');
 const root = await mkdtemp(join(tmpdir(), 'ag-preset-test-'));
@@ -1133,8 +1132,8 @@ test('search_transcript scans full untruncated tool/result bodies, compacted his
 });
 
 test('prompt-text.js injects {{model}} truthfully, forbids file:// links, unifies reading rules, and adds transcript recall guidance', async () => {
-  const promptMod = await import(pathToFileURL(join(packageDir, 'prompt-text.js')).href);
-  const sectionsMod = await import(pathToFileURL(join(packageDir, 'sections.js')).href);
+  const promptMod = await loadRuntime('prompt-text.js');
+  const sectionsMod = await loadRuntime('sections.js');
   const sections = [];
   promptMod.apply({
     effect: (fn) => fn(),

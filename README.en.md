@@ -41,7 +41,7 @@
   </tr>
 </table>
 
-**Google Antigravity Agent Mode Plugin** for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) (`v0.8.10`, requires DSH `^0.4.0-rc.1`).
+**Google Antigravity Agent Mode Plugin** for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) (`v0.9.0`, requires DSH `^0.4.0-rc.1`).
 
 > **Recommended Companion**: Pair with **[Antigravity Theme (`dsh-antigravity-theme`)](https://github.com/DawnFz/dsh-antigravity-theme)** (zero hard dependency — install or uninstall independently) for an experience closer to native Antigravity.
 
@@ -188,22 +188,30 @@ Right-sidebar **`Swarm`** panel features:
 3. **Restart DSH Desktop** so Host HTTP routes and projections register cleanly.
 4. Select **「Antigravity 模式」** as the session preset.
 
+### Updating from 0.8.9 or 0.8.10
+
+In **Plugins → Antigravity Mode**, update directly to `0.9.0`. There is no need to disable or uninstall the plugin, even if an earlier attempt rolled back to `0.8.9`. You can skip `0.8.10`.
+
+If DSH says the update is installed but requires a restart, an existing session may still be using the old code. Let active tasks finish, then restart DSH. You don't need to reinstall. A message saying the previous version was restored means the update actually failed.
+
 ---
 
 ## Testing
 
-All **76 automated unit tests** live in the GitHub source repository (omitted from the slim npm runtime tarball) and run against the bundled DSH Node/Electron host modules (`host-contract.test.mjs`: 4, `tools.test.mjs`: 26, `orchestrator.test.mjs`: 21, `swarm.test.mjs`: 25):
+The source repository includes **82 automated tests** (`host-contract.test.mjs`: 5, `tools.test.mjs`: 26, `orchestrator.test.mjs`: 21, `swarm.test.mjs`: 25, `upgrade.test.mjs`: 5). The upgrade tests require a full Git checkout, `tar` and `node`. They run the installed DSH updater and session services in a temporary `DSH_HOME`, substituting offline files only for package lookup, installation and removal. They do not contact npm or change the desktop profile.
+
+Host and preset modules live in `runtime-0.9.0/`. Each release uses a distinct directory so active sessions can retain older code without mixing modules. Public package subpaths stay the same.
 
 ```powershell
 # 1. Syntax & manifest check
-Get-ChildItem *.js | ForEach-Object { node --check $_.FullName }
-node -e "JSON.parse(require('fs').readFileSync('package.json', 'utf8'))"
+Get-ChildItem -File *.js, *.mjs, runtime-*/*.js, test-support/*.mjs | ForEach-Object { node --check $_.FullName }
+node -e "for (const file of ['package.json', 'locale/zh.json', 'locale/en.json']) JSON.parse(require('fs').readFileSync(file, 'utf8'))"
 
-# 2. Run all 76 tests on Windows using DSH's Electron Node runtime (pipe to Out-String)
+# 2. Run all tests on Windows using DSH's Electron Node runtime (pipe to Out-String)
 $env:ELECTRON_RUN_AS_NODE = "1"
 $env:DSH_INSTALL_DIR = "<DSH_INSTALL_ROOT>\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh"
 $env:AG_PRESET_TEST_DIR = (Get-Location).Path
-& "<DSH_INSTALL_ROOT>\DeepSeek Harness.exe" --test host-contract.test.mjs tools.test.mjs orchestrator.test.mjs swarm.test.mjs | Out-String
+& "<DSH_INSTALL_ROOT>\DeepSeek Harness.exe" --test host-contract.test.mjs tools.test.mjs orchestrator.test.mjs swarm.test.mjs upgrade.test.mjs | Out-String
 ```
 
 ---

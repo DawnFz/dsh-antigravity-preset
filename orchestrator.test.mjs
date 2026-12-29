@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { after, test } from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
+import { loadRuntime, packageDir } from './test-support/runtime.mjs';
 
-const packageDir = process.env.AG_PRESET_TEST_DIR ?? dirname(fileURLToPath(import.meta.url));
 const host = createRequire(join(process.env.DSH_INSTALL_DIR, 'package.json'));
 
 const { Context } = host('@deepseek-ai/cordis');
@@ -30,12 +30,12 @@ const { scopeChainOf, scopeTarget } = host('@deepseek-ai/dsh-scope');
 const { leakedServices } = host('@deepseek-ai/dsh-agent-preset-registry');
 const v4Format = host('@deepseek-ai/dsh-session-format-v3-to-v4');
 
-const adaptersMod = await import(pathToFileURL(join(packageDir, 'adapters.js')).href);
-const compactionMod = await import(pathToFileURL(join(packageDir, 'compaction.js')).href);
-const projectionsMod = await import(pathToFileURL(join(packageDir, 'projections.js')).href);
-const routesMod = await import(pathToFileURL(join(packageDir, 'llm-routes.js')).href);
-const orchestratorMod = await import(pathToFileURL(join(packageDir, 'orchestrator.js')).href);
-const hostIndexMod = await import(pathToFileURL(join(packageDir, 'index.js')).href);
+const adaptersMod = await loadRuntime('adapters.js');
+const compactionMod = await loadRuntime('compaction.js');
+const projectionsMod = await loadRuntime('projections.js');
+const routesMod = await loadRuntime('llm-routes.js');
+const orchestratorMod = await loadRuntime('orchestrator.js');
+const hostIndexMod = await loadRuntime('index.js');
 
 const {
   TRANSCRIPT_RECALL_FOOTER,
@@ -387,6 +387,7 @@ test('1. projection fold, wire view, shared Host+Preset registration, and real J
 
     // Replay into a fresh Session + fresh projection instance
     const def = createOrchestratorProjection(zod);
+    assert.equal(def.key, `antigravityOrchestratorV${def.stateVersion}`);
     let folded = def.init();
     for (const ev of cold.events) folded = def.apply(folded, ev);
     assert.equal(folded.enabled, true);
@@ -1174,7 +1175,7 @@ test('14. client.js registers all 10 tool rows, OrchestratorDock power-off butto
     const activeRender = dockSlot.component({
       sessionId: 'sess-dock-active',
       useSession: () => false,
-      useProjection: () => ({
+      useProjection: (key) => key === ORCHESTRATOR_PROJECTION_KEY && ({
         enabled: true,
         phase: 'planning',
         planner: PLANNER_ROUTE,

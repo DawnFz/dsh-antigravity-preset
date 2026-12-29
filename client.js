@@ -710,6 +710,7 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
 `;
 
     const swarmLocale = 'antigravity-swarm';
+    const ORCHESTRATOR_PROJECTION_KEY = 'antigravityOrchestratorV5';
     const SWARM_TAB_ID = 'dsh-antigravity-preset/swarm';
     const SWARM_TAB_KIND = 'antigravity-swarm';
     const swarmEn = {
@@ -1161,7 +1162,7 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
 
     function createOrchestratorDock(getRemoteRunner, fetchModelCatalog) {
       return function OrchestratorDock({ sessionId, useSession, useProjection, t }) {
-        const state = typeof useProjection === 'function' ? useProjection('antigravityOrchestrator') : null;
+        const state = typeof useProjection === 'function' ? useProjection(ORCHESTRATOR_PROJECTION_KEY) : null;
         const running = typeof useSession === 'function' ? Boolean(useSession((s) => s?.running)) : false;
         const { output, busy, setBusy, feedbackControls } = useCommandFeedback(orchOutputStore, sessionId, running);
 
@@ -2975,7 +2976,7 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
     function createSwarmPanel(getRemoteRunner) {
       return function SwarmPanel({ sessionId, useProjection, t }) {
         const swarm = typeof useProjection === 'function' ? useProjection('antigravitySwarm') : null;
-        const orch = typeof useProjection === 'function' ? useProjection('antigravityOrchestrator') : null;
+        const orch = typeof useProjection === 'function' ? useProjection(ORCHESTRATOR_PROJECTION_KEY) : null;
         const [activeTab, setActiveTab] = useState('board');
         const [boardSort, setBoardSort] = useState(() => readSavedBoardSort());
         const [killing, setKilling] = useState(null);

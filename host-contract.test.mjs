@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync } from 'node:fs';
+import { existsSync, globSync } from 'node:fs';
 import { readdir, readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
@@ -236,5 +236,32 @@ test('4. lifecycle hook names and client UI slot/service contracts exist in DSH 
     'inputTriggers',
   ]) {
     assert.ok(combinedClientUi.includes(token), `Client UI contract "${token}" must exist in DSH UI bundles`);
+  }
+});
+
+test('5. Host modules ship exclusively under the current release, with stable package subpaths', async () => {
+  const manifestPath = join(packageDir, 'package.json');
+  const pkg = JSON.parse(await readFile(manifestPath, 'utf8'));
+  const runtime = `runtime-${pkg.version}`;
+  assert.deepEqual(globSync('runtime-*', { cwd: packageDir }), [runtime]);
+  const resolve = createRequire(manifestPath).resolve;
+  const shipped = new Set(globSync(pkg.files, { cwd: packageDir }).map(file => join(packageDir, file)));
+  const client = join(packageDir, 'client.js');
+  assert.equal(pkg.exports['./client'], './client.js');
+  assert.ok(shipped.has(client));
+  const hostFiles = globSync('**/*.js', { cwd: join(packageDir, runtime) });
+  assert.ok(hostFiles.includes('tool-params.js'), 'private tool normalizer must ship with its callers');
+  assert.ok(!hostFiles.includes('focus.js'));
+  for (const file of hostFiles) assert.ok(shipped.has(join(packageDir, runtime, file)), file);
+  for (const file of shipped) {
+    assert.ok(!file.endsWith('.test.mjs') && dirname(file) !== join(packageDir, 'test-support'), file);
+    if (file.endsWith('.js') && file !== client) assert.equal(dirname(file), join(packageDir, runtime), file);
+  }
+  for (const [key, file] of Object.entries(pkg.exports)) {
+    if (!file.endsWith('.js')) continue;
+    const specifier = key === '.' ? pkg.name : `${pkg.name}/${key.slice(2)}`;
+    const resolved = resolve(specifier);
+    assert.ok(shipped.has(resolved), `${specifier} must resolve to a published file`);
+    if (key !== './client') assert.equal(dirname(resolved), join(packageDir, runtime), key);
   }
 });
