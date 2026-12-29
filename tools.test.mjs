@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { after, test } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { loadRuntime, packageDir } from './test-support/runtime.mjs';
 
@@ -1164,4 +1165,251 @@ test('prompt-text.js injects {{model}} truthfully, forbids file:// links, unifie
   assert.match(personaSec.text, /<final_answer_accuracy>/);
   assert.match(personaSec.text, /Maintain documentation integrity/);
   assert.equal(sectionsMod.NOT_PORTED_CONVERSATION_TRANSCRIPT, false);
+});
+
+test('session-query normalizes blank optional placeholders without mutating inputs or weakening validation', async () => {
+  const { normalizeSessionQueryArguments } = await loadRuntime('session-query.js');
+
+  // 1. session_event_read: blank/whitespace/null session_id & null before/after stripped; 0 preserved
+  const rawRead = Object.freeze({ after: 0, before: 0, seq: 1284, session_id: '' });
+  assert.deepEqual(normalizeSessionQueryArguments('session_event_read', rawRead), { after: 0, before: 0, seq: 1284 });
+  assert.deepEqual(normalizeSessionQueryArguments('session_event_read', { seq: 5, session_id: '   ', before: null, after: null }), { seq: 5 });
+  const explicitRead = { seq: 5, session_id: 'session-abc', before: 2, after: 1 };
+  assert.strictEqual(normalizeSessionQueryArguments('session_event_read', explicitRead), explicitRead);
+  assert.deepEqual(normalizeSessionQueryArguments('session_event_read', { seq: 5, session_id: 123 }), { seq: 5, session_id: 123 });
+
+  // 2. session_trace & session_event_trace
+  assert.deepEqual(normalizeSessionQueryArguments('session_trace', { session_id: '' }), {});
+  assert.deepEqual(normalizeSessionQueryArguments('session_event_trace', { seq: 12, session_id: '  ' }), { seq: 12 });
+
+  // 3. session_event_search: blank session_id/time_* & empty fields stripped; seq_from: 0 & required query preserved
+  assert.deepEqual(
+    normalizeSessionQueryArguments('session_event_search', {
+      query: 'needle',
+      session_id: '',
+      fields: [],
+      time_from: '',
+      time_to: '  ',
+      seq_from: 0,
+      seq_to: null,
+    }),
+    { query: 'needle', seq_from: 0 },
+  );
+  // Required empty query & unknown fields stay untouched for upstream validation
+  assert.deepEqual(
+    normalizeSessionQueryArguments('session_event_search', { query: '', extra: true }),
+    { query: '', extra: true },
+  );
+
+  // 4. session_search: empty arrays, blank ID items, blank timestamps, null scalars stripped; false/0/invalid types preserved
+  assert.deepEqual(
+    normalizeSessionQueryArguments('session_search', {
+      query: 'needle',
+      session_ids: [],
+      parent_session_ids: ['  ', ''],
+      fields: [],
+      created_at_from: '',
+      created_at_to: null,
+      event_time_from: '',
+      event_time_to: '',
+      include_root_sessions: false,
+      event_seq_from: 0,
+      event_seq_to: null,
+    }),
+    { query: 'needle', include_root_sessions: false, event_seq_from: 0 },
+  );
+  assert.deepEqual(
+    normalizeSessionQueryArguments('session_search', { query: 'x', session_ids: ['session-1', '', '  '] }),
+    { query: 'x', session_ids: ['session-1'] },
+  );
+  assert.deepEqual(
+    normalizeSessionQueryArguments('session_search', { query: 'x', session_ids: [42] }),
+    { query: 'x', session_ids: [42] },
+  );
+});
+
+test('session-query wrapper delegates to @deepseek-ai/dsh-tool-session-query and fixes session_id="" against real SessionQueryEngine + JsonlSessionPersistence', async () => {
+  const sessionQueryWrapper = await loadRuntime('session-query.js');
+  const upstreamSessionQueryTool = host('@deepseek-ai/dsh-tool-session-query');
+  const { SessionQueryEngine } = host('@deepseek-ai/dsh-session-query');
+  const { SessionStore } = host('@deepseek-ai/dsh-session-store');
+  const { SessionProjectionRegistry } = host('@deepseek-ai/dsh-session-projection');
+  const jsonlMod = host('@deepseek-ai/dsh-session-persistence-jsonl');
+  const sessionDataPersistedMod = host('@deepseek-ai/dsh-session-data-persisted');
+  const { SessionId } = host('@deepseek-ai/dsh-session');
+
+  const sessionDir = join(root, 'session-query-compat');
+  await mkdir(sessionDir, { recursive: true });
+
+  const localCtx = new Context();
+  const wrappedTools = new Map();
+  const rawTools = new Map();
+  const promptSections = [];
+  const baseUrl = pathToFileURL(join(process.env.DSH_INSTALL_DIR, 'package.json')).href;
+
+  localCtx.provide('systemPrompt', {
+    getSectionOrder: () => 50,
+    section: (spec) => {
+      promptSections.push(spec);
+      return () => {};
+    },
+  });
+  localCtx.provide('agents', {
+    turnBoundaryOf: () => ({ lastStepStartSeq: 2 }),
+  });
+
+  // Mount real SessionStore + JsonlSessionPersistence + SessionDataPersisted + SessionProjectionRegistry + SessionQueryEngine
+  await localCtx.plugin(SessionStore);
+  await localCtx.plugin(jsonlMod.default ?? jsonlMod, { root: sessionDir });
+  await localCtx.plugin(sessionDataPersistedMod.default ?? sessionDataPersistedMod);
+  await localCtx.plugin(SessionProjectionRegistry);
+  await localCtx.plugin(SessionQueryEngine);
+
+  let detach;
+  let data;
+  try {
+    // Seed a real live + persisted session
+    const sessionId = SessionId('session-compat-test-1');
+    data = await localCtx.sessionData.create(sessionId, { cwd: root });
+    const session = localCtx.sessions.prepare(data, { mode: 'create' });
+    detach = localCtx.sessions.enter(session);
+    localCtx.sessions.announce(session);
+    session.append(
+      'user/message',
+      { id: 'msg-0', content: [{ type: 'text', text: 'Check empty session_id fallback' }] },
+      { surfaceOp: 'append' },
+    );
+    session.append(
+      'assistant/message',
+      {
+        turn: 1,
+        step: 1,
+        message: {
+          id: 'msg-1',
+          role: 'assistant',
+          source: { kind: 'model', provider: 'test', model: 'test' },
+          content: [{ type: 'text', text: 'Verbatim event payload at seq 1' }],
+        },
+      },
+      { surfaceOp: 'append' },
+    );
+    await localCtx.sessions.flush(session);
+
+    const searchCalls = [];
+    localCtx.provide('sessionSearch', {
+      capabilities: () => ({ enabled: true, maxLimit: 50, indexedFields: ['title', 'user', 'assistant'] }),
+      search: async (req) => {
+        searchCalls.push({ kind: 'session', req });
+        return { items: [], hasMore: false, complete: true };
+      },
+      searchSession: async (req) => {
+        searchCalls.push({ kind: 'event', req });
+        return { sessionId: req.sessionId, cwd: root, items: [], hasMore: false, complete: true };
+      },
+    });
+
+    const fakeExec = { agent: { session }, signal: new AbortController().signal };
+
+    // Baseline: prove raw upstream @deepseek-ai/dsh-tool-session-query fails with the exact reported error on session_id: ""
+    const rawCtx = new Proxy(localCtx, {
+      get(target, prop) {
+        if (prop === 'tools') {
+          return {
+            register: (tool) => {
+              rawTools.set(tool.name, tool);
+              return () => rawTools.delete(tool.name);
+            },
+          };
+        }
+        return Reflect.get(target, prop, target);
+      },
+    });
+    upstreamSessionQueryTool.apply(rawCtx, {});
+    await assert.rejects(
+      rawTools.get('session_event_read').execute({ after: 0, before: 0, seq: 1, session_id: '' }, fakeExec),
+      /session history storage is unavailable/i,
+    );
+
+    // Mount our compatibility wrapper over the real Cordis context
+    localCtx.provide('tools', {
+      register: (tool) => {
+        wrappedTools.set(tool.name, tool);
+        return () => wrappedTools.delete(tool.name);
+      },
+    });
+    const pluginCtx = new Proxy(localCtx, {
+      get(target, prop) {
+        if (prop === 'baseUrl') return baseUrl;
+        return Reflect.get(target, prop, target);
+      },
+    });
+    await sessionQueryWrapper.apply(pluginCtx, {});
+
+    assert.equal(promptSections.some((s) => s.name === 'tool:session-query'), true);
+    for (const toolName of ['session_search', 'session_event_search', 'session_trace', 'session_event_trace', 'session_event_read']) {
+      assert.ok(wrappedTools.has(toolName), `Expected ${toolName} to be registered`);
+    }
+
+    // 1. Reproduces the exact GPT-6.3-Astra failing call: {"after":0,"before":0,"seq":1,"session_id":""} -> now succeeds!
+    const readTool = wrappedTools.get('session_event_read');
+    const readOut = await readTool.execute({ after: 0, before: 0, seq: 1, session_id: '' }, fakeExec);
+    assert.match(readOut, /Target event seq 1/);
+    assert.match(readOut, /Verbatim event payload at seq 1/);
+
+    // 2. presentCall also strips blank session_id instead of rendering rawInput.session_id = ""
+    const readCard = readTool.presentCall({ after: 0, before: 0, seq: 1, session_id: '' });
+    assert.deepEqual(readCard.rawInput, { seq: 1 });
+
+    // 3. session_trace and session_event_trace succeed with blank session_id
+    const traceTool = wrappedTools.get('session_trace');
+    const traceOut = await traceTool.execute({ session_id: '' }, fakeExec);
+    assert.match(traceOut, /Session session-compat-test-1/);
+    assert.equal(traceTool.presentCall({ session_id: '' }).title, 'Trace current session');
+
+    const eventTraceTool = wrappedTools.get('session_event_trace');
+    const eventTraceOut = await eventTraceTool.execute({ seq: 1, session_id: '   ' }, fakeExec);
+    assert.match(eventTraceOut, /Target: seq 1/);
+
+    // 4. session_event_search and session_search succeed when GPT fills blank optional placeholders
+    const eventSearchTool = wrappedTools.get('session_event_search');
+    const eventSearchOut = await eventSearchTool.execute(
+      { query: 'Verbatim', session_id: '', fields: [], time_from: '', time_to: '' },
+      fakeExec,
+    );
+    assert.match(eventSearchOut, /Session session-compat-test-1/);
+    assert.equal(searchCalls.at(-1).kind, 'event');
+    assert.equal(searchCalls.at(-1).req.sessionId, sessionId);
+    assert.equal(searchCalls.at(-1).req.fields, undefined);
+
+    const sessionSearchTool = wrappedTools.get('session_search');
+    const sessionSearchOut = await sessionSearchTool.execute(
+      {
+        query: 'Verbatim',
+        session_ids: [],
+        parent_session_ids: [''],
+        fields: [],
+        created_at_from: '',
+        created_at_to: '',
+        event_time_from: '',
+        event_time_to: '',
+        include_root_sessions: false,
+      },
+      fakeExec,
+    );
+    assert.match(sessionSearchOut, /No prior session matches found/);
+    assert.equal(searchCalls.at(-1).kind, 'session');
+    assert.equal(searchCalls.at(-1).req.includeSessionIds, undefined);
+    assert.equal(searchCalls.at(-1).req.parentSessions, undefined);
+    assert.equal(searchCalls.at(-1).req.fields, undefined);
+
+    // 5. Explicit unauthorized external session_id is STILL rejected (authorization untouched)
+    await assert.rejects(
+      readTool.execute({ seq: 0, session_id: 'session-other-workspace' }, fakeExec),
+      /outside the caller workspace/i,
+    );
+  } finally {
+    try { detach?.(); } catch {}
+    try { await data?.close?.(); } catch {}
+    await localCtx.fiber.dispose();
+  }
 });

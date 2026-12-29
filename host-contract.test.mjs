@@ -178,6 +178,12 @@ test('3. cordis.patch.yml enabled host packages resolve and package.json engines
   for (const requiredId of ['tool-subagent-control', 'tool-subagent', 'tool-subagent-fork', 'tool-session-query']) {
     assert.ok(activeRows.some((r) => r.id === requiredId), `Enabled cordis.patch.yml row "${requiredId}" must exist`);
   }
+  const sessionQueryRow = activeRows.find((r) => r.id === 'tool-session-query');
+  assert.equal(
+    sessionQueryRow?.name,
+    'dsh-antigravity-preset/session-query',
+    'tool-session-query must mount the blank-placeholder compatibility wrapper',
+  );
   assert.equal(
     presetRow.config?.plugins?.some((r) => r.id === 'tool-focus' || r.name === 'dsh-antigravity-preset/focus'),
     false,

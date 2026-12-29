@@ -41,7 +41,7 @@
   </tr>
 </table>
 
-**Google Antigravity Agent Mode Plugin** for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) (`v0.9.0`, requires DSH `^0.4.0-rc.1`).
+**Google Antigravity Agent Mode Plugin** for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) (`v0.9.1`, requires DSH `^0.4.0-rc.1`).
 
 > **Recommended Companion**: Pair with **[Antigravity Theme (`dsh-antigravity-theme`)](https://github.com/DawnFz/dsh-antigravity-theme)** (zero hard dependency — install or uninstall independently) for an experience closer to native Antigravity.
 
@@ -190,7 +190,7 @@ Right-sidebar **`Swarm`** panel features:
 
 ### Updating from 0.8.9 or 0.8.10
 
-In **Plugins → Antigravity Mode**, update directly to `0.9.0`. There is no need to disable or uninstall the plugin, even if an earlier attempt rolled back to `0.8.9`. You can skip `0.8.10`.
+In **Plugins → Antigravity Mode**, update directly to `0.9.1`. There is no need to disable or uninstall the plugin, even if an earlier attempt rolled back to `0.8.9`. You can skip `0.8.10`.
 
 If DSH says the update is installed but requires a restart, an existing session may still be using the old code. Let active tasks finish, then restart DSH. You don't need to reinstall. A message saying the previous version was restored means the update actually failed.
 
@@ -198,9 +198,9 @@ If DSH says the update is installed but requires a restart, an existing session 
 
 ## Testing
 
-The source repository includes **82 automated tests** (`host-contract.test.mjs`: 5, `tools.test.mjs`: 26, `orchestrator.test.mjs`: 21, `swarm.test.mjs`: 25, `upgrade.test.mjs`: 5). The upgrade tests require a full Git checkout, `tar` and `node`. They run the installed DSH updater and session services in a temporary `DSH_HOME`, substituting offline files only for package lookup, installation and removal. They do not contact npm or change the desktop profile.
+The source repository includes **86 automated tests** (`host-contract.test.mjs`: 5, `tools.test.mjs`: 28, `orchestrator.test.mjs`: 21, `swarm.test.mjs`: 25, `upgrade.test.mjs`: 7). The upgrade tests require a full Git checkout, `tar` and `node`. They run the installed DSH updater and session services in a temporary `DSH_HOME`, substituting offline files only for package lookup, installation and removal. They do not contact npm or change the desktop profile.
 
-Host and preset modules live in `runtime-0.9.0/`. Each release uses a distinct directory so active sessions can retain older code without mixing modules. Public package subpaths stay the same.
+Host and preset modules live in `runtime-0.9.1/`. Each release uses a distinct directory so active sessions can retain older code without mixing modules. Public package subpaths stay the same.
 
 ```powershell
 # 1. Syntax & manifest check

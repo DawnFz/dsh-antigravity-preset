@@ -95,7 +95,7 @@
           - id: tool-ask-user
             name: '@deepseek-ai/dsh-tool-ask-user'
           - id: tool-session-query
-            name: '@deepseek-ai/dsh-tool-session-query'
+            name: 'dsh-antigravity-preset/session-query'
           - id: antigravity-orchestrator
             name: 'dsh-antigravity-preset/orchestrator'
           - id: antigravity-swarm

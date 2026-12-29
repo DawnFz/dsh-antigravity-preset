@@ -2,6 +2,17 @@
 
 All notable changes to `dsh-antigravity-preset` are documented in this file.
 
+## [0.9.1] - 2026-12-29
+
+### Fixed
+- **修复 `session_*` 会话查询工具传入空占位参数误报存储不可用（`session-query.js` / `cordis.patch.yml` / `package.json`）**：
+  - 新增薄兼容包装模块 `dsh-antigravity-preset/session-query` 委托宿主 `@deepseek-ai/dsh-tool-session-query`，保留原生 Schema、跨工作区权限校验与输出格式不变。
+  - 在校验、执行与调用卡片渲染前按封闭白名单将可选空占位参数（如 `session_id: ""` / 纯空格、空时间串、空 `fields: []` / `session_ids: []` / `parent_session_ids: []` 及 `null`）归一化为省略，避免触发持久化路径编码异常而被误报为 `Error: session history storage is unavailable`；同时严格保留合法的 `0` / `false`、必填字段、未知字段及外部会话跨工作区鉴权。
+
+### Added
+- **补充 `session-query` 兼容测试与 `0.9.0` 升级回归基线（`tools.test.mjs` / `host-contract.test.mjs` / `upgrade.test.mjs`）**：
+  - 新增空占位参数归一化单测及基于真实 `SessionQueryEngine` + `JsonlSessionPersistence` 的端到端集成测试；在 `upgrade.test.mjs` 中补充 `0.9.0` 正式版升级基线（有/无保留会话升级），全套自动化测试扩展至 86 项。
+
 ## [0.9.0] - 2026-12-29
 
 ### Fixed

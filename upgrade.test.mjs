@@ -12,6 +12,7 @@ const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8
 const releases = {
   '0.8.9': 'f6e46ffd0f5be563e888638cdd11a807c4d8f951',
   '0.8.10': 'f33d85d7d1d3d61cb31586aaa60d84989b75c57c',
+  '0.9.0': 'cd311518651bb8a67a4f4090aa030e95cb001c47',
 };
 const root = mkdtempSync(join(tmpdir(), 'ag-upgrade-'));
 const packages = join(root, 'packages');
@@ -20,9 +21,20 @@ const packages = join(root, 'packages');
 function stageRelease(version, commit) {
   const dest = join(packages, version);
   mkdirSync(dest, { recursive: true });
+  const pkg = JSON.parse(execFileSync('git', ['show', `${commit}:package.json`], {
+    cwd: import.meta.dirname,
+    encoding: 'utf8',
+  }));
+  assert.equal(pkg.version, version);
+  const runtimeDir = `runtime-${version}`;
+  const hasVersionedRuntime = Array.isArray(pkg.files) && pkg.files.some((entry) => entry.startsWith(`${runtimeDir}/`));
+  const paths = [
+    'package.json',
+    ...(hasVersionedRuntime ? ['client.js', runtimeDir] : ['*.js']),
+    'cordis.patch.yml', 'icon.svg', 'locale', 'skills', 'README.md', 'LICENSE',
+  ];
   const input = execFileSync('git', [
-    'archive', '--format=tar', commit, '--', 'package.json', '*.js', 'cordis.patch.yml',
-    'icon.svg', 'locale', 'skills', 'README.md', 'LICENSE',
+    'archive', '--format=tar', commit, '--', ...paths,
   ], { cwd: import.meta.dirname, maxBuffer: 8 * 1024 * 1024 });
   execFileSync('tar', ['-xf', '-', '-C', dest], { input });
   assert.equal(JSON.parse(readFileSync(join(dest, 'package.json'), 'utf8')).version, version);
