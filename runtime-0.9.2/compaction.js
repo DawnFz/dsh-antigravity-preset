@@ -38,10 +38,11 @@ const DEFAULT_NATIVE_QUOTE_TOKENS = 32768;
  */
 export const TRANSCRIPT_RECALL_FOOTER = [
   'Conversation recall: Earlier turns and tool outputs shadowed by this compaction remain stored in the session log.',
-  'Use `session_event_search` / `session_search` for general or cross-session lookup, `search_transcript` for full untruncated `tool/result` bodies or regex search, and `session_event_read(seq, before, after)` to read verbatim events.',
+  'Use `search_transcript` to locate text in this session and `read_transcript` to read it by Seq instead of guessing.',
 ].join('\n');
 
-const RECALL_FOOTER_STRIP_RE = /(?:\r?\n)*Conversation recall: Earlier turns and tool outputs shadowed by this compaction remain stored in the session log\.\r?\nUse `session_event_search` \/ `session_search`[^\n]*(?:\r?\n)*/gu;
+// Remove both the former experimental-tool footer and the current footer on re-compaction.
+const RECALL_FOOTER_STRIP_RE = /(?:\r?\n)*Conversation recall: Earlier turns and tool outputs shadowed by this compaction remain stored in the session log\.\r?\nUse (?:`session_event_search` \/ `session_search`|`search_transcript` to locate text in this session)[^\n]*(?:\r?\n)*/gu;
 
 /**
  * Compaction prompt ported from Antigravity's per-model

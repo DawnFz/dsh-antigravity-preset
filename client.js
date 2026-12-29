@@ -24,7 +24,7 @@ window.__ModuleLoader__.load({
     const toolEn = {
       read_file: 'Read file', write_file: 'Write file', edit_file: 'Edit file',
       run_command: 'Run command', update_steps: 'Update steps',
-      search_transcript: 'Search transcript',
+      search_transcript: 'Search transcript', read_transcript: 'Read transcript',
       orchestrator_handoff_to_executor: 'Handoff to executor',
       orchestrator_request_replan: 'Request replan',
       swarm: 'Manage swarm',
@@ -35,7 +35,7 @@ window.__ModuleLoader__.load({
     const toolZh = {
       read_file: '读取文件', write_file: '写入文件', edit_file: '编辑文件',
       run_command: '运行命令', update_steps: '更新步骤',
-      search_transcript: '检索会话原文',
+      search_transcript: '检索会话原文', read_transcript: '读取会话原文',
       orchestrator_handoff_to_executor: '交接给执行模型',
       orchestrator_request_replan: '退回规划模型',
       swarm: '蜂群管理',
@@ -50,6 +50,7 @@ window.__ModuleLoader__.load({
       run_command: 'M3 2.8h10a1.5 1.5 0 0 1 1.5 1.5v7.4a1.5 1.5 0 0 1-1.5 1.5H3a1.5 1.5 0 0 1-1.5-1.5V4.3A1.5 1.5 0 0 1 3 2.8z M4.3 6l2 2-2 2 M8.4 10h3',
       update_steps: 'm2 4 1.3 1.4 2.3-2.6 M7.6 4.2h6.3 M2 8l1.3 1.4 2.3-2.6 M7.6 8.2h6.3 M2.3 12.2h3 M7.6 12.2h6.3',
       search_transcript: 'M2.5 3.5h8 M2.5 6.8h5.5 M2.5 10.1h4.5 M10.5 7.5a2.8 2.8 0 1 0 0 5.6a2.8 2.8 0 1 0 0-5.6z M12.5 12.1 14.3 13.9',
+      read_transcript: 'M8 4.2C6.4 2.9 4.1 2.6 1.5 3.4v9C4 11.6 6.3 12 8 13.2c1.7-1.2 4-1.6 6.5-.8v-9C11.9 2.6 9.6 2.9 8 4.2v9',
       orchestrator_handoff_to_executor: 'M2.5 8h8.5 M8 4.5 11.5 8 8 11.5 M13.5 3.5v9',
       orchestrator_request_replan: 'M13.5 8H5 M8 4.5 4.5 8 8 11.5 M2.5 3.5v9',
       swarm: 'M8 3.2a1.7 1.7 0 1 0 0 3.4a1.7 1.7 0 1 0 0-3.4z M3.6 10.2a1.6 1.6 0 1 0 0 3.2a1.6 1.6 0 1 0 0-3.2z M12.4 10.2a1.6 1.6 0 1 0 0 3.2a1.6 1.6 0 1 0 0-3.2z M7.1 6.4 4.5 10.4 M8.9 6.4 11.5 10.4 M5.2 11.8h5.6',
@@ -198,8 +199,38 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       return args.complete(key) && value?.trim() ? value : '';
     }
 
-    // Logged model arguments are never rewritten; read the canonical PascalCase
-    // field plus legacy aliases accepted by the host tool normalizer.
+    // The client sees the original lazy argument view, not Host-normalized values.
+    /** Build display-only lookup keys once; never parse a large file body on render. */
+    function rowKeys(...names) {
+      const keys = new Set();
+      for (const name of names) {
+        const snake = name.replace(/([a-z0-9])([A-Z])/gu, '$1_$2').toLowerCase();
+        for (const key of [name, name[0].toLowerCase() + name.slice(1), name.toLowerCase(), snake]) {
+          keys.add(key);
+          keys.add(key.toUpperCase());
+        }
+      }
+      return [...keys];
+    }
+    const pathKeys = rowKeys('Path');
+    const lineKeys = rowKeys('StartLine');
+    const commandKeys = rowKeys('Command', 'CommandLine');
+    const summaryKeys = rowKeys('Summary', 'ToolSummary', 'Description');
+    const queryKeys = rowKeys('Query');
+    const seqKeys = rowKeys('Seq', 'Sequence', 'EventSeq');
+    const offsetKeys = rowKeys('ByteOffset');
+    const planKeys = rowKeys('Plan');
+    const reasonKeys = rowKeys('Reason');
+
+    /** Parse an integer position without interpreting a blank placeholder as zero. */
+    function rowInteger(args, keys) {
+      for (const key of keys) {
+        const raw = args.value(key);
+        const value = typeof raw === 'string' && /^[+-]?\d+$/u.test(raw.trim()) ? Number(raw) : raw;
+        if (Number.isSafeInteger(value)) return value;
+      }
+    }
+
     function firstCompleteText(args, keys) {
       for (const key of keys) {
         const value = completeText(args, key);
@@ -224,22 +255,41 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       return /^(?:[a-z]:[\\/]|\\\\|\/)/iu.test(path);
     }
 
+    /** Resolve unusual mixed-case spellings from small completed calls, not streaming partial JSON. */
+    function recordedKeys(raw) {
+      let names;
+      return (keys) => {
+        if (!raw || raw.length > 65536) return keys;
+        if (!names) {
+          try { names = Object.keys(JSON.parse(raw)); }
+          catch { names = []; }
+        }
+        const matches = names.filter((name) => keys.includes(name.toLowerCase()));
+        return matches.length ? matches : keys;
+      };
+    }
+
     function toolRowModel(toolName, phase, block) {
       const { args } = block;
       const settled = phase === 'result';
+      const rawInput = settled ? block.call?.argsRaw : phase === 'start' ? block.argsRaw : undefined;
+      const keys = recordedKeys(rawInput);
       const command = toolName === 'run_command';
       const file = toolName === 'read_file' || toolName === 'write_file' || toolName === 'edit_file';
-      const path = file ? firstCompleteText(args, ['Path', 'path']) : '';
-      const commandSummary = command ? firstCompleteText(args, ['Summary', 'summary', 'ToolSummary', 'toolSummary', 'description']) : '';
+      const path = file ? firstCompleteText(args, keys(pathKeys)) : '';
+      const commandSummary = command ? firstCompleteText(args, keys(summaryKeys)) : '';
       const argSummary = (...keys) => firstLine(keys.map((key) => completeText(args, key) || (phase === 'preparing' ? '' : args.textPrefix(key, 200) ?? '')).find(Boolean) ?? '');
+      const seq = toolName === 'read_transcript' ? rowInteger(args, keys(seqKeys)) : undefined;
+      const offset = seq !== undefined ? rowInteger(args, keys(offsetKeys)) : undefined;
       const swarmAction = toolName === 'swarm' ? argSummary('action') : '';
       const swarmTarget = toolName === 'swarm' ? (argSummary('name') || argSummary('title')) : '';
       const base = command
-        ? firstLine(commandSummary || (phase === 'preparing' ? '' : firstTextPrefix(args, ['Command', 'command', 'CommandLine', 'commandLine'], 400)))
+        ? firstLine(commandSummary || (phase === 'preparing' ? '' : firstTextPrefix(args, keys(commandKeys), 400)))
         : file ? path
-        : toolName === 'search_transcript' ? argSummary('query', 'Query')
-        : toolName === 'orchestrator_handoff_to_executor' ? argSummary('plan')
-        : toolName === 'orchestrator_request_replan' ? argSummary('reason')
+        : toolName === 'search_transcript' ? argSummary(...keys(queryKeys))
+        : seq !== undefined ? `Seq ${seq}${offset ? ` · ByteOffset ${offset}` : ''}`
+        : toolName === 'orchestrator_handoff_to_executor' ? argSummary(...keys(planKeys))
+        : toolName === 'orchestrator_request_replan' ? argSummary(...keys(reasonKeys))
         : toolName === 'swarm' ? (swarmTarget ? `${swarmAction} · ${swarmTarget}` : swarmAction)
         : toolName === 'swarm_post' ? argSummary('message')
         : '';
@@ -250,11 +300,10 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       const commandFailure = command && settled && /^(?:Command exited with code (?!0\.)-?\d+\.|Command stopped before reporting an exit code(?: \([^\r\n]*\))?\.)$/u.test(resultLine);
       const state = phase === 'preparing' ? 'preparing' : !settled ? 'running' : stopped ? 'stopped'
         : block.isError || block.meta?.stopped === true || commandFailure ? 'error' : 'ok';
-      const rawInput = settled ? block.call?.argsRaw : phase === 'start' ? block.argsRaw : undefined;
       const recordedPath = settled && typeof block.meta?.path === 'string' && isAbsolutePath(block.meta.path) ? block.meta.path : '';
       const target = file && (state === 'ok' || state === 'running')
         ? recordedPath || (isAbsolutePath(path) || state === 'ok' && block.parentCallId === undefined ? path : '') : '';
-      return { base: base || target, state, resultLine, rawInput, target: /[\r\n\0]/u.test(target) ? '' : target,
+      return { base: base || target, state, resultLine, rawInput, keys, target: /[\r\n\0]/u.test(target) ? '' : target,
         expandable: Boolean(rawInput || settled && (block.content.length || block.error)) };
     }
 
@@ -265,7 +314,7 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
 
     function ToolCallRow({ toolName, phase, block, openFile, inspect, useDisclosure, t }) {
       const { expanded, toggle } = useDisclosure();
-      const { base, state, resultLine, rawInput, target, expandable } = toolRowModel(toolName, phase, block);
+      const { base, state, resultLine, rawInput, keys, target, expandable } = toolRowModel(toolName, phase, block);
       const open = expanded && expandable;
       const summary = state === 'stopped' ? t('stopped') : state === 'error' ? resultLine || t('error') : base;
       const label = t(toolName);
@@ -274,7 +323,7 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       const trigger = expandable ? { type: 'button', 'aria-expanded': open } : {};
       const openTarget = target ? (event) => {
         event.stopPropagation();
-        const line = toolName === 'read_file' ? (block.args.value('StartLine') ?? block.args.value('startLine')) : undefined;
+        const line = toolName === 'read_file' ? rowInteger(block.args, keys(lineKeys)) : undefined;
         if (Number.isSafeInteger(line) && line > 0) openFile(target, { line });
         else openFile(target);
       } : undefined;
@@ -282,7 +331,7 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
         h('div', { className: 'antigravity-tool-heading' }, title), h('pre', null, text));
       let body = null;
       if (open) {
-        const command = toolName === 'run_command' ? firstCompleteText(block.args, ['Command', 'command', 'CommandLine', 'commandLine']) : '';
+        const command = toolName === 'run_command' && !block.isError ? firstCompleteText(block.args, keys(commandKeys)) : '';
         const output = phase === 'result' ? block.content.map(item =>
           item.type === 'text' ? item.text : JSON.stringify(item, null, 2)).join('\n')
           || (block.error ? `${block.error.name}: ${block.error.code}` : '') : '';

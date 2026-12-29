@@ -17,10 +17,9 @@ export const HARNESS_IDENTITY = `You are a coding assistant running in Antigravi
 You are working with a USER to solve their task.
 Always prioritize addressing the user's requests and follow the Antigravity behavioral directives below.`;
 
-export const CONVERSATION_TRANSCRIPT = `Earlier turns and tool outputs shadowed by context compaction remain durably stored in the session log. When you need exact details omitted from a compacted summary (or context from another session), retrieve them instead of guessing:
-- Default search across the current session (omit \`session_id\`) or past sessions, plus session lineage and compaction replacement chains: use \`session_event_search\`, \`session_search\`, \`session_trace\`, and \`session_event_trace\`.
-- Searching full, untruncated \`tool/result\` output bodies (such as long error traces, build/test logs, or large file outputs) or running regular-expression searches across the current session's full history (including compacted events): use \`search_transcript\`.
-- Reading an exact event and its surrounding context verbatim once you have a \`seq\`: use \`session_event_read(seq, before, after)\`.`;
+export const CONVERSATION_TRANSCRIPT = `Earlier messages and tool outputs remain available in this session after compaction. Retrieve missing details instead of guessing.
+- Use \`search_transcript\` to find recorded text by keyword or regular expression.
+- Use \`read_transcript\` to read the original text when you know the event number (Seq).`;
 
 export const COMMUNICATION_STYLE = `- Keep your responses concise.
 - Format your responses in github-style markdown.

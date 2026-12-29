@@ -54,11 +54,13 @@ async function command(api, agent, line) {
 }
 
 /** Exercise both live command handlers and the data a client would receive, without calling an LLM. */
-async function checkAgent(ctx, agent, { friction = 2, legacyTools = false } = {}) {
+async function checkAgent(ctx, agent, { friction = 2, version = target } = {}) {
+  const legacyTools = version === '0.8.9';
   const api = await projections();
   const tools = ctx.get('tools').getAll(agent).map(tool => tool.name);
   assert.ok(tools.includes('edit_file'));
   assert.equal(tools.includes('search_transcript'), !legacyTools);
+  assert.equal(tools.includes('read_transcript'), !['0.8.9', '0.8.10', '0.9.0', '0.9.1'].includes(version));
   assert.equal(tools.includes('update_focus'), legacyTools);
   const commands = api.listAntigravityCommands(agent, scopeChainOf).map(item => item.name);
   assert.deepEqual(commands, ['orchestrator', 'swarm']);
@@ -102,7 +104,7 @@ async function exercise(ctx) {
   const agents = ctx.get('agents');
   const setup = async agentCtx => { await registry.mount(agentCtx, preset); };
   const create = () => agents.create({ meta: { cwd: home, agentPreset: preset }, setup });
-  const prior = { friction: 7, legacyTools: from === '0.8.9' };
+  const prior = { friction: 7, version: from };
   let old, current, resumed;
   try {
     if (scenario !== 'idle') {

@@ -646,6 +646,18 @@ test('6. swarm_post @mention, @all, and @coordinator wake delivery skips sender 
     await Promise.resolve();
     assert.equal(h.readState(session).members.bob.state, 'waiting');
 
+    const initial = h.readState(session);
+    for (const [name, args] of [
+      ['swarm', { Action: 'add', name: 'unexpected', brief: 'No worker' }],
+      ['swarm', { action: 'status', Action: 'kill' }],
+      ['swarm', { action: 'kill', name: 'bob', force: 'true' }],
+      ['swarm_post', { message: 'No post', mentions: [0] }],
+      ['swarm_post', { message: 'No post', Mentions: ['bob'] }],
+    ]) {
+      await assert.rejects(h.callSwarmTool(name, args, coord), { code: 'INVALID_ARGS' });
+    }
+    assert.deepEqual(h.readState(session), initial);
+
     // Kill alice, then coord posts @all -> skips coord (self), wakes bob -> working
     await h.callSwarmTool('swarm', { action: 'kill', name: 'alice' }, coord);
     const postAll = await h.callSwarmTool('swarm_post', { message: '@all Sync update' }, coord);
@@ -732,8 +744,9 @@ test('8. swarm-approval.js governs worker approval requests under delegate-root,
 
     // auto-read auto-allows read-only tools immediately without hitting root
     await h.runCommand(coord, '/swarm config approval auto-read');
-    const readOutcome = await askApproval('read_file');
-    assert.equal(readOutcome, 'allowed-once');
+    for (const name of ['read_file', 'search_transcript', 'read_transcript']) {
+      assert.equal(await askApproval(name), 'allowed-once');
+    }
     assert.equal(h.rootApprovals.length, 1);
 
     // delegate-root when root turn is closed posts @coordinator board alert & returns unavailable
@@ -1548,7 +1561,7 @@ test('15. verifier and monitor roles enforce read-only tools while keeping antig
     // Verifier and monitor are read-only for edit/write, mutating shell, workflow/side-effect tools, and mutating swarm actions
     for (const roAgent of [qaAgent, monAgent]) {
       assert.equal((await h.dispatchPreExecute({ name: 'edit_file', arguments: { Path: 'a.js' }, agent: roAgent })).kind, 'deny');
-      for (const args of [{ command: 'rm -rf tmp' }, { Command: 'rm -rf tmp' }, { CommandLine: 'rm -rf tmp' }]) {
+      for (const args of [{ command: 'rm -rf tmp' }, { Command: 'rm -rf tmp' }, { CommandLine: 'rm -rf tmp' }, { command_line: 'rm -rf tmp', wait_ms: null }]) {
         assert.equal((await h.dispatchPreExecute({ name: 'run_command', arguments: args, agent: roAgent })).kind, 'deny');
       }
       assert.equal((await h.dispatchPreExecute({ name: 'workflow', arguments: {}, agent: roAgent })).kind, 'deny');

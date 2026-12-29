@@ -5,13 +5,12 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { after, test } from 'node:test';
-import { pathToFileURL } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { loadRuntime, packageDir } from './test-support/runtime.mjs';
 
 const host = createRequire(join(process.env.DSH_INSTALL_DIR, 'package.json'));
 const { apply } = await loadRuntime('tools.js');
-const { normalizeToolArguments, commandArgumentForGuard } = await loadRuntime('tool-params.js');
+const { compileArgumentNormalizer, commandArgumentForGuard } = await loadRuntime('tool-params.js');
 const { assertSupportedJsonSchema, validateJsonSchemaValue } = host('@deepseek-ai/dsh-tools');
 const { Context } = host('@deepseek-ai/cordis');
 const root = await mkdtemp(join(tmpdir(), 'ag-preset-test-'));
@@ -51,7 +50,7 @@ const ctx = {
   tools: { register(tool) { assertSupportedJsonSchema(tool.parameters); definitions.set(tool.name, tool); } },
   fs, jobs: app.jobs, shell: app.shell, shellEnv: { collect: () => ({}) },
   workingDirectory: { ensure: async () => root },
-  agents: { turnBoundaryOf: () => ({ openTurnStartSeq: 1, lastTurn: 1 }) },
+  agents: { turnBoundaryOf: (session) => ({ openTurnStartSeq: 1, lastTurn: 1, lastStepBoundary: session.boundary ?? null }) },
   on: (name, func) => listeners.set(name, func),
   emit: (name, ...args) => observed.push([name, ...args]),
   get: (name) => state[name],
@@ -104,7 +103,7 @@ async function call(name, args, execution = exec()) {
   return { value: detached, rendered: tool.output.render(args, detached), meta };
 }
 
-test('registers the six tools with closed signatures and closed edit grants', async () => {
+test('registers the seven tools with closed signatures and closed edit grants', async () => {
   const keys = Object.fromEntries([...definitions].map(([name, def]) => [name, Object.keys(def.parameters.properties)]));
   assert.deepEqual(keys, {
     read_file: ['Path', 'StartLine', 'LineCount', 'ByteOffset'],
@@ -112,7 +111,8 @@ test('registers the six tools with closed signatures and closed edit grants', as
     edit_file: ['Path', 'Target', 'Replacement', 'Edits', 'AllowMultiple', 'ArtifactMetadata'],
     run_command: ['Command', 'Summary', 'WaitMs', 'IsDaemon', 'NotificationTimeoutSeconds'],
     update_steps: ['Steps'],
-    search_transcript: ['query', 'is_regex', 'case_sensitive', 'event_types', 'seq_from', 'seq_to', 'limit'],
+    search_transcript: ['Query', 'IsRegex', 'CaseSensitive', 'EventTypes', 'Limit', 'SeqFrom', 'SeqTo'],
+    read_transcript: ['Seq', 'Before', 'After', 'ByteOffset'],
   });
   assert.ok([...definitions.values()].every((tool) => tool.parameters.additionalProperties === false));
   const edit = definitions.get('edit_file').parameters;
@@ -125,6 +125,22 @@ test('registers the six tools with closed signatures and closed edit grants', as
   await assert.rejects(call('run_command', { Command: 'exit 0', BypassSandbox: true }), { code: 'INVALID_ARGS' });
   await assert.rejects(call('run_command', { Command: 'exit 0', timeoutMs: 1000 }), { code: 'INVALID_ARGS' });
   await assert.rejects(call('edit_file', { Path: 'unused.txt', Target: 'x', Replacement: 'y', timeout: 1 }), { code: 'INVALID_ARGS' });
+});
+
+/** Exercise the same compiled schemas used at registration. */
+function normalizeToolArguments(name, args) {
+  return compileArgumentNormalizer(name, definitions.get(name).parameters)(args);
+}
+
+test('argument compatibility: schema-derived names reject policy mistakes and alias collisions', () => {
+  const schema = { properties: { NoteText: { type: 'string' }, Next: { type: 'integer' } }, required: ['NoteText'] };
+  assert.throws(() => compileArgumentNormalizer('new', schema, { Next: { aliases: ['note_text'] } }), /collision/);
+  assert.throws(() => compileArgumentNormalizer('new', schema, { Missing: {} }), /Unknown argument policy/);
+  const normalize = compileArgumentNormalizer('new', schema, { NoteText: { omitBlank: true } });
+  const input = deepFreeze(JSON.parse('{"note_text":"  ","NEXT":0,"qurey":"","__proto__":"untouched"}'));
+  const output = normalize(input);
+  assert.deepEqual(output, { NoteText: '  ', Next: 0, qurey: '', ['__proto__']: 'untouched' });
+  assert.notEqual(output, input);
 });
 
 test('canonical PascalCase calls and lowercase or legacy aliases execute through the same tools', async () => {
@@ -141,7 +157,7 @@ test('canonical PascalCase calls and lowercase or legacy aliases execute through
     Path: 'a.js', Edits: [{ Target: 'old', Replacement: 'new' }], ArtifactMetadata: { Summary: 's', UserFacing: true, RequestFeedback: false },
   });
   assert.deepEqual(normalizeToolArguments('update_steps', { steps: [{ Title: 'A', status: 'done' }] }), { Steps: [{ Title: 'A', Status: 'done' }] });
-  assert.deepEqual(normalizeToolArguments('search_transcript', { Query: 'panic', isRegex: true, caseSensitive: false }), { query: 'panic', is_regex: true, case_sensitive: false });
+  assert.deepEqual(normalizeToolArguments('search_transcript', { Query: 'panic', isRegex: true, caseSensitive: false }), { Query: 'panic', IsRegex: true, CaseSensitive: false });
   assert.deepEqual(normalizeToolArguments('read_file', { PATH: 'a', count: 2, LIMIT: 2, startline: 3, byteoffset: 0 }), {
     Path: 'a', LineCount: 2, StartLine: 3, ByteOffset: 0,
   });
@@ -192,6 +208,74 @@ test('canonical PascalCase calls and lowercase or legacy aliases execute through
   assert.deepEqual(updated.value.steps, [{ title: 'First', status: 'done' }, { title: 'Second', status: 'in_progress' }]);
   const mixed = await call('update_steps', { steps: [{ title: 'Legacy title', Status: 'pending' }] });
   assert.deepEqual(mixed.meta.steps, [{ title: 'Legacy title', status: 'pending' }]);
+});
+
+test('argument compatibility: file, command and checklist policies preserve business data', async () => {
+  const Path = 'argument-matrix.txt';
+  const meta = { summary: '  note  ', user_facing: false, request_feedback: false };
+  const variants = [
+    ['write_file', { pAtH: Path, Content: '', Overwrite: '', Append: null, artifact_metadata: meta },
+      { Path, Content: '', ArtifactMetadata: { Summary: '  note  ', UserFacing: false, RequestFeedback: false } }],
+    ['read_file', { Path, start_line: '1', count: '02', limit: 2, byte_offset: '0' },
+      { Path, StartLine: 1, LineCount: 2, ByteOffset: 0 }],
+    ['edit_file', { Path, target: '  ', replacement: '', allow_multiple: false, Edits: [], ArtifactMetadata: null },
+      { Path, Target: '  ', Replacement: '', AllowMultiple: false, Edits: [] }],
+    ['edit_file', { Path, edits: [{ target: 'a', REPLACEMENT: '  ' }], AllowMultiple: '  ' },
+      { Path, Edits: [{ Target: 'a', Replacement: '  ' }] }],
+    ['update_steps', { STEPS: [{ title: '  first  ', STATUS: 'done' }] }, { Steps: [{ Title: '  first  ', Status: 'done' }] }],
+    ['run_command', { command_line: "  [Console]::Out.WriteLine('matrix')  ", tool_summary: '', description: 'Note', wait_ms_before_async: '5000', is_daemon: false, notification_timeout_seconds: null },
+      { Command: "  [Console]::Out.WriteLine('matrix')  ", Summary: 'Note', WaitMs: 5000, IsDaemon: false }],
+  ];
+  for (const [name, input, expected] of variants) {
+    const snapshot = structuredClone(input);
+    assert.deepEqual(normalizeToolArguments(name, deepFreeze(input)), expected);
+    assert.deepEqual(definitions.get(name).presentCall(input), definitions.get(name).presentCall(expected));
+    assert.deepEqual(input, snapshot);
+  }
+  await call('write_file', variants[0][1]);
+  assert.equal(await readFile(join(root, Path), 'utf8'), '');
+  await call('write_file', { Path, Append: true, Content: 'a  b' });
+  await call('edit_file', variants[2][1]);
+  await call('edit_file', variants[3][1]);
+  assert.match((await call('read_file', variants[1][1])).value.content, /1:   b$/);
+  const cmd = variants.at(-1)[1];
+  assert.equal(commandArgumentForGuard('run_command', cmd), definitions.get('run_command').presentCall(cmd).title);
+  const receipt = (await call('run_command', cmd)).value;
+  assert.equal(receipt.exitCode, 0);
+  assert.equal(receipt.output.trim(), 'matrix');
+  const read = definitions.get('read_file');
+  assert.equal(read.isConcurrencySafe(variants[1][1]), true);
+  assert.equal(read.isConcurrencySafe({ Path, Count: 1, Limit: 2 }), false);
+});
+
+test('argument compatibility: invalid calls have no command, write or misleading preview', async () => {
+  const Path = 'no-side-effects.txt';
+  await writeFile(join(root, Path), 'original');
+  const Command = `Set-Content ${Path} changed`;
+  const edit = { Target: 'original', Replacement: '' };
+  for (const [name, args, reason] of [
+    ['run_command', { Command: '', command_line: Command }, /Conflicting/],
+    ['run_command', { Command: '   ' }, /blank/],
+    ['run_command', { Command, IsDaemon: 'false' }, /boolean/],
+    ['run_command', { Command, IsDaemon: true, notification_timeout_seconds: '0' }, /omitted for daemon/],
+    ['run_command', { Command, WaitMs: '-1' }, /WaitMs/],
+    ['write_file', { Path, Content: '', Overwrite: true, Append: true }, /cannot both/],
+    ['write_file', { Path, Content: '', Overwrite: 'true' }, /boolean/],
+    ['write_file', { Path, Content: '', Append: 'false' }, /boolean/],
+    ['write_file', { Path, Content: '', Overwrite: true, artifact_metadata: { summary: 'x', user_facing: 'true', request_feedback: false } }, /boolean/],
+    ['edit_file', { Path, ...edit, Edits: [edit] }, /either Edits/],
+    ['edit_file', { Path, ...edit, allow_multiple: 'true' }, /boolean/],
+    ['edit_file', { Path, Edits: [{ ...edit, replacement: 'conflict' }] }, /Conflicting/],
+    ['edit_file', { Path, Edits: [{ ...edit, unknown: null }] }, { code: 'INVALID_ARGS' }],
+    ['edit_file', { Path, Edits: [] }, /at least one/],
+    ['edit_file', { Path, Edits: [{ Target: '', Replacement: 'foo' }] }, /Target must not be empty/],
+    ['update_steps', { steps: [{ title: 'x', status: 'Done' }] }, { code: 'INVALID_ARGS' }],
+    ['update_steps', { steps: Array(13).fill({ title: 'x', status: 'done' }) }, /at most 12/],
+  ]) {
+    await assert.rejects(call(name, deepFreeze(args)), reason);
+    assert.equal(definitions.get(name).presentCall(args), undefined, `${name}: ${JSON.stringify(args)}`);
+    assert.equal(await readFile(join(root, Path), 'utf8'), 'original');
+  }
 });
 
 test('line count ranges stop after LineCount lines and clip to EOF', async () => {
@@ -385,8 +469,9 @@ test('edit_file Edits rejects overlaps and matches every Target against the pre-
     Path,
     Edits: [{ Target: 'abcd', Replacement: 'X' }, { Target: 'cdef', Replacement: 'Y' }],
   }), (error) => {
-    assert.match(error.message, /edit 1: Target overlaps edit 2/);
-    assert.match(error.message, /edit 2: Target overlaps edit 1/);
+    assert.match(error.message, /^Edits 1 & 2 overlap at L1:C3; no edits were applied\./);
+    assert.match(error.message, /edit 1 L1:C1–L1:C4.*edit 2 L1:C3–L1:C6/);
+    assert.doesNotMatch(error.message, /Suggested merge|unchanged context/);
     return true;
   });
   assert.equal(await readFile(full, 'utf8'), 'abcdef\n');
@@ -404,6 +489,119 @@ test('edit_file Edits rejects overlaps and matches every Target against the pre-
     Path, Edits: [{ Target: 'foo', Replacement: 'bar' }, { Target: 'bar', Replacement: 'baz' }],
   }), /edit 2: Target was not found/);
   assert.equal(await readFile(full, 'utf8'), 'foo\n');
+});
+
+/** Capture a refused batch and verify no bytes or success observations escaped. */
+async function refusedBatch(original, Edits, AllowMultiple = false) {
+  const Path = 'refused-batch.txt';
+  const path = join(root, Path);
+  await writeFile(path, original);
+  const count = observed.length;
+  let message;
+  await assert.rejects(call('edit_file', deepFreeze({ Path, Edits, AllowMultiple })), (error) => {
+    message = error.message;
+    return /no edits were applied/u.test(message);
+  });
+  assert.equal(await readFile(path, 'utf8'), original);
+  assert.equal(observed.length, count);
+  return { Path, path, message };
+}
+
+/** Make the overlap fixtures read like the replacement notation in the issue. */
+const change = (Target, Replacement) => ({ Target, Replacement });
+
+test('edit_file enumerates all 231 pairs and 1771 triples of intervals, including duplicates', async () => {
+  const { planMultiEdit } = await loadRuntime('edit-plan.js');
+  const original = 'ABCDEF';
+  const intervals = [];
+  for (let i = 0; i < original.length; i++) {
+    for (let end = i + 1; end <= original.length; end++) intervals.push(original.slice(i, end));
+  }
+  let checked = 0;
+  /** Independent oracle: unique source characters expose any nonempty intersection. */
+  function check(targets) {
+    const expected = [];
+    for (const [a, left] of targets.entries()) {
+      for (let b = a + 1; b < targets.length; b++) {
+        if ([...left].some((char) => targets[b].includes(char))) expected.push(`${a + 1}:${b + 1}`);
+      }
+    }
+    const plan = () => planMultiEdit(original, targets.map((target) => change(target, '')), false);
+    if (!expected.length) assert.equal(plan().length, targets.length);
+    else assert.throws(plan, (error) => {
+      const pairs = [...error.message.matchAll(/- edit (\d+) L.*? vs edit (\d+) L/gu)];
+      assert.deepEqual(pairs.map(([, a, b]) => [a, b].sort().join(':')).sort(), expected, targets.join(', '));
+      return true;
+    });
+    checked++;
+  }
+  for (const [i, a] of intervals.entries()) {
+    for (let j = i; j < intervals.length; j++) {
+      check([a, intervals[j]]);
+      for (const c of intervals.slice(j)) check([a, intervals[j], c]);
+    }
+  }
+  assert.equal(checked, 231 + 1771);
+});
+
+test('edit_file reports all distinct nested conflicts once, with bounded first-line diagnostics', async () => {
+  const { message } = await refusedBatch('top\r\nABCDEF', [change('ABCDEF', 'x'), change('BCDE', 'y'), change('CD', 'z')]);
+  assert.match(message, /^Edits 1 & 2 overlap at L2:C2; no edits were applied\./);
+  assert.deepEqual([...message.matchAll(/- edit (\d+) L.*? vs edit (\d+) L/gu)].map(([, a, b]) => a + b), ['12', '13', '23']);
+  assert.match(message, /nested|contained/);
+  assert.doesNotMatch(message, /Suggested merge/);
+  const many = await refusedBatch('abc', Array.from({ length: 50 }, () => change('abc', 'x')));
+  const omitted = Number(/(\d+) more conflict pairs omitted/u.exec(many.message)?.[1]);
+  assert.equal(omitted + [...many.message.matchAll(/ vs edit /gu)].length, 1225);
+  assert.ok(many.message.length < 6000);
+});
+
+test('edit_file gives a read-only merge for one preserved boundary; retry rechecks the entire batch', async () => {
+  for (const [original, first, second, merged, expected] of [
+    ['ABC!', change('AB', 'XB'), change('BC', 'BY'), change('ABC', 'XBY'), 'XBY'],
+    ['ABA!', change('AB', 'XB'), change('BA', 'BY'), change('ABA', 'XBY'), 'XBY'],
+    ['ABC!', change('AB', 'B'), change('BC', 'B'), change('ABC', 'B'), 'B'],
+    ['a\r\nmid\r\nb!', change('a\r\nmid\r\n', 'A\r\nmid\r\n'), change('mid\nb', 'mid\nB'), change('a\nmid\nb', 'A\nmid\nB'), 'A\r\nmid\r\nB'],
+    ['a\nb!', change('a\n', 'A\n'), change('\nb', '\nB'), change('a\nb', 'A\nB'), 'A\nB'],
+  ]) {
+    for (const pair of [[first, second], [second, first]]) {
+      const other = change('!', '');
+      const { message, Path, path } = await refusedBatch(original, [other, ...pair]);
+      assert.match(message, /unchanged context/);
+      assert.match(message, /keep the other edits.*complete batch/i);
+      const suggested = JSON.parse(/Suggested merge: (.+)/u.exec(message)?.[1]);
+      assert.deepEqual(suggested, merged);
+      const retry = { Path, Edits: [other, suggested] };
+      assert.equal(definitions.get('edit_file').presentCall(retry).diffs.length, 2);
+      state.intent = { version: 'stale' };
+      try { await assert.rejects(call('edit_file', retry), { code: 'FS_STALE_VERSION' }); }
+      finally { state.intent = undefined; }
+      assert.equal(await readFile(path, 'utf8'), original);
+      assert.equal((await call('edit_file', retry)).value.replacements, 2);
+      assert.equal(await readFile(path, 'utf8'), expected);
+    }
+  }
+});
+
+test('edit_file withholds suggestions for ambiguous, modified, repeated, linked or oversized boundaries', async () => {
+  const long = 'x'.repeat(5000);
+  for (const [original, edits, allow] of [
+    ['ABC', [change('AB', 'XX'), change('BC', 'BY')]],
+    ['ABC', [change('AB', 'XB'), change('BC', 'Y')]],
+    ['ABC', [change('AB', 'XBB'), change('BC', 'BY')]],
+    ['ABC', [change('ABC', 'XBC'), change('BC', 'BY')]],
+    ['ABC', [change('AB', 'XB'), change('BC', 'BY'), change('missing', '')]],
+    ['ABCD', [change('AB', 'XB'), change('BC', 'BYC'), change('CD', 'CZ')]],
+    ['ABA', [change('A', 'X'), change('A', 'Y')], true],
+    ['ABC ABC', [change('AB', 'XB'), change('BC', 'BY')], true],
+    ['ABC ABC', [change('AB', 'XB'), change('BC', 'BY')]],
+    [`${long}BC`, [change(`${long}B`, 'XB'), change('BC', 'BY')]],
+  ]) {
+    const { message } = await refusedBatch(original, edits, allow);
+    assert.doesNotMatch(message, /Suggested merge|unchanged context/);
+    assert.match(message, /rework|unique/i);
+    assert.ok(message.length < 3000);
+  }
 });
 
 test('edit_file Edits honors AllowMultiple per Target and validates its shape', async () => {
@@ -457,6 +655,11 @@ test('edit_file ignores empty placeholders for mutually exclusive modes and pres
 
   // 2. Edits + single empty string (Target: "", Replacement: "", and lowercase alias target: "")
   assert.equal((await call('edit_file', { Path, Edits: [{ Target: 'ALPHA', Replacement: 'a1' }], Target: '' })).value.replacements, 1);
+  const nullable = { Path, Edits: [{ Target: 'a1', Replacement: 'a2' }], Target: null, Replacement: null };
+  assert.equal(definitions.get('edit_file').presentCall(nullable)?.diffs[0].newText, 'a2');
+  assert.equal((await call('edit_file', nullable)).value.replacements, 1);
+  await assert.rejects(call('edit_file', { Path, Target: 'a2', Replacement: null }), /missing Replacement/);
+  assert.equal((await call('edit_file', { Path, Target: 'a2', Replacement: 'a1' })).value.replacements, 1);
   assert.equal((await call('edit_file', { Path, Edits: [{ Target: 'BETA', Replacement: 'b1' }], Replacement: '' })).value.replacements, 1);
   assert.equal((await call('edit_file', { Path, Edits: [{ Target: 'gamma', Replacement: 'g1' }], target: '' })).value.replacements, 1);
   assert.equal(await readFile(full, 'utf8'), 'a1\nb1\ng1\n');
@@ -908,6 +1111,7 @@ test('client registers all Antigravity tool rows with localized action titles', 
     '运行命令',
     '更新步骤',
     '检索会话原文',
+    '读取会话原文',
     '交接给执行模型',
     '退回规划模型',
     '蜂群管理',
@@ -1005,6 +1209,7 @@ test('client tool rows accept canonical PascalCase arguments and legacy lowercas
         textPrefix: (key) => args[key] ?? '',
         value: (key) => args[key],
       },
+      call: { argsRaw: JSON.stringify(args) },
       content: [{ type: 'text', text }],
       isError,
     },
@@ -1028,6 +1233,8 @@ test('client tool rows accept canonical PascalCase arguments and legacy lowercas
     { command: 'echo hi', summary: summaryText },
     { Command: 'echo hi', Summary: summaryText },
     { CommandLine: 'echo hi', toolSummary: summaryText },
+    { command_line: 'echo hi', tool_summary: summaryText },
+    { COMMAND: 'echo hi', Description: summaryText },
   ]) {
     const commandRow = renderRow('run_command', args);
     assert.equal(lineOf(commandRow).props['data-target'], undefined);
@@ -1035,11 +1242,20 @@ test('client tool rows accept canonical PascalCase arguments and legacy lowercas
     assert.equal(summaryNodes.length, 1);
     assert.ok(textOf(summaryNodes[0]).startsWith('A command summary'));
   }
-  for (const args of [{ query: 'needle' }, { Query: 'needle' }]) {
+  for (const args of [{ query: 'needle' }, { Query: 'needle' }, { qUeRy: 'needle' }]) {
     const transcriptRow = renderRow('search_transcript', args);
     const summaryNodes = findAll(transcriptRow, (node) => node.props?.className === 'antigravity-tool-summary' && node.type === 'span');
     assert.equal(textOf(summaryNodes[0]), 'needle');
   }
+  for (const args of [{ Seq: 0 }, { event_seq: '0' }, { Sequence: 0 }]) {
+    assert.match(textOf(renderRow('read_transcript', args)), /读取会话原文.*Seq 0/);
+  }
+  const { message } = await refusedBatch('ABC', [change('AB', 'XB'), change('BC', 'BY')]);
+  const failure = renderRow('edit_file', { Path: 'file.txt' }, { isError: true, text: message });
+  const folded = findAll(failure, (node) => node.props?.className === 'antigravity-tool-summary')[0];
+  assert.equal(textOf(folded), 'Edits 1 & 2 overlap at L1:C2; no edits were applied.');
+  assert.match(textOf(renderRow('read_transcript', { Event_Seq: '42', bYTe_OffSet: '999' })), /Seq 42.*999/);
+  assert.match(textOf(renderRow('run_command', { CoMmAnD_LiNe: 'echo mixed' })), /echo mixed/);
   const readWithLine = renderRow('read_file', { Path: longPath, StartLine: 7 });
   openedLine = undefined;
   findAll(readWithLine, (node) => String(node.props?.className).includes('antigravity-tool-path'))[0].props.onClick({ stopPropagation() {} });
@@ -1050,6 +1266,9 @@ test('client tool rows accept canonical PascalCase arguments and legacy lowercas
   findAll(readWithAliasLine, (node) => String(node.props?.className).includes('antigravity-tool-path'))[0].props.onClick({ stopPropagation() {} });
   assert.equal(openedLine.target, longPath);
   assert.equal(openedLine.options.line, 9);
+  const snake = renderRow('read_file', { Path: longPath, start_line: '10' });
+  findAll(snake, (node) => String(node.props?.className).includes('antigravity-tool-path'))[0].props.onClick({ stopPropagation() {} });
+  assert.equal(openedLine.options.line, 10);
 });
 
 test('20 MiB three-line lookup reads only one bounded page and benchmarks the actual providers', async (t) => {
@@ -1084,6 +1303,43 @@ test('20 MiB three-line lookup reads only one bounded page and benchmarks the ac
   t.diagnostic(`Warm-cache 20 MiB, 3 lines, 12 paired runs: old whole-file algorithm p50=${median(elapsed.old)}ms vs bounded tool p50=${median(elapsed.current)}ms; bytes 20971520 vs 46081`);
 });
 
+/** Create an isolated current-session view with the same half-open ranges as DSH. */
+function transcriptExec(events, overrides = {}) {
+  const latest = events.findLast((event) => ['step/start', 'step/end'].includes(event.type));
+  const session = {
+    seq: events.length,
+    boundary: latest && { kind: latest.type.slice(5), seq: latest.seq },
+    readEvents: async (from, to) => events.slice(from, to),
+    ...overrides,
+  };
+  return exec({ agent: { session } });
+}
+
+test('argument compatibility: optional transcript placeholders are omissions, not false or zero', async () => {
+  const Query = 'Target overlaps';
+  const ex = transcriptExec([0, 1].map((seq) => ({
+    seq, type: 'tool/result', data: { message: { content: [{ type: 'text', text: `${Query} ${seq}` }] } },
+  })));
+  const search = async (args) => (await call('search_transcript', deepFreeze(args), ex)).value;
+  const baseline = await search({ Query });
+  assert.equal(baseline.total_matches, 2);
+  const blanks = { IsRegex: '', SeqFrom: '', SeqTo: '', Limit: '' };
+  for (const input of [blanks, ...Object.keys(blanks).map((key) => ({ [key]: '' })),
+    ...['', '  ', null].map((blank) => ({ is_regex: blank, CaseSensitive: blank, Seq_from: blank, seqTo: blank, MAX_RESULTS: blank, EventTypes: blank })),
+    { EventTypes: [], IsRegex: '', is_regex: false, CaseSensitive: 'False', SeqFrom: '0' },
+    { Regex: 'FALSE', isRegex: false, maxResults: ' 20 ', limit: 20 },
+  ]) assert.deepEqual(await search({ query: Query, ...input }), baseline);
+  assert.deepEqual((await search({ QUERY: Query, SeqTo: '0' })).matches.map((m) => m.seq), [0]);
+  for (const Limit of [0, '0']) await assert.rejects(search({ Query, Limit }), /greater than or equal to 1/);
+  for (const invalid of [{ Limit: '10abc' }, { Limit: '1.5' }, { Limit: '1e2' }, { Limit: '9007199254740992' },
+    { Regex: 'yes' }, { EventTypes: ['unknown'] }, { qurey: '' }, { is__regex: false }, { Query: null }]) {
+    await assert.rejects(search({ Query, ...invalid }), { code: 'INVALID_ARGS' });
+  }
+  await assert.rejects(search({ Query: '' }), /must not be empty/);
+  await assert.rejects(search({ Query, IsRegex: 'true', regex: false }), /Conflicting/);
+  await assert.rejects(search({ Query, query: ` ${Query}` }), /Conflicting/);
+});
+
 test('search_transcript scans full untruncated tool/result bodies, compacted history, regex, filters, and excludes open step', async () => {
   const hugeTail = `${'x'.repeat(6000)}\nERROR_CODE_9876: deep-tail-marker\n${'y'.repeat(1000)}`;
   const rawEvents = [
@@ -1095,12 +1351,7 @@ test('search_transcript scans full untruncated tool/result bodies, compacted his
     { seq: 5, type: 'step/start', time: 1700000005000, data: { turn: 2, step: 1 } },
     { seq: 6, type: 'tool/call', time: 1700000006000, data: { name: 'search_transcript', arguments: '{"query":"deep-tail-marker"}' } },
   ];
-  const fakeSession = {
-    seq: rawEvents.length,
-    eventAt: (s) => rawEvents[s],
-    readEvents: async (fromSeq, toSeq) => rawEvents.filter((e) => e.seq >= fromSeq && e.seq < toSeq),
-  };
-  const ex = exec({ agent: { session: fakeSession } });
+  const ex = transcriptExec(rawEvents);
 
   // 1. Finds needle > 4KB deep inside compacted-over tool/result and excludes current open step (seq >= 5)
   const hit = await call('search_transcript', { query: 'deep-tail-marker' }, ex);
@@ -1110,7 +1361,7 @@ test('search_transcript scans full untruncated tool/result bodies, compacted his
   assert.equal(hit.value.matches[0].event_type, 'tool-result');
   assert.match(hit.value.matches[0].snippet, /ERROR_CODE_9876: deep-tail-marker/);
   assert.ok(hit.value.matches[0].snippet.length <= 325);
-  assert.match(hit.rendered[0].text, /session_event_read/);
+  assert.match(hit.rendered[0].text, /read_transcript/);
 
   // 2. Regex matching + case_sensitive + event_types + seq_from/seq_to
   const regexHit = await call('search_transcript', { query: 'ERROR_CODE_\\d{4}', is_regex: true, case_sensitive: true, event_types: ['tool-result'] }, ex);
@@ -1129,7 +1380,182 @@ test('search_transcript scans full untruncated tool/result bodies, compacted his
   await assert.rejects(call('search_transcript', { query: '[unclosed', is_regex: true }, ex), /Invalid regular expression/);
   await assert.rejects(call('search_transcript', { query: 'a'.repeat(257), is_regex: true }, ex), /exceeds maximum length/);
   await assert.rejects(call('search_transcript', { query: '' }, ex), /must not be empty/);
-  await assert.rejects(call('search_transcript', { query: 'x', seq_from: 3, seq_to: 1 }, ex), /seq_to/);
+  await assert.rejects(call('search_transcript', { query: 'x', seq_from: 3, seq_to: 1 }, ex), /SeqTo/);
+});
+
+/** Build only the model-facing blocks of a synthetic session, never a desktop log. */
+function transcriptEvents(rows) {
+  return rows.map(([type, data], seq) => ({ seq, type, data, time: 1700000000000 + seq }));
+}
+
+/** A single text block with no implicit trimming. */
+const blocks = (text) => [{ type: 'text', text }];
+
+test('current transcript: compacted originals, interleaved calls, exact arguments and bounded neighbors', async () => {
+  const args = '{ "Target": "a", "Replacement": "" }';
+  const events = transcriptEvents([
+    ['user/message', { source: { kind: 'user' }, content: blocks('  constraint: do not publish\r\n') }],
+    ['assistant/message', { message: { content: blocks('rejected: publish now\nconst ok = 1;') } }],
+    ['tool/call', { callId: 'a', name: 'edit_file', arguments: args }],
+    ['tool/call', { callId: 'b', name: 'read_file', arguments: 'other' }],
+    ['tool/result', { message: { toolCallId: 'b', content: blocks('  result B  ') } }],
+    ['tool/result', { message: { toolCallId: 'a', isError: true, content: blocks('  Target overlaps\n') }, error: { code: 'FAILED', reason: 'private' }, meta: { note: 'private' } }],
+    ['compaction/summary', { summary: blocks('first') }],
+    ['user/message', { source: { kind: 'compact-checkpoint' }, content: blocks('first') }],
+    ['compaction/summary', { summary: blocks('second') }],
+    ['user/message', { source: { kind: 'compact-checkpoint' }, content: blocks('second') }],
+    ['tool/result', { message: { toolCallId: 'orphan', content: blocks('Target overlaps again') } }],
+    ['step/start', {}], ['tool/call', { name: 'search_transcript', arguments: 'Target overlaps' }],
+  ]);
+  const ex = transcriptExec(deepFreeze(events));
+  const read = async (args) => (await call('read_transcript', deepFreeze(args), ex)).value;
+  const search = async (Query, filters) => (await call('search_transcript', { Query, ...filters }, ex)).value;
+  const hits = await search('Target overlaps');
+  assert.deepEqual(hits.matches.map((m) => m.seq), [10, 5]);
+  assert.equal(hits.matches[1].snippet, '  Target overlaps\n');
+  assert.equal(hits.matches[1].complete, true);
+  assert.equal(hits.matches[1].time, events[5].time);
+  assert.equal(hits.partial, false);
+  assert.deepEqual((await search('Target overlaps', { max_results: 1 })).matches, hits.matches.slice(0, 1));
+  const limited = await search('Target overlaps', { Limit: 1 });
+  assert.equal(limited.truncated, true);
+  assert.equal(limited.next_seq_to, 9);
+  assert.equal((await search('Target overlaps', { Limit: 1, SeqTo: limited.next_seq_to })).matches[0].seq, 5);
+  assert.equal((await search('private')).total_matches, 0);
+  for (const [query, seq] of [['constraint:', 0], ['const ok =', 1], ['rejected:', 1], [args, 2], ['result B', 4]]) {
+    assert.equal((await search(query)).matches[0].seq, seq);
+  }
+  const first = await read({ Seq: 0 });
+  assert.equal(first.content, '  constraint: do not publish\r\n');
+  assert.deepEqual(await read({ sequence: '0', seq: 0, Before: '', after: ' ', byte_offset: null }), first);
+  const failed = await read({ event_seq: '5', Before: '1', After: 1 });
+  assert.equal(failed.content, '  Target overlaps\n');
+  assert.equal(failed.failed, true);
+  assert.equal(failed.related.seq, 2);
+  assert.ok(failed.related.content.includes(args));
+  assert.deepEqual(failed.context.map((m) => m.seq), [4, 6]);
+  assert.equal(JSON.stringify(failed).includes('private'), false);
+  assert.equal((await read({ Seq: 2 })).related.seq, 5);
+  assert.match((await read({ Seq: 10, After: 2 })).note, /not found|unavailable/i);
+  assert.equal((await read({ Seq: 10, After: 2 })).context.length, 0);
+  for (const Seq of [11, 12, 1000]) await assert.rejects(read({ Seq }), /outside|not found/i);
+  for (const invalid of [{}, { Seq: '' }, { Seq: '1.5' }, { Seq: 1, SessionId: 'elsewhere' }]) {
+    await assert.rejects(read(invalid), { code: 'INVALID_ARGS' });
+  }
+  await assert.rejects(read({ Seq: 1, Sequence: 2 }), /Conflicting/);
+  await assert.rejects(read({ Seq: -1 }), /Seq/);
+  assert.equal(definitions.get('read_transcript').isConcurrencySafe({ Seq: 0, Before: -1 }), false);
+  await assert.rejects(read({ Seq: 0, Before: 100 }), /Before/);
+  await assert.rejects(search('x', { session_id: '' }), { code: 'INVALID_ARGS' });
+  await assert.rejects(search('x', { Limit: 51 }), /Limit/);
+  await assert.rejects(call('read_transcript', { Seq: 0 }), /active session/);
+  const other = transcriptExec(transcriptEvents([['user/message', { content: blocks('independent') }]]));
+  assert.equal((await call('search_transcript', { Query: 'Target overlaps' }, other)).value.total_matches, 0);
+});
+
+test('current transcript: sparse plugin payloads, source links and multiple matches within an event', async () => {
+  const events = transcriptEvents([
+    ['assistant/message', { message: { content: [...blocks('needle one'), ...blocks('continued'), { type: 'reasoning', text: 'needle two' }] } }],
+    ['plugin:notice', null],
+    ['tool/call', { callId: 'a', name: 'first', arguments: '{}' }],
+    ['tool/call', { callId: 'a', name: 'second', arguments: '{}' }],
+    ['tool/result', { message: { toolCallId: 'a', content: blocks('second result') } }],
+    ['tool/result', { message: { toolCallId: 'a', content: blocks('first result') } }],
+  ]);
+  events[4].sourceEventSeqs = [3];
+  events[5].sourceEventSeqs = [2];
+  const ex = transcriptExec(events);
+  assert.equal((await call('search_transcript', { Query: 'one\ncontinued' }, ex)).value.total_matches, 1);
+  const limited = await call('search_transcript', { Query: 'needle', Limit: 1 }, ex);
+  assert.equal(limited.value.total_matches, 2);
+  assert.equal(limited.value.next_seq_to, undefined);
+  assert.match(limited.rendered[0].text, /read_transcript.*"Seq":0/);
+  const read = await call('read_transcript', { Seq: 2, Before: 1 }, ex);
+  assert.equal(read.value.related.content, 'first result');
+  assert.equal(read.value.context[0].seq, 1);
+  await assert.rejects(call('read_transcript', { Seq: 1 }, ex), /no readable/);
+});
+
+test('current transcript: cancellation interrupts an active regex without blocking the Host', async () => {
+  const controller = new AbortController();
+  const ex = transcriptExec(transcriptEvents([['user/message', { content: blocks('a'.repeat(10000) + '!') }]]));
+  const timer = setTimeout(() => controller.abort(new Error('cancel regex')), 20);
+  try {
+    await assert.rejects(call('search_transcript', { Query: '^(a+)+$', IsRegex: true }, { ...ex, signal: controller.signal }), /cancel regex/);
+  } finally {
+    clearTimeout(timer);
+  }
+});
+
+test('current transcript: oversized event is identified and older events remain reachable', async () => {
+  const ex = transcriptExec(transcriptEvents([
+    ['user/message', { content: blocks('earlier') }],
+    ['tool/result', { message: { content: blocks('x'.repeat(8 * 1024 * 1024 + 1)) } }],
+  ]));
+  const partial = await call('search_transcript', { Query: 'earlier' }, ex);
+  assert.equal(partial.value.oversized_seq, 1);
+  assert.equal(partial.value.next_seq_to, 0);
+  assert.match(partial.rendered[0].text, /read_transcript.*SeqTo=0/s);
+  assert.equal((await call('read_transcript', { Seq: 1 }, ex)).value.truncated, true);
+});
+
+test('current transcript: UTF-8 pages and search jump reassemble preserved text without gaps', async () => {
+  const body = `🧪${'中文🙂'.repeat(9011)}\r\nERROR_CODE_1234${'\n二'.repeat(7300)}\n `;
+  const ex = transcriptExec(transcriptEvents([['tool/result', { message: { content: blocks(body) } }]]));
+  const read = (ByteOffset) => call('read_transcript', { Seq: 0, ByteOffset }, ex);
+  const hit = (await call('search_transcript', { query: 'error_code_1234' }, ex)).value.matches[0];
+  assert.equal(hit.complete, false);
+  assert.ok(hit.byte_offset > 0);
+  const jump = await read(hit.byte_offset);
+  assert.match(jump.value.content, /ERROR_CODE_1234/);
+  assert.ok(jump.rendered[0].text.includes(`ByteOffset=${hit.byte_offset}`));
+  let content = '';
+  for (let offset = 0; ; ) {
+    const { value, rendered } = await read(offset);
+    content += value.content;
+    assert.ok(Buffer.byteLength(rendered[0].text) < 24 * 1024);
+    if (!value.truncated) break;
+    assert.match(rendered[0].text, /ByteOffset/);
+    assert.equal(value.next_byte_offset, Buffer.byteLength(content));
+    assert.ok(value.next_byte_offset > offset);
+    offset = value.next_byte_offset;
+  }
+  assert.equal(content, body);
+  for (const offset of [1, -1, Buffer.byteLength(body) + 1]) await assert.rejects(read(offset), /ByteOffset/);
+});
+
+test('current transcript: page budgets distinguish partial scans, empty matches, missing data and cancellation', async () => {
+  const events = transcriptEvents(Array.from({ length: 4200 }, (_, i) => ['user/message', { content: blocks(i ? 'same' : 'oldest') }]));
+  const ex = transcriptExec(events, { readEvents: async (from, to) => {
+    assert.ok(to - from <= 128);
+    return events.slice(from, to);
+  } });
+  const partial = await call('search_transcript', { Query: 'oldest' }, ex);
+  assert.equal(partial.value.partial, true);
+  assert.equal(partial.value.matches.length, 0);
+  assert.match(partial.rendered[0].text, /partial.*SeqTo/is);
+  const older = await call('search_transcript', { Query: 'oldest', SeqTo: partial.value.next_seq_to }, ex);
+  assert.equal(older.value.matches[0].seq, 0);
+  assert.equal(older.value.total_scanned + partial.value.total_scanned, events.length);
+  const limited = await call('search_transcript', { Query: 'same', Limit: 1 }, ex);
+  assert.equal(limited.value.partial, true);
+  assert.equal(limited.value.next_seq_to, 4198);
+  assert.equal(limited.rendered[0].text.match(/SeqTo=\d+/gu).length, 1);
+  const empty = await call('search_transcript', { Query: 'absent', SeqTo: 0 }, ex);
+  assert.equal(empty.value.partial, false);
+  assert.match(empty.rendered[0].text, /no .*matches/i);
+  const unavailable = transcriptExec(events, { readEvents: async () => [] });
+  for (const [name, args] of [['search_transcript', { Query: 'x' }], ['read_transcript', { Seq: 0 }]]) {
+    await assert.rejects(call(name, args, unavailable), /unavailable|unreadable/i);
+    const controller = new AbortController();
+    const aborting = transcriptExec(events, { readEvents: async (from, to) => {
+      controller.abort(new Error('stop reading'));
+      return events.slice(from, to);
+    } });
+    await assert.rejects(call(name, args, { ...aborting, signal: controller.signal }), /stop reading/);
+  }
+  const closed = transcriptExec(transcriptEvents([['step/start', {}], ['user/message', { content: blocks('closed') }], ['step/end', {}]]));
+  assert.equal((await call('search_transcript', { Query: 'closed' }, closed)).value.matches.length, 1);
 });
 
 test('prompt-text.js injects {{model}} truthfully, forbids file:// links, unifies reading rules, and adds transcript recall guidance', async () => {
@@ -1160,256 +1586,72 @@ test('prompt-text.js injects {{model}} truthfully, forbids file:// links, unifie
   assert.match(personaSec.text, /\[notes\.md\]\(C:\/path\/to\/notes\.md#L10-L20\)/);
   assert.match(personaSec.text, /<conversation_transcript>/);
   assert.match(personaSec.text, /search_transcript/);
-  assert.match(personaSec.text, /session_event_read/);
+  assert.match(personaSec.text, /read_transcript/);
+  assert.doesNotMatch(personaSec.text, /session_(?:search|event_|trace)/);
   assert.match(personaSec.text, /<code_quality>/);
   assert.match(personaSec.text, /<final_answer_accuracy>/);
   assert.match(personaSec.text, /Maintain documentation integrity/);
   assert.equal(sectionsMod.NOT_PORTED_CONVERSATION_TRANSCRIPT, false);
 });
 
-test('session-query normalizes blank optional placeholders without mutating inputs or weakening validation', async () => {
-  const { normalizeSessionQueryArguments } = await loadRuntime('session-query.js');
-
-  // 1. session_event_read: blank/whitespace/null session_id & null before/after stripped; 0 preserved
-  const rawRead = Object.freeze({ after: 0, before: 0, seq: 1284, session_id: '' });
-  assert.deepEqual(normalizeSessionQueryArguments('session_event_read', rawRead), { after: 0, before: 0, seq: 1284 });
-  assert.deepEqual(normalizeSessionQueryArguments('session_event_read', { seq: 5, session_id: '   ', before: null, after: null }), { seq: 5 });
-  const explicitRead = { seq: 5, session_id: 'session-abc', before: 2, after: 1 };
-  assert.strictEqual(normalizeSessionQueryArguments('session_event_read', explicitRead), explicitRead);
-  assert.deepEqual(normalizeSessionQueryArguments('session_event_read', { seq: 5, session_id: 123 }), { seq: 5, session_id: 123 });
-
-  // 2. session_trace & session_event_trace
-  assert.deepEqual(normalizeSessionQueryArguments('session_trace', { session_id: '' }), {});
-  assert.deepEqual(normalizeSessionQueryArguments('session_event_trace', { seq: 12, session_id: '  ' }), { seq: 12 });
-
-  // 3. session_event_search: blank session_id/time_* & empty fields stripped; seq_from: 0 & required query preserved
-  assert.deepEqual(
-    normalizeSessionQueryArguments('session_event_search', {
-      query: 'needle',
-      session_id: '',
-      fields: [],
-      time_from: '',
-      time_to: '  ',
-      seq_from: 0,
-      seq_to: null,
-    }),
-    { query: 'needle', seq_from: 0 },
-  );
-  // Required empty query & unknown fields stay untouched for upstream validation
-  assert.deepEqual(
-    normalizeSessionQueryArguments('session_event_search', { query: '', extra: true }),
-    { query: '', extra: true },
-  );
-
-  // 4. session_search: empty arrays, blank ID items, blank timestamps, null scalars stripped; false/0/invalid types preserved
-  assert.deepEqual(
-    normalizeSessionQueryArguments('session_search', {
-      query: 'needle',
-      session_ids: [],
-      parent_session_ids: ['  ', ''],
-      fields: [],
-      created_at_from: '',
-      created_at_to: null,
-      event_time_from: '',
-      event_time_to: '',
-      include_root_sessions: false,
-      event_seq_from: 0,
-      event_seq_to: null,
-    }),
-    { query: 'needle', include_root_sessions: false, event_seq_from: 0 },
-  );
-  assert.deepEqual(
-    normalizeSessionQueryArguments('session_search', { query: 'x', session_ids: ['session-1', '', '  '] }),
-    { query: 'x', session_ids: ['session-1'] },
-  );
-  assert.deepEqual(
-    normalizeSessionQueryArguments('session_search', { query: 'x', session_ids: [42] }),
-    { query: 'x', session_ids: [42] },
-  );
-});
-
-test('session-query wrapper delegates to @deepseek-ai/dsh-tool-session-query and fixes session_id="" against real SessionQueryEngine + JsonlSessionPersistence', async () => {
-  const sessionQueryWrapper = await loadRuntime('session-query.js');
-  const upstreamSessionQueryTool = host('@deepseek-ai/dsh-tool-session-query');
-  const { SessionQueryEngine } = host('@deepseek-ai/dsh-session-query');
+test('current transcript: real JSONL session with no query or index services and no dependency on experimental tools', async () => {
   const { SessionStore } = host('@deepseek-ai/dsh-session-store');
   const { SessionProjectionRegistry } = host('@deepseek-ai/dsh-session-projection');
   const jsonlMod = host('@deepseek-ai/dsh-session-persistence-jsonl');
   const sessionDataPersistedMod = host('@deepseek-ai/dsh-session-data-persisted');
   const { SessionId } = host('@deepseek-ai/dsh-session');
 
-  const sessionDir = join(root, 'session-query-compat');
+  const sessionDir = join(root, 'transcript-local');
   await mkdir(sessionDir, { recursive: true });
 
   const localCtx = new Context();
-  const wrappedTools = new Map();
-  const rawTools = new Map();
-  const promptSections = [];
-  const baseUrl = pathToFileURL(join(process.env.DSH_INSTALL_DIR, 'package.json')).href;
-
-  localCtx.provide('systemPrompt', {
-    getSectionOrder: () => 50,
-    section: (spec) => {
-      promptSections.push(spec);
-      return () => {};
-    },
-  });
-  localCtx.provide('agents', {
-    turnBoundaryOf: () => ({ lastStepStartSeq: 2 }),
-  });
-
-  // Mount real SessionStore + JsonlSessionPersistence + SessionDataPersisted + SessionProjectionRegistry + SessionQueryEngine
   await localCtx.plugin(SessionStore);
   await localCtx.plugin(jsonlMod.default ?? jsonlMod, { root: sessionDir });
   await localCtx.plugin(sessionDataPersistedMod.default ?? sessionDataPersistedMod);
   await localCtx.plugin(SessionProjectionRegistry);
-  await localCtx.plugin(SessionQueryEngine);
-
+  const registry = new Map();
+  const used = new Set();
+  await apply({
+    loader: { import: async (name) => { used.add(name); return host(name); } },
+    tools: { register(tool) { assert.ok(!registry.has(tool.name)); registry.set(tool.name, tool); } },
+    on() {}, agents: ctx.agents,
+  });
+  assert.deepEqual(used, new Set(['@deepseek-ai/dsh-tools', '@deepseek-ai/dsh-llm']));
+  assert.ok([...registry.keys()].every((key) => !key.startsWith('session_')));
   let detach;
   let data;
   try {
-    // Seed a real live + persisted session
-    const sessionId = SessionId('session-compat-test-1');
-    data = await localCtx.sessionData.create(sessionId, { cwd: root });
+    data = await localCtx.sessionData.create(SessionId('transcript-local'), { cwd: root });
     const session = localCtx.sessions.prepare(data, { mode: 'create' });
     detach = localCtx.sessions.enter(session);
     localCtx.sessions.announce(session);
-    session.append(
-      'user/message',
-      { id: 'msg-0', content: [{ type: 'text', text: 'Check empty session_id fallback' }] },
-      { surfaceOp: 'append' },
-    );
-    session.append(
-      'assistant/message',
-      {
-        turn: 1,
-        step: 1,
-        message: {
-          id: 'msg-1',
-          role: 'assistant',
-          source: { kind: 'model', provider: 'test', model: 'test' },
-          content: [{ type: 'text', text: 'Verbatim event payload at seq 1' }],
-        },
-      },
-      { surfaceOp: 'append' },
-    );
-    await localCtx.sessions.flush(session);
-
-    const searchCalls = [];
-    localCtx.provide('sessionSearch', {
-      capabilities: () => ({ enabled: true, maxLimit: 50, indexedFields: ['title', 'user', 'assistant'] }),
-      search: async (req) => {
-        searchCalls.push({ kind: 'session', req });
-        return { items: [], hasMore: false, complete: true };
-      },
-      searchSession: async (req) => {
-        searchCalls.push({ kind: 'event', req });
-        return { sessionId: req.sessionId, cwd: root, items: [], hasMore: false, complete: true };
-      },
-    });
-
-    const fakeExec = { agent: { session }, signal: new AbortController().signal };
-
-    // Baseline: prove raw upstream @deepseek-ai/dsh-tool-session-query fails with the exact reported error on session_id: ""
-    const rawCtx = new Proxy(localCtx, {
-      get(target, prop) {
-        if (prop === 'tools') {
-          return {
-            register: (tool) => {
-              rawTools.set(tool.name, tool);
-              return () => rawTools.delete(tool.name);
-            },
-          };
-        }
-        return Reflect.get(target, prop, target);
-      },
-    });
-    upstreamSessionQueryTool.apply(rawCtx, {});
-    await assert.rejects(
-      rawTools.get('session_event_read').execute({ after: 0, before: 0, seq: 1, session_id: '' }, fakeExec),
-      /session history storage is unavailable/i,
-    );
-
-    // Mount our compatibility wrapper over the real Cordis context
-    localCtx.provide('tools', {
-      register: (tool) => {
-        wrappedTools.set(tool.name, tool);
-        return () => wrappedTools.delete(tool.name);
-      },
-    });
-    const pluginCtx = new Proxy(localCtx, {
-      get(target, prop) {
-        if (prop === 'baseUrl') return baseUrl;
-        return Reflect.get(target, prop, target);
-      },
-    });
-    await sessionQueryWrapper.apply(pluginCtx, {});
-
-    assert.equal(promptSections.some((s) => s.name === 'tool:session-query'), true);
-    for (const toolName of ['session_search', 'session_event_search', 'session_trace', 'session_event_trace', 'session_event_read']) {
-      assert.ok(wrappedTools.has(toolName), `Expected ${toolName} to be registered`);
+    const original = '  Do not publish\n';
+    const event = session.append('user/message', {
+      id: 'request-0', role: 'user', source: { kind: 'user' }, content: blocks(original),
+    }, { surfaceOp: 'append' });
+    let shadowed = event.seq;
+    for (const compactionId of ['first', 'second']) {
+      const summary = blocks(`Short checkpoint: ${compactionId}`);
+      const checkpoint = session.append('compaction/summary', {
+        compactionId, summary, shadowedRange: { start: shadowed, end: shadowed },
+        shadowedSeqs: [shadowed], shadowedTokenCount: 10, provider: 'test', model: 'test',
+      });
+      shadowed = session.append('user/message', {
+        role: 'user', source: { kind: 'compact-checkpoint', form: 'message' }, content: summary,
+      }, {
+        surfaceOp: { op: 'replace', startSeq: shadowed, endSeq: shadowed },
+        sourceEventSeqs: [checkpoint.seq, shadowed],
+      }).seq;
     }
-
-    // 1. Reproduces the exact GPT-6.3-Astra failing call: {"after":0,"before":0,"seq":1,"session_id":""} -> now succeeds!
-    const readTool = wrappedTools.get('session_event_read');
-    const readOut = await readTool.execute({ after: 0, before: 0, seq: 1, session_id: '' }, fakeExec);
-    assert.match(readOut, /Target event seq 1/);
-    assert.match(readOut, /Verbatim event payload at seq 1/);
-
-    // 2. presentCall also strips blank session_id instead of rendering rawInput.session_id = ""
-    const readCard = readTool.presentCall({ after: 0, before: 0, seq: 1, session_id: '' });
-    assert.deepEqual(readCard.rawInput, { seq: 1 });
-
-    // 3. session_trace and session_event_trace succeed with blank session_id
-    const traceTool = wrappedTools.get('session_trace');
-    const traceOut = await traceTool.execute({ session_id: '' }, fakeExec);
-    assert.match(traceOut, /Session session-compat-test-1/);
-    assert.equal(traceTool.presentCall({ session_id: '' }).title, 'Trace current session');
-
-    const eventTraceTool = wrappedTools.get('session_event_trace');
-    const eventTraceOut = await eventTraceTool.execute({ seq: 1, session_id: '   ' }, fakeExec);
-    assert.match(eventTraceOut, /Target: seq 1/);
-
-    // 4. session_event_search and session_search succeed when GPT fills blank optional placeholders
-    const eventSearchTool = wrappedTools.get('session_event_search');
-    const eventSearchOut = await eventSearchTool.execute(
-      { query: 'Verbatim', session_id: '', fields: [], time_from: '', time_to: '' },
-      fakeExec,
-    );
-    assert.match(eventSearchOut, /Session session-compat-test-1/);
-    assert.equal(searchCalls.at(-1).kind, 'event');
-    assert.equal(searchCalls.at(-1).req.sessionId, sessionId);
-    assert.equal(searchCalls.at(-1).req.fields, undefined);
-
-    const sessionSearchTool = wrappedTools.get('session_search');
-    const sessionSearchOut = await sessionSearchTool.execute(
-      {
-        query: 'Verbatim',
-        session_ids: [],
-        parent_session_ids: [''],
-        fields: [],
-        created_at_from: '',
-        created_at_to: '',
-        event_time_from: '',
-        event_time_to: '',
-        include_root_sessions: false,
-      },
-      fakeExec,
-    );
-    assert.match(sessionSearchOut, /No prior session matches found/);
-    assert.equal(searchCalls.at(-1).kind, 'session');
-    assert.equal(searchCalls.at(-1).req.includeSessionIds, undefined);
-    assert.equal(searchCalls.at(-1).req.parentSessions, undefined);
-    assert.equal(searchCalls.at(-1).req.fields, undefined);
-
-    // 5. Explicit unauthorized external session_id is STILL rejected (authorization untouched)
-    await assert.rejects(
-      readTool.execute({ seq: 0, session_id: 'session-other-workspace' }, fakeExec),
-      /outside the caller workspace/i,
-    );
+    await localCtx.sessions.flush(session);
+    const ex = exec({ agent: { session } });
+    const found = await registry.get('search_transcript').execute({ Query: 'Do not publish' }, ex);
+    assert.equal(found.matches[0].seq, event.seq);
+    const result = await registry.get('read_transcript').execute({ Seq: event.seq }, ex);
+    assert.equal(result.content, original);
   } finally {
-    try { detach?.(); } catch {}
-    try { await data?.close?.(); } catch {}
+    detach?.();
+    await data?.close?.();
     await localCtx.fiber.dispose();
   }
 });

@@ -3,7 +3,7 @@
  *
  * All portable behavioral sections (including DSH-native direct file link rules
  * without `file://` and `<conversation_transcript>` recall guidance backed by
- * `@deepseek-ai/dsh-tool-session-query` + `search_transcript`) are assembled in
+ * `search_transcript` + `read_transcript`) are assembled in
  * `prompt-text.js`.
  *
  * Why `<artifacts>`' brain-directory rules are not re-hosted: those rules are

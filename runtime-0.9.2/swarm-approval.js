@@ -22,11 +22,7 @@ export const READ_ONLY_TOOLS = new Set([
   'swarm_post',
   'update_steps',
   'search_transcript',
-  'session_search',
-  'session_event_search',
-  'session_trace',
-  'session_event_trace',
-  'session_event_read',
+  'read_transcript',
 ]);
 
 /**

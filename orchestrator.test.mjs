@@ -675,6 +675,41 @@ test('5 & 6. read-only hard guard in planning/reviewing and handoff to executor'
   }
 });
 
+test('Orchestrator argument compatibility preserves canonical names, phase gates and strict fast_track', async () => {
+  const h = await createOrchestratorHarness();
+  try {
+    const { session, agent } = await h.registerAgent('handoff-params');
+    await h.runCommand(agent, '/orchestrator on workbuddy/gemini-4-carbon@high workbuddy/deepseek-v4.1-flash@low');
+    const handoff = 'orchestrator_handoff_to_executor';
+    const replan = 'orchestrator_request_replan';
+    const tool = h.app.tools.get(handoff, agent);
+    assert.deepEqual(Object.keys(tool.parameters.properties), ['plan', 'replan_triggers', 'fast_track']);
+    const input = Object.freeze({ Plan: 'Fix', replanTriggers: ['Test fails'], FastTrack: false });
+    assert.deepEqual(tool.presentCall(input)?.rawInput, { plan: 'Fix', replan_triggers: ['Test fails'], fast_track: false });
+    for (const invalid of [{ fast_track: true }, { FastTrack: 'true' }, { plan: 'Other' }, { replanTriggers: [1] }, { unknown: 1 }]) {
+      const args = { ...input, ...invalid };
+      await assert.rejects(h.callOrchestratorTool(handoff, args, agent), /Conflicting|invalid arguments/i);
+      assert.equal(tool.presentCall(args), undefined);
+      assert.equal(h.readState(session).phase, 'planning');
+    }
+    const reason = { Reason: 'Conflict', SUMMARY: 'No changes' };
+    await assert.rejects(h.callOrchestratorTool(replan, reason, agent), /executing phase/);
+    await h.callOrchestratorTool(handoff, input, agent);
+    assert.equal(h.readState(session).phase, 'executing');
+    await assert.rejects(h.callOrchestratorTool(handoff, input, agent), /planning or reviewing/);
+    await assert.rejects(h.callOrchestratorTool(replan, { ...reason, reason: 'B' }, agent), /Conflicting/);
+    await assert.rejects(h.callOrchestratorTool(replan, { ...reason, SUMMARY: ' ' }, agent), /non-empty/);
+    assert.equal(h.readState(session).phase, 'executing');
+    await h.callOrchestratorTool(replan, reason, agent);
+    assert.deepEqual(agent.model.current(), PLANNER_ROUTE);
+    const blank = { plan: 'Retry', replan_triggers: null, fastTrack: '' };
+    assert.deepEqual(tool.presentCall(blank)?.rawInput, { plan: 'Retry' });
+    assert.equal((await h.callOrchestratorTool(handoff, blank, agent)).phase, 'executing');
+  } finally {
+    await h.cleanup();
+  }
+});
+
 test('7. executor explicit hand-back via orchestrator_request_replan', async () => {
   const h = await createOrchestratorHarness();
   try {
@@ -914,6 +949,10 @@ test('13. compaction recall footer is idempotent and dual-constraint threshold s
 
   const once = appendRecallFooter(extracted);
   assert.ok(once[0].text.endsWith(TRANSCRIPT_RECALL_FOOTER));
+  assert.match(TRANSCRIPT_RECALL_FOOTER, /search_transcript.*read_transcript/);
+  assert.doesNotMatch(TRANSCRIPT_RECALL_FOOTER, /session_event|session_search/);
+  const legacy = 'Conversation recall: Earlier turns and tool outputs shadowed by this compaction remain stored in the session log.\r\nUse `session_event_search` / `session_search` for general or cross-session lookup.';
+  assert.deepEqual(appendRecallFooter([{ type: 'text', text: `${legacy}\n${once[0].text}\n${legacy}` }]), once);
   const twice = appendRecallFooter(once);
   assert.equal(twice[0].text, once[0].text, 'Repeated compaction must not stack duplicate recall footers');
 
@@ -926,7 +965,7 @@ test('13. compaction recall footer is idempotent and dual-constraint threshold s
   assert.equal(resolveSoftCompactThreshold(1000000, null, null), null);
 });
 
-test('14. client.js registers all 10 tool rows, OrchestratorDock power-off button, tiered feedback, and Settings panel', async () => {
+test('14. client.js registers all 11 tool rows, OrchestratorDock power-off button, tiered feedback, and Settings panel', async () => {
   const collectText = (node) => {
     if (node == null || typeof node === 'boolean') return '';
     if (typeof node === 'string' || typeof node === 'number') return String(node);
@@ -1040,6 +1079,7 @@ test('14. client.js registers all 10 tool rows, OrchestratorDock power-off butto
       'orchestrator_handoff_to_executor',
       'orchestrator_request_replan',
       'read_file',
+      'read_transcript',
       'run_command',
       'search_transcript',
       'swarm',
@@ -1052,6 +1092,8 @@ test('14. client.js registers all 10 tool rows, OrchestratorDock power-off butto
       ['search_transcript', 'query', 'ERROR_CODE_42', 'ERROR_CODE_42'],
       ['orchestrator_handoff_to_executor', 'plan', 'Edit a.js\nRun tests', 'Edit a.js'],
       ['orchestrator_request_replan', 'reason', 'Missing SPEC\nExtra', 'Missing SPEC'],
+      ['orchestrator_handoff_to_executor', 'Plan', 'Second plan', 'Second plan'],
+      ['orchestrator_request_replan', 'REASON', 'New blocker', 'New blocker'],
     ]) {
       const slotEntry = toolSlots.find((s) => s.meta.key === toolName);
       const vnode = slotEntry.component({
@@ -1499,7 +1541,7 @@ test('17. read-only guard blocks shell/side-effect/subagent mutations and fast_t
       'node -e "require(\'fs\').writeFileSync(\'x.txt\', \'1\')"',
       'powershell -Command "Remove-Item a.txt"',
     ]) {
-      for (const args of [{ command: unsafeCmd }, { Command: unsafeCmd }, { CommandLine: unsafeCmd }]) {
+      for (const args of [{ command: unsafeCmd }, { Command: unsafeCmd }, { CommandLine: unsafeCmd }, { COMMAND_LINE: unsafeCmd, wait_ms: '' }]) {
         const res = await h.dispatchPreExecute({ name: 'run_command', arguments: args, agent });
         assert.equal(res.kind, 'deny', `Expected mutating command to be denied: ${unsafeCmd}`);
       }

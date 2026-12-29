@@ -72,9 +72,6 @@ test('1. core host module exports relied upon by dsh-antigravity-preset', () => 
   assert.equal(typeof sessionStore.SessionStore, 'function');
   assert.equal(typeof sessionStore.appendPluginRecord, 'function');
 
-  const sessionQueryTool = host('@deepseek-ai/dsh-tool-session-query');
-  assert.ok(sessionQueryTool && typeof (sessionQueryTool.apply ?? sessionQueryTool.default) === 'function');
-
   const sessionDataPersisted = host('@deepseek-ai/dsh-session-data-persisted');
   assert.ok(sessionDataPersisted && typeof (sessionDataPersisted.default ?? sessionDataPersisted) === 'function');
 
@@ -175,15 +172,12 @@ test('3. cordis.patch.yml enabled host packages resolve and package.json engines
     false,
     'Removed DSH 0.3 workflow-ptc / tool-workflow entries must not exist in cordis.patch.yml',
   );
-  for (const requiredId of ['tool-subagent-control', 'tool-subagent', 'tool-subagent-fork', 'tool-session-query']) {
+  for (const requiredId of ['tool-subagent-control', 'tool-subagent', 'tool-subagent-fork', 'antigravity-tools']) {
     assert.ok(activeRows.some((r) => r.id === requiredId), `Enabled cordis.patch.yml row "${requiredId}" must exist`);
   }
-  const sessionQueryRow = activeRows.find((r) => r.id === 'tool-session-query');
-  assert.equal(
-    sessionQueryRow?.name,
-    'dsh-antigravity-preset/session-query',
-    'tool-session-query must mount the blank-placeholder compatibility wrapper',
-  );
+  assert.equal(activeRows.some((r) => r.id === 'tool-session-query' || [
+    '@deepseek-ai/dsh-tool-session-query', 'dsh-antigravity-preset/session-query',
+  ].includes(r.name)), false, 'The preset must not mount experimental query tools');
   assert.equal(
     presetRow.config?.plugins?.some((r) => r.id === 'tool-focus' || r.name === 'dsh-antigravity-preset/focus'),
     false,
@@ -255,8 +249,14 @@ test('5. Host modules ship exclusively under the current release, with stable pa
   const client = join(packageDir, 'client.js');
   assert.equal(pkg.exports['./client'], './client.js');
   assert.ok(shipped.has(client));
+  for (const readme of ['README.md', 'README.en.md']) assert.ok(shipped.has(join(packageDir, readme)));
   const hostFiles = globSync('**/*.js', { cwd: join(packageDir, runtime) });
-  assert.ok(hostFiles.includes('tool-params.js'), 'private tool normalizer must ship with its callers');
+  for (const file of ['tool-params.js', 'transcript.js', 'transcript-regex.js', 'edit-plan.js']) {
+    assert.ok(hostFiles.includes(file), `Missing private module: ${file}`);
+    assert.ok(!Object.values(pkg.exports).includes(`./${runtime}/${file}`));
+  }
+  assert.ok(!hostFiles.includes('session-query.js'));
+  assert.ok(!Object.hasOwn(pkg.exports, './session-query'));
   assert.ok(!hostFiles.includes('focus.js'));
   for (const file of hostFiles) assert.ok(shipped.has(join(packageDir, runtime, file)), file);
   for (const file of shipped) {

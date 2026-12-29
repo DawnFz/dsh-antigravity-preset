@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
-import { cpSync, globSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { cpSync, globSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -13,7 +13,12 @@ const releases = {
   '0.8.9': 'f6e46ffd0f5be563e888638cdd11a807c4d8f951',
   '0.8.10': 'f33d85d7d1d3d61cb31586aaa60d84989b75c57c',
   '0.9.0': 'cd311518651bb8a67a4f4090aa030e95cb001c47',
+  '0.9.1': '185ce37d7d357c11ef6a94f4d587b93c3305cd81',
 };
+const latest = Object.keys(releases).at(-1);
+// Before release preparation, exercise the next module namespace in the temporary
+// fixture only. Once the manifest advances we test its actual version unchanged.
+const target = manifest.version === latest ? nextVersion(latest) : manifest.version;
 const root = mkdtempSync(join(tmpdir(), 'ag-upgrade-'));
 const packages = join(root, 'packages');
 
@@ -40,14 +45,37 @@ function stageRelease(version, commit) {
   assert.equal(JSON.parse(readFileSync(join(dest, 'package.json'), 'utf8')).version, version);
 }
 
-before(() => {
-  for (const [version, commit] of Object.entries(releases)) stageRelease(version, commit);
-  assert.ok(!Object.hasOwn(releases, manifest.version), 'candidate must have its own version');
-  const dest = join(packages, manifest.version);
+/** Follow the release's patch 0–10 and minor 0–9 rollover rules. */
+function nextVersion(version) {
+  const [major, minor, patch] = version.split('.').map(Number);
+  if (patch < 10) return `${major}.${minor}.${patch + 1}`;
+  return minor < 9 ? `${major}.${minor + 1}.0` : `${major + 1}.0.0`;
+}
+
+/** Relocate the unversioned worktree copy without touching old snapshots or the source. */
+function stageCandidate() {
+  assert.ok(!Object.hasOwn(releases, target), 'candidate must have its own version');
+  assert.ok(target.localeCompare(latest, 'en', { numeric: true }) > 0, 'candidate must be newer than the latest release');
+  const dest = join(packages, target);
   mkdirSync(dest);
   for (const file of globSync(['package.json', ...manifest.files], { cwd: packageDir })) {
     cpSync(join(packageDir, file), join(dest, file), { recursive: true });
   }
+  if (manifest.version === target) return;
+  const current = `runtime-${manifest.version}`;
+  const next = `runtime-${target}`;
+  renameSync(join(dest, current), join(dest, next));
+  const move = (path) => path.replace(`${current}/`, `${next}/`);
+  const pkg = {
+    ...manifest, version: target, files: manifest.files.map(move),
+    exports: Object.fromEntries(Object.entries(manifest.exports).map(([key, path]) => [key, move(path)])),
+  };
+  writeFileSync(join(dest, 'package.json'), JSON.stringify(pkg, null, 2) + '\n');
+}
+
+before(() => {
+  for (const [version, commit] of Object.entries(releases)) stageRelease(version, commit);
+  stageCandidate();
 });
 
 after(() => rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
@@ -60,7 +88,7 @@ async function runUpgrade(from, scenario) {
     ...process.env, DSH_HOME: home, DSH_PROFILE: 'replay', DSH_PROFILE_DIR: join(home, 'profiles', 'replay'),
     DSH_TELEMETRY_DISABLED: '1',
   };
-  await exec(process.execPath, [script, from, manifest.version, scenario], { cwd: home, env, timeout: 90000 });
+  await exec(process.execPath, [script, from, target, scenario], { cwd: home, env, timeout: 90000 });
 }
 
 for (const from of Object.keys(releases)) {

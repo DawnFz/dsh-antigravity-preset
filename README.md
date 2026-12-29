@@ -41,7 +41,7 @@
   </tr>
 </table>
 
-为 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 打造的 **Google Antigravity 智能体模式插件**（当前版本 `v0.9.1`，需 DSH `^0.4.0-rc.1`）。
+为 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 打造的 **Google Antigravity 智能体模式插件**（当前版本 `v0.9.2`，需 DSH `^0.4.0-rc.1`）。
 
 > **推荐配套**：可按需搭配姐妹主题插件 **[Antigravity 主题 (`dsh-antigravity-theme`)](https://github.com/DawnFz/dsh-antigravity-theme)**（零依赖绑定，独立装卸），获得更接近原生 Antigravity 的桌面视觉体验。
 
@@ -51,12 +51,12 @@
 
 ## 核心特性
 
-- **原味 Antigravity 行为规范与底层工具**：精简代码阅读、单轮并行工具调用、克制规划与诚实汇报，注册 `read_file`、`write_file`、`edit_file`、`run_command`、`update_steps`、`search_transcript` 共 6 个基础工具，并原生接入 `@deepseek-ai/dsh-tool-session-query`（5 个会话检索/精读工具）实现压缩后原文回查。
+- **原味 Antigravity 行为规范与底层工具**：精简代码阅读、单轮并行工具调用、克制规划与诚实汇报，注册 `read_file`、`write_file`、`edit_file`、`run_command`、`update_steps`、`search_transcript`、`read_transcript` 共 7 个基础工具。
 - **双模型编排闭环（Orchestrator）**：可选开启 `Planner`（规划/审查只读模型）↔ `Executor`（编码执行模型）协作流，具备只读护栏（覆盖根会话与委派子智能体）、`fast_track` 免复核直通、显式/自动摩擦退回、变更后自动复核、静态系统前缀（动态状态与当前激活模型改走尾部 `runtime-context` 增量追加以保护前缀 KV 缓存）、失效模型三级渐进回退与自动清理、压缩后 `activePlan` 原文无损恢复与持久化默认配置。
 - **原生无外置服务 Swarm**：直接复用 DSH 内置 `ctx.subagents` 与会话投影实现多智能体并发协作，采用角色无关静态系统提示词避免子智能体状态切换击穿前缀 KV 缓存；支持 `/swarm <task>` 一键启停与任务派发、`worker` / 只读 `verifier` / 只读 `monitor` 分工、`@mention` / `@all` / `@coordinator` 看板消息唤醒、独占协同通道、安全的 Git Worktree 隔离（`.agents/worktrees/<worker>`）与 `land` 分支合并、限流 `paused` 自动感知以及细粒度审批桥接。
 - **独立 `/` 菜单分组、分级反馈与可视化设置页**：输入 `/` 时在独立的 `Antigravity` 分类下呈现 `Orchestrator` / `Swarm` 入口；输入栏上方提供状态栏（带线性电源图标 +「停用」按钮、运行中禁用防误触、以及按轻提示 4s 自动收起 / 警告常驻 / 查询报错常驻分级的命令反馈条）；「插件 → Antigravity 模式 → 设置」页支持可视化调整全部 8 项持久化配置与一键恢复默认；右侧栏提供 `Swarm` 面板（非对齐折叠消息板、倒序扁平列表、可缩放/拖拽且带流动圆点与呼吸光效的关系图）。
 - **关闭态零开销**：未执行 `/orchestrator on` 或 `/swarm on` 时，不对模型侧注入任何额外编排/蜂群工具与提示词，也不会拦截常规工具/回合钩子。
-- **全预设 9 段式智能软压缩 & 原文回查**：独立 `compaction-antigravity` 引擎默认启用 `min(60% 窗口, 375k)` 智能双约束软自动压缩（同时保护单模型会话、Orchestrator 及 Swarm Worker / 子智能体），摘要末尾确定性附带 2 行原文回查尾注，配合 `search_transcript` + `session_event_read` 可随时反查被折叠的完整日志与工具输出；另附适配 DSH 的 `workflow-orchestration` 技能。
+- **全预设 9 段式智能软压缩 & 原文回查**：独立 `compaction-antigravity` 引擎默认启用 `min(60% 窗口, 375k)` 智能双约束软自动压缩（同时保护单模型会话、Orchestrator 及 Swarm Worker / 子智能体），摘要末尾确定性附带 2 行原文回查尾注，配合 `search_transcript` + `read_transcript` 回查本会话中已保存的历史文本与工具输出；另附适配 DSH 的 `workflow-orchestration` 技能。
 
 ---
 
@@ -72,7 +72,7 @@ flowchart LR
 
   subgraph Preset["Antigravity Preset 隔离作用域 (cordis.patch.yml)"]
     Prompt["prompt-text.js / sections.js"]
-    CoreTools["tools.js (6 核心工具)<br/>compaction.js (9 段压缩)"]
+    CoreTools["tools.js (7 核心工具)<br/>compaction.js (9 段压缩)"]
     Orch["orchestrator.js<br/>只读护栏 · 摩擦回退 · 自动审查"]
     Swarm["swarm.js + swarm-worktree.js<br/>+ swarm-approval.js"]
   end
@@ -81,7 +81,7 @@ flowchart LR
     Dock["OrchestratorDock / SwarmDock<br/>(运行中动作按钮保持可见并禁用)"]
     Slash["inputTriggers ('/')<br/>Antigravity 独立分组"]
     Panel["右侧栏 Swarm 面板<br/>消息板 / 成员 / 流动动效关系图"]
-    Rows["tool.call.toolview<br/>10 个本地化工具行"]
+    Rows["tool.call.toolview<br/>11 个本地化工具行"]
   end
 
   Orch -->|registerAntigravityCommand| Bus
@@ -105,7 +105,7 @@ flowchart LR
 | 段落 | 说明 |
 | --- | --- |
 | `<identity>` | `harness:identity` 诚实声明 DeepSeek Harness（Antigravity 模式）并动态注入当前 `{{model}}` |
-| `<conversation_transcript>` | 压缩后原文回查分工规范（`session_*` + `search_transcript` + `session_event_read`） |
+| `<conversation_transcript>` | 缺少细节时检索本会话（`search_transcript`），已知编号时精读（`read_transcript`） |
 | `<communication_style>` | 精简响应、Markdown、LaTeX 公式与 DSH 原生直链文件路径格式（禁用 `file://`） |
 | `<guidelines>` / `<efficient_code_reading>` / `<code_quality>` / `<final_answer_accuracy>` | 先检索定位再按行区间读取、禁止盲目重读、禁止逻辑重复、严禁虚构未核验事实 |
 | `<work_efficiently>` | 单轮并行处理互相独立的操作 |
@@ -113,16 +113,17 @@ flowchart LR
 | `<plan_execute_protocol>`（可选） | 开启 `/orchestrator on` 后启用规划 ↔ 执行协议 |
 | `<subagents>` / Swarm（可选） | 开启 `/swarm on` 后注入多智能体看板协同规范 |
 
-### 10 个本地化工具视图行
+### 11 个本地化工具视图行
 
 | 工具名 | 所属模块 | 功能说明 |
 | --- | --- | --- |
 | `read_file` | 基础工具 (`tools.js`) | 按 `StartLine` / `LineCount` 读取文件（单页上限 2,000 行或 46,080 字节，支持 `ByteOffset` 续读），支持 PNG / JPEG / GIF / WebP 图片路由 |
 | `write_file` | 基础工具 (`tools.js`) | 自动建父目录，默认防覆盖；显式 `Overwrite` 替换或 `Append` 追加 |
-| `edit_file` | 基础工具 (`tools.js`) | 精确字面替换并报告替换总数：默认 `Target` 必须唯一，`AllowMultiple: true` 时替换全部出现项；`Edits: [{ Target, Replacement }]` 基于调用前快照原子提交同一文件的多块不重叠编辑，任一失败则全部不应用并报告每个失败项（空 `Replacement` 即删除） |
+| `edit_file` | 基础工具 (`tools.js`) | 精确字面替换并报告替换总数：默认 `Target` 必须唯一，`AllowMultiple: true` 时替换全部出现项；`Edits: [{ Target, Replacement }]` 基于调用前快照原子提交同一文件的多块不重叠编辑，任一失败均不写入。首行定位重叠，详情列出冲突配对或明确省略数量（空 `Replacement` 即删除） |
 | `run_command` | 基础工具 (`tools.js`) | 新会话 shell 执行（Windows 为 PowerShell 后端），必填 `Command`（可选 `Summary`、`WaitMs` 默认 `10000`、`IsDaemon`、`NotificationTimeoutSeconds`），超时转入后台并由 DSH `job_*` 管理 |
 | `update_steps` | 基础工具 (`tools.js`) | 以 `Steps: [{ Title, Status }]` 提交最多 12 项完整步骤清单（5 种状态），渲染独立 Web 卡片且不随工具折叠 |
-| `search_transcript` | 基础工具 (`tools.js`) | 直扫当前会话完整原始事件日志（含被压缩折叠的历史事件与未截断 `tool/result` 正文），支持字面与正则匹配并输出 `seq` 片段，配合宿主 `session_event_read` 精确回读原文 |
+| `search_transcript` | 基础工具 (`transcript.js`) | 按 `Query` 从新到旧搜索本会话中已记录的文本，包括压缩前的历史。短命中返回正文，长命中附 `Seq` 与续读位置 |
+| `read_transcript` | 基础工具 (`transcript.js`) | 按 `Seq` 精读，按需带相邻事件，按调用标识关联工具输入和结果 |
 | `orchestrator_handoff_to_executor` | Orchestrator (`orchestrator.js`) | 规划完成后携带 `plan`、`replan_triggers` 或 `fast_track` 交接至执行模型 |
 | `orchestrator_request_replan` | Orchestrator (`orchestrator.js`) | 执行遇阻时携带 `reason` 显式退回规划模型 |
 | `swarm` | Swarm (`swarm.js`) | 成员生成（单个 / `n` / `tasks`，支持 `worker`/`verifier`/`monitor` 角色）、状态/模型列表、等待/暂停态冷恢复换模、分支 `land` 合并与安全 `kill` |
@@ -130,14 +131,26 @@ flowchart LR
 
 ### 工具参数契约
 
-六个核心工具的输入参数统一使用 PascalCase（`ArtifactMetadata`、`Edits`、`Steps` 的嵌套字段同样如此），对外 schema 仅声明规范名。执行前会在 schema 校验前做一次仅限白名单的兼容归一化，会话记录仍保留模型传入的原始参数：
+七个核心工具的输入参数统一使用 PascalCase（`ArtifactMetadata`、`Edits`、`Steps` 的嵌套字段同样如此），对外 Schema 仅声明规范名。插件在宿主校验前按白名单归一化已收到的参数，保留会话中的原始调用：
 
-- **大小写回退**：规范字段匹配不区分大小写，例如 `path`、`linecount`、`allowmultiple`、`Edits` 内的 `target` 均可使用。
+- **字段拼写**：接受大小写、camelCase、snake_case 和明确的旧别名，包括嵌套字段。例如 `Query`、`query` 等价，`is_regex` / `Regex` → `IsRegex`，`MaxResults` → `Limit`，`Sequence` / `EventSeq` → `Seq`。
 - **语义别名**：`read_file` 接受 `Count` / `Limit` → `LineCount`；`run_command` 接受 `CommandLine` → `Command`、`ToolSummary` / `description` → `Summary`（仅作为展示摘要）、`WaitMsBeforeAsync` → `WaitMs`。别名同样不区分大小写。
 - **冲突与未知字段**：不同写法指向同一规范字段但值不同时整次拒绝，相同值去重接受；未列出的字段不会被猜测映射，仍按未知参数拒绝。例如 `timeoutMs`（总超时，不等于首轮等待 `WaitMs`）、`workdir`、旧 `EndLine`、`justification`、`LineRange`、`BypassSandbox` 均不接受。
-- **输出形状不变**：`update_steps` 仍输出小写 `{ steps: [{ title, status }] }`；客户端工具行以及 Orchestrator / Swarm 的只读命令护栏同步识别新旧拼写。
+- **空值与类型**：仅指定的可选字段将空串、空白或 `null` 视作省略；`EventTypes: []` 不限制类型。保留 `false`、`0` 和原始正文。仅白名单数字字段接受安全整数字符串，搜索布尔选项可接受 `"true"` / `"false"`。覆写、追加、多处替换、守护进程和 `fast_track` 不会把字符串转换为开关。
+- **专用工具**：两个 Orchestrator 工具保留小写规范名，兼容拼写，不改变角色和交接阶段。`swarm` 的 `action` 在执行前参与权限判断，`swarm_post` 的 `mentions` 决定投递范围，因此这两个工具仍严格使用原参数。
+- **清单输出**：`update_steps` 仍输出小写 `{ steps: [{ title, status }] }`；客户端工具行以及 Orchestrator / Swarm 的只读命令护栏同步识别新旧拼写。
 
 ---
+
+## 压缩后如何回查
+
+只在当前智能体的会话内查找，不接受会话 ID，不依赖全文索引。本预设不再主动加载官方实验性工具，已移除 `./session-query` 导出。自行启用的官方工具和侧边栏搜索不受影响。回查无法恢复未写入事件的输出、外部附件或历史中已被裁掉的部分。
+
+1. 用 `search_transcript({"Query":"Target overlaps"})` 搜索。可加 `EventTypes`、`CaseSensitive`、`IsRegex` 或包含两端的 `SeqFrom` / `SeqTo`。排除正在执行的步骤，每个文本块取第一次命中。`Limit` 为 1–50，默认 20；正则最长 256 个字符，超时请缩小范围。
+2. 单次最多扫描 4,096 个事件、8 MiB 文本，命中正文合计最多 16 KiB。扫描不完整与结果截断会分别提示；按返回的 `SeqTo` 向前续查。超过扫描预算的单个事件会标明编号，改用精读。
+3. 已知事件编号时调用 `read_transcript({"Seq":42})`（编号从 0 开始）。`Before`、`After` 各可取 0–5。目标正文每次最多 12 KiB；沿用同一 `Seq` 和返回的 UTF-8 `ByteOffset` 续读。首次从头精读时，优先核实来源引用和调用标识，否则在对应方向的 128 个事件内查找；关联内容和相邻记录单独限长。
+
+**多块编辑失败时**：各 `Target` 按调用前快照定位，共享换行也算重叠。仅对一对唯一、独立且保留共享边界的冲突给出只读合并建议。先检查建议，保留其他修改后重发完整批次。`AllowMultiple` 不能解决重叠；有先后依赖的修改请分次提交。
 
 ## 独立 `/` 斜杠命令菜单
 
@@ -226,9 +239,9 @@ flowchart LR
 
 ## 安装指南
 
-### 从 0.8.9 或 0.8.10 更新
+### 从 0.8.9、0.8.10、0.9.0 或 0.9.1 更新
 
-在 DSH 的 **插件 → Antigravity 模式** 中直接更新到 `0.9.1`。不需要先停用或卸载；此前更新失败、退回 `0.8.9` 的用户也可以跳过 `0.8.10`。
+在 DSH 的 **插件 → Antigravity 模式** 中直接更新到 `0.9.2`。不需要先停用或卸载；此前更新失败、退回 `0.8.9` 的用户也可以跳过 `0.8.10`。
 
 看到「已安装，重启后生效」时，可能仍有会话在使用旧版。请等当前任务结束后重启 DSH，不必重复安装。如果显示「更新失败，已恢复到旧版」，则这次更新没有成功。
 
@@ -262,11 +275,12 @@ dsh-antigravity-preset/
 ├── package.json                       # 插件清单、exports 与 DSH 客户端注入声明
 ├── cordis.patch.yml                   # Antigravity 模式 Cordis 分组与插件装配配置
 ├── client.js                          # Web 客户端：工具行、Dock、Slash 菜单与 Swarm 面板
-├── runtime-0.9.1/                     # Host 与预设代码，目录名随发布版本更新
+├── runtime-0.9.2/                     # Host 与预设代码，目录名随发布版本更新
 │   ├── index.js                       # Host 入口：投影注册、Defaults 域与 HTTP 命令路由
 │   ├── adapters.js                    # 跨作用域安全模块解析器 (`resolveHostModule`)
 │   ├── tools.js / tool-params.js       # 工具实现与参数归一化
-│   ├── session-query.js               # 宿主 session-query 空占位参数兼容包装
+│   ├── transcript.js / transcript-regex.js  # 当前会话回查与隔离正则匹配
+│   ├── edit-plan.js                   # 快照定位与只读冲突诊断
 │   ├── projections.js                 # Orchestrator & Swarm 会话投影及命令总线
 │   ├── llm-routes.js                  # 路由规格解析、模型目录枚举与持久化 Defaults
 │   ├── orchestrator.js                # 双模型规划/执行/审查编排、状态上下文与护栏插件
@@ -277,11 +291,11 @@ dsh-antigravity-preset/
 │   └── prompt-text.js / sections.js   # 移植系统提示词与按段注入组装
 ├── locale/                            # 插件标题与精简说明本地化 (`en.json`, `zh.json`)
 ├── skills/workflow-orchestration/     # DSH 原生 workflow 编排技能文档 (`SKILL.md`)
-├── host-contract.test.mjs             # 宿主导出、压缩、UI 槽位与发版目录检查 (5 项)
-├── upgrade.test.mjs / test-support/   # 跨版本更新、回退后重试与会话恢复 (7 项)
-├── tools.test.mjs                     # 基础工具、分页、原文搜索、空占位兼容、步骤卡与客户端行测试 (仅源码仓，28 项)
-├── orchestrator.test.mjs              # Orchestrator 状态机、失效模型回退、默认设置 RPC、全预设双约束软压缩与选模 UI 测试 (仅源码仓，21 项)
-├── swarm.test.mjs                     # Swarm 看板、Worktree、审批、角色/限流、缓存与 UI 测试 (仅源码仓，25 项)
+├── host-contract.test.mjs             # 宿主导出、压缩、UI 槽位与发版目录检查
+├── upgrade.test.mjs / test-support/   # 跨版本更新、回退后重试与会话恢复
+├── tools.test.mjs                     # 基础工具、分页、原文搜索、空占位兼容、步骤卡与客户端行测试
+├── orchestrator.test.mjs              # Orchestrator 状态机、失效模型回退、默认设置 RPC、全预设双约束软压缩与选模 UI 测试
+├── swarm.test.mjs                     # Swarm 看板、Worktree、审批、角色/限流、缓存与 UI 测试
 └── icon.svg / LICENSE / README*.md / CHANGELOG.md / screenshots.json
 ```
 
@@ -289,7 +303,7 @@ dsh-antigravity-preset/
 
 ## 开发与测试
 
-全套共 **86 项自动化测试**，仅随源码提供。升级测试需要完整的 Git 历史、`tar` 和 `node`。它在临时 `DSH_HOME` 中运行 DSH 自带的更新器和会话服务，仅用离线文件模拟包查询、安装与移除，不连接 npm，也不操作桌面端配置。
+五组自动化测试仅随源码提供。新增工具应从 Schema 派生兼容规则，测试别名、占位、冲突、非法输入零副作用、权限和预览；例外须说明原因。升级测试需要完整的 Git 历史、`tar` 和 `node`。它在临时 `DSH_HOME` 中运行 DSH 自带的更新器和会话服务，仅用离线文件模拟包查询、安装与移除，不连接 npm，也不操作桌面端配置。覆盖 `0.8.9`、`0.8.10`、`0.9.0` 和 `0.9.1`；工作树尚未升版时只在临时副本模拟下一版本目录。
 
 ```powershell
 # 1. JS 语法与清单校验

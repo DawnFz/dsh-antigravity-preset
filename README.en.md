@@ -41,7 +41,7 @@
   </tr>
 </table>
 
-**Google Antigravity Agent Mode Plugin** for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) (`v0.9.1`, requires DSH `^0.4.0-rc.1`).
+**Google Antigravity Agent Mode Plugin** for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) (`v0.9.2`, requires DSH `^0.4.0-rc.1`).
 
 > **Recommended Companion**: Pair with **[Antigravity Theme (`dsh-antigravity-theme`)](https://github.com/DawnFz/dsh-antigravity-theme)** (zero hard dependency — install or uninstall independently) for an experience closer to native Antigravity.
 
@@ -51,7 +51,7 @@ Integrates Antigravity's native behavioral directives, low-level file/shell/chec
 
 ## Highlights
 
-- **Antigravity Directives, Core Toolset & Transcript Recall**: Economical code reading, parallel batching, disciplined planning, and strict final-answer accuracy backed by `read_file`, `write_file`, `edit_file`, `run_command`, `update_steps`, `search_transcript`, plus native `@deepseek-ai/dsh-tool-session-query` (`session_*`) tools for post-compaction recall.
+- **Antigravity Directives, Core Toolset & Transcript Recall**: Economical code reading, parallel batching, disciplined planning, and strict final-answer accuracy backed by `read_file`, `write_file`, `edit_file`, `run_command`, `update_steps`, `search_transcript`, and `read_transcript` (seven core tools).
 - **Dual-Model Orchestrator (`/orchestrator`)**: Enforces read-only planning & post-mutation review on the Planner model across both the root session and delegated subagents, while delegating edits to the Executor model (`fast_track: true` skips post-edit auto-review). Uses a static system prefix + append-only `<orchestrator_state>` runtime context (including live `active_model`) for KV-cache stability, 3-level graceful fallback & auto-cleanup for deleted saved models, automatic friction hand-back, verbatim `activePlan` recovery after compaction, and persisted route defaults.
 - **Native No-Sidecar Swarm (`/swarm`)**: Coordinates multiple worker subagents directly over DSH's built-in `ctx.subagents` and session projections with a static role-neutral system section to prevent cross-agent prefix-cache thrashing. Supports one-shot `/swarm <task>` kickoff, scoped `worker` / read-only `verifier` / read-only `monitor` roles, exclusive board channel enforcement, cold-restored worker model switching, `@mention` / `@all` / `@coordinator` board wakeups, non-destructive `.agents/worktrees/<worker>` isolation with `land` merging, HTTP 429/quota `paused` state tracking, and configurable approval policies.
 - **Dedicated `/` Menu, Tiered Feedback & Visual Settings Panel**: Isolates `Orchestrator` and `Swarm` under an independent `Antigravity` section in the `/` slash menu; dock bars feature a linear power-SVG `Off` button (kept visible yet disabled while running) and tiered feedback (4s auto-dismiss toast with hover pause & click-to-pin, persistent amber notices, persistent query/error blocks); the DSH **Plugins → Antigravity Mode → Settings** panel exposes all 8 persisted defaults with live save and one-click Reset.
@@ -72,7 +72,7 @@ flowchart LR
 
   subgraph Preset["Antigravity Preset Isolated Scope (cordis.patch.yml)"]
     Prompt["prompt-text.js / sections.js"]
-    CoreTools["tools.js (6 core tools)<br/>compaction.js (9-section summary)"]
+    CoreTools["tools.js (7 core tools)<br/>compaction.js (9-section summary)"]
     Orch["orchestrator.js<br/>Read-only Guard · Friction · Auto-review"]
     Swarm["swarm.js + swarm-worktree.js<br/>+ swarm-approval.js"]
   end
@@ -81,7 +81,7 @@ flowchart LR
     Dock["OrchestratorDock / SwarmDock<br/>(Disabled & visible while running)"]
     Slash["inputTriggers ('/')<br/>Antigravity Section"]
     Panel["Right-Sidebar Swarm Panel<br/>Board / Members / Animated Graph"]
-    Rows["tool.call.toolview<br/>10 Localized Tool Rows"]
+    Rows["tool.call.toolview<br/>11 Localized Tool Rows"]
   end
 
   Orch -->|registerAntigravityCommand| Bus
@@ -98,16 +98,17 @@ flowchart LR
 
 ## Prompt & Tooling
 
-### Localized Tool Rows (`10` total)
+### Localized Tool Rows (`11` total)
 
 | Tool | Scope | Behavior |
 | --- | --- | --- |
 | `read_file` | Core (`tools.js`) | Bounded line ranges via `StartLine` / `LineCount` (2,000 lines or 46,080 source bytes max per page, resumable via `ByteOffset`) and PNG / JPEG / GIF / WebP image routing |
 | `write_file` | Core (`tools.js`) | Auto-creates parent directories, protects existing files unless `Overwrite: true` or `Append: true` |
-| `edit_file` | Core (`tools.js`) | Literal replacement with total count reporting: `Target` must be unique by default, while `AllowMultiple: true` replaces every occurrence. `Edits: [{ Target, Replacement }]` applies non-overlapping edits to one file against the pre-call snapshot; if any edit fails, none are applied and every failing edit is reported (an empty `Replacement` deletes text) |
+| `edit_file` | Core (`tools.js`) | Literal replacement with total count reporting: `Target` must be unique by default, while `AllowMultiple: true` replaces every occurrence. `Edits: [{ Target, Replacement }]` applies non-overlapping edits to one file against the pre-call snapshot; a failed batch writes nothing. The first line locates the overlap; details list conflicting pairs and any omission count (an empty `Replacement` deletes text) |
 | `run_command` | Core (`tools.js`) | Fresh shell per invocation (PowerShell backend on Windows), requiring `Command` (optional `Summary`, `WaitMs` default `10000`, `IsDaemon`, `NotificationTimeoutSeconds`) and detaching to DSH background jobs |
 | `update_steps` | Core (`tools.js`) | Submits up to 12 imperative steps as `Steps: [{ Title, Status }]` with 5 states, rendered as a persistent checklist card |
-| `search_transcript` | Core (`tools.js`) | Scans the full raw event log of the current session (including compacted events and full untruncated `tool/result` bodies) with literal or regex matching and returns `seq` snippets for `session_event_read` |
+| `search_transcript` | Core (`transcript.js`) | Find `Query` in recorded text from the current session, newest first, including pre-compaction history. Short hits include the text; long ones include `Seq` and a byte position |
+| `read_transcript` | Core (`transcript.js`) | Read text by `Seq` with optional neighboring events and a related tool call or result identified by call ID |
 | `orchestrator_handoff_to_executor` | Orchestrator | Transfers a verified plan, `replan_triggers`, or `fast_track` from Planner to Executor |
 | `orchestrator_request_replan` | Orchestrator | Hands control back from Executor to Planner with diagnostic `reason` |
 | `swarm` | Swarm | Spawns workers (`add`, `n`, `tasks`, `role`), lists routes/status, switches models (including waiting/paused cold restores), `land`s branches, and safely `kill`s finished workers |
@@ -115,12 +116,24 @@ flowchart LR
 
 ### Tool Parameter Contract
 
-All six core tools use PascalCase for input parameters, including nested fields under `ArtifactMetadata`, `Edits`, and `Steps`; only canonical names are advertised in the schema. A whitelisted normalization runs before schema validation, while recorded session arguments remain exactly as supplied by the model.
+All seven core tools use PascalCase for input parameters, including nested fields under `ArtifactMetadata`, `Edits`, and `Steps`; only canonical names are advertised in the schema. A whitelisted normalization runs before schema validation, while recorded session arguments remain exactly as supplied by the model.
 
-- **Case-insensitive fallback**: canonical fields accept any casing, such as `path`, `linecount`, `allowmultiple`, or nested `target` inside `Edits`.
+- **Spellings**: accept case variants, camelCase, snake_case, and explicit aliases, including nested fields. `Query` and `query` are equivalent. `is_regex` / `Regex` → `IsRegex`, `MaxResults` → `Limit`, `Sequence` / `EventSeq` → `Seq`.
 - **Semantic aliases**: `read_file` accepts `Count` / `Limit` → `LineCount`; `run_command` accepts `CommandLine` → `Command`, `ToolSummary` / `description` → `Summary` (display-only summary), and `WaitMsBeforeAsync` → `WaitMs`. Aliases are case-insensitive too.
 - **Conflicts and unknown fields**: different values for the same canonical field are rejected as a conflict, while identical duplicates are accepted once. Unlisted fields are not guessed and remain rejected as unknown; for example `timeoutMs` (a total timeout, distinct from the initial wait `WaitMs`), `workdir`, legacy `EndLine`, `justification`, `LineRange`, and `BypassSandbox` are not accepted.
-- **Stable outputs**: `update_steps` still returns lowercase `{ steps: [{ title, status }] }`. Client tool rows and the read-only command guards in Orchestrator / Swarm recognize both canonical and legacy spellings.
+- **Placeholders and types**: only designated optional fields treat blank strings or `null` as missing. `EventTypes: []` means no filter. Preserve `false`, `0`, and literal payloads. Only approved numeric fields accept safe decimal integer strings; search flags accept `"true"` or `"false"`. Overwrite, append, replace-all, daemon and `fast_track` flags do not accept string booleans.
+- **Conditional tools**: Orchestrator accepts spelling variants while keeping its lowercase schema and phase and role checks. `swarm` and `swarm_post` retain strict names because raw `action` affects permission checks and `mentions` determines delivery.
+- **Checklist output**: `update_steps` still returns lowercase `{ steps: [{ title, status }] }`. Client tool rows and the read-only command guards in Orchestrator / Swarm recognize both canonical and legacy spellings.
+
+### Recall after compaction
+
+Recall is limited to the invoking agent’s session. It accepts no session ID and needs no separate index. The preset no longer mounts the official experimental tools or exports `./session-query`. Independently enabled official tools and sidebar search are unaffected. Data never saved in an event, external attachments and already discarded text cannot be recovered.
+
+1. Try `search_transcript({"Query":"Target overlaps"})`. Optional filters include `EventTypes`, `CaseSensitive`, `IsRegex`, and inclusive `SeqFrom` / `SeqTo`. The current step is excluded. Results show the first hit per matching text block. `Limit` is 1–50 (default 20); regular expressions are limited to 256 characters. Narrow the range on timeout.
+2. A scan covers up to 4,096 events and 8 MiB of text, with up to 16 KiB of hit text. Incomplete scans and truncated results are distinct: use the returned `SeqTo` for older results. Read an oversized event directly by number.
+3. For a known number, use `read_transcript({"Seq":42})` (zero-based). `Before` and `After` each accept 0–5. Continue a 12 KiB page with the same `Seq` and the returned UTF-8 `ByteOffset`. A read from the beginning verifies source references and call IDs, looking up to 128 events in the relevant direction when needed. Related and neighboring excerpts are bounded separately.
+
+**Failed edit batches:** even a shared newline overlaps. Only one independent pair with unique targets and a demonstrably unchanged shared edge can produce a read-only merge suggestion. Review it, keep the other edits and resubmit the entire corrected batch. `AllowMultiple` cannot resolve overlaps. Submit dependent changes separately.
 
 ### Independent `/` Slash Category
 
@@ -188,9 +201,9 @@ Right-sidebar **`Swarm`** panel features:
 3. **Restart DSH Desktop** so Host HTTP routes and projections register cleanly.
 4. Select **「Antigravity 模式」** as the session preset.
 
-### Updating from 0.8.9 or 0.8.10
+### Updating from 0.8.9, 0.8.10, 0.9.0 or 0.9.1
 
-In **Plugins → Antigravity Mode**, update directly to `0.9.1`. There is no need to disable or uninstall the plugin, even if an earlier attempt rolled back to `0.8.9`. You can skip `0.8.10`.
+In **Plugins → Antigravity Mode**, update directly to `0.9.2`. There is no need to disable or uninstall the plugin, even if an earlier attempt rolled back to `0.8.9`. You can skip `0.8.10`.
 
 If DSH says the update is installed but requires a restart, an existing session may still be using the old code. Let active tasks finish, then restart DSH. You don't need to reinstall. A message saying the previous version was restored means the update actually failed.
 
@@ -198,9 +211,9 @@ If DSH says the update is installed but requires a restart, an existing session 
 
 ## Testing
 
-The source repository includes **86 automated tests** (`host-contract.test.mjs`: 5, `tools.test.mjs`: 28, `orchestrator.test.mjs`: 21, `swarm.test.mjs`: 25, `upgrade.test.mjs`: 7). The upgrade tests require a full Git checkout, `tar` and `node`. They run the installed DSH updater and session services in a temporary `DSH_HOME`, substituting offline files only for package lookup, installation and removal. They do not contact npm or change the desktop profile.
+The five source-only suites cover Host contracts, tools, Orchestrator, Swarm, and upgrades. Derive compatibility from schemas and test aliases, placeholders, conflicts, zero side effects on invalid input, guards and previews. Document exceptions. The upgrade tests require a full Git checkout, `tar` and `node`. They run the installed DSH updater and session services in a temporary `DSH_HOME`, substituting offline files only for package lookup, installation and removal. They do not contact npm or change the desktop profile.
 
-Host and preset modules live in `runtime-0.9.1/`. Each release uses a distinct directory so active sessions can retain older code without mixing modules. Public package subpaths stay the same.
+Host and preset modules live in `runtime-0.9.2/`. Each release uses a distinct directory so active sessions can retain older code without mixing modules. Upgrade fixtures cover `0.8.9`, `0.8.10`, `0.9.0` and `0.9.1`. Before the manifest advances, only a temporary copy uses the next version’s runtime directory.
 
 ```powershell
 # 1. Syntax & manifest check

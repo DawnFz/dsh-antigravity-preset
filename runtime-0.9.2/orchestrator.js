@@ -16,7 +16,7 @@
  */
 
 import { loadDefineTool, loadSessionRecordApi, registerConditionalTool, resolveHostModule } from './adapters.js';
-import { commandArgumentForGuard } from './tool-params.js';
+import { commandArgumentForGuard, withNormalizedArguments } from './tool-params.js';
 import {
   STORAGE_DOMAIN_NAME,
   acquireDefaultsDomain,
@@ -537,7 +537,7 @@ export async function apply(ctx) {
   }
 
   function registerClosedTool(definition, options) {
-    const tool = defineTool(definition);
+    const tool = withNormalizedArguments(defineTool(definition));
     tool.parameters.additionalProperties = false;
     registerConditionalTool(ctx, tool, options?.when);
   }
