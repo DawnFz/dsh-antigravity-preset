@@ -26,8 +26,11 @@ const { ToolStep } = host('@deepseek-ai/dsh-tools/pipeline');
 const toolRegistryNativeMod = host('@deepseek-ai/dsh-tool-registry-native');
 const { BasicCompactionEngine } = host('@deepseek-ai/dsh-compaction-basic');
 const { createAssistantMessage, createSystemMessage, createUserMessage } = host('@deepseek-ai/dsh-llm');
-const { scopeChainOf, scopeTarget } = host('@deepseek-ai/dsh-scope');
-const { leakedServices } = host('@deepseek-ai/dsh-agent-preset-registry');
+const { createScope, scopeChainOf, scopeTarget } = host('@deepseek-ai/dsh-scope');
+const { AgentPresetRegistry, leakedServices } = host('@deepseek-ai/dsh-agent-preset-registry');
+const { AgentModel, modelSelectionProjectionDefinition } = host('@deepseek-ai/dsh-agent');
+const { SessionQueryEngine } = host('@deepseek-ai/dsh-session-query');
+const { Loader } = host('@deepseek-ai/cordis-plugin-loader');
 const v4Format = host('@deepseek-ai/dsh-session-format-v3-to-v4');
 
 const adaptersMod = await loadRuntime('adapters.js');
@@ -50,7 +53,10 @@ const { resolveHostModule } = adaptersMod;
 const {
   ORCHESTRATOR_EVENTS,
   ORCHESTRATOR_PROJECTION_KEY,
+  SWARM_EVENTS,
+  SWARM_PROJECTION_KEY,
   createOrchestratorProjection,
+  createSwarmProjection,
   executeAntigravityCommand,
   formatRoute,
 } = projectionsMod;
@@ -166,7 +172,7 @@ async function createTestSession(app, id, opts = {}, disposers = []) {
   return { session, data, closeHandle };
 }
 
-async function createOrchestratorHarness({ withHostIndex = false, storageDir, persistenceDir } = {}) {
+async function createOrchestratorHarness({ withHostIndex = false, withPresets = false, storageDir, persistenceDir } = {}) {
   const app = new Context();
   app.baseUrl = pathToFileURL(join(process.env.DSH_INSTALL_DIR, 'package.json')).href;
   const fibers = [];
@@ -178,6 +184,7 @@ async function createOrchestratorHarness({ withHostIndex = false, storageDir, pe
     return fiber;
   };
 
+  if (withPresets) await mount(Loader, { baseUrl: app.baseUrl });
   await mount(SessionStore);
   if (persistenceDir) {
     await mount(persistenceJsonlMod.default ?? persistenceJsonlMod, { root: persistenceDir });
@@ -213,10 +220,22 @@ async function createOrchestratorHarness({ withHostIndex = false, storageDir, pe
   });
   app.provide('llm', createMockLlm());
 
-  if (withHostIndex) {
-    await mount(hostIndexMod);
+  let modelHandle;
+  if (withPresets) {
+    app.provide('subagents', { rootOf: agent => agent });
+    await mount(SessionQueryEngine);
+    await mount(AgentPresetRegistry, { default: 'standard' });
+    modelHandle = await app.sessionProjections.register(modelSelectionProjectionDefinition);
+    const resolve = createRequire(join(packageDir, 'package.json')).resolve;
+    const plugins = ['orchestrator', 'swarm'].map(id => ({
+      id, name: pathToFileURL(resolve(`dsh-antigravity-preset/${id}`)).href,
+    }));
+    for (const preset of [{ id: 'standard', plugins: [] }, { id: 'antigravity', plugins }]) {
+      sessionDisposers.push(await app.agentPresets.register(preset));
+    }
   }
-  const orchestratorFiber = await mount(orchestratorMod);
+  if (withHostIndex || withPresets) await mount(hostIndexMod);
+  const orchestratorFiber = withPresets ? undefined : await mount(orchestratorMod);
   const projectionHandle = await app.sessionProjections.register(createOrchestratorProjection(zod));
   const readState = (session) => projectionHandle.stateOf(session);
 
@@ -224,6 +243,13 @@ async function createOrchestratorHarness({ withHostIndex = false, storageDir, pe
     const { session, closeHandle } = await createTestSession(app, id, sessionOpts, sessionDisposers);
     const agent = createFakeAgent(session, initialRoute);
     liveAgents.set(session.id, agent);
+    if (withPresets) {
+      agent.model = new AgentModel(modelHandle.readerFor(session), session, initialRoute);
+      const scope = createScope(app, agent);
+      agent.ctx = scope.ctx;
+      sessionDisposers.unshift(() => scope.dispose());
+      await app.agentPresets.mount(scope.ctx, session.header.agentPreset);
+    }
     return { session, agent, closeHandle };
   };
 
@@ -323,6 +349,7 @@ async function createOrchestratorHarness({ withHostIndex = false, storageDir, pe
   };
 
   const cleanup = async () => {
+    await modelHandle?.dispose();
     await projectionHandle.dispose();
     for (const close of sessionDisposers) {
       await close();
@@ -401,6 +428,197 @@ test('1. projection fold, wire view, shared Host+Preset registration, and real J
     const view = def.wire.view(folded);
     assert.doesNotThrow(() => def.wire.viewSchema.parse(view));
     assert.equal(def.wire.summary, false);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('preset selection closes transient state but an initial Antigravity record does not', () => {
+  const pick = agentPreset => ({ type: 'agent-preset/selected', data: { agentPreset } });
+  const definitions = [
+    [createOrchestratorProjection(zod), ORCHESTRATOR_EVENTS, 'antigravityOrchestratorV6', 6],
+    [createSwarmProjection(zod), SWARM_EVENTS, 'antigravitySwarmV3', 3],
+  ];
+  for (const [def, events, key, version] of definitions) {
+    assert.equal(def.key, key);
+    assert.equal(def.stateVersion, version);
+    const on = { type: events.config, data: { enabled: true, planner: PLANNER_ROUTE, executor: EXECUTOR_ROUTE } };
+    const standard = def.init({ agentPreset: 'standard' });
+    assert.equal(def.apply(standard, on), standard);
+    const active = def.apply(def.init(), on);
+    assert.equal(def.apply(active, pick('antigravity')), active);
+    assert.equal(active.enabled, true);
+    const off = def.apply(active, pick('another-preset'));
+    assert.equal(off.enabled, false);
+    assert.equal(off.presetActive, false);
+    for (const type of Object.values(events)) {
+      assert.equal(def.apply(off, { type, data: { enabled: true } }), off);
+    }
+    const back = def.apply(def.stateSchema.parse(off), pick('antigravity'));
+    assert.equal(back.enabled, false);
+    assert.equal(back.presetActive, true);
+    assert.notEqual(back.presetEpoch, active.presetEpoch);
+    const view = def.wire.viewSchema.parse(def.wire.view(back));
+    assert.equal('presetActive' in view || 'presetEpoch' in view, false);
+    assert.equal(def.apply(back, on).enabled, true);
+  }
+});
+
+test('cold read ignores enabled legacy checkpoints and replays preset changes under both new keys', async () => {
+  const h = await createOrchestratorHarness({ withHostIndex: true, persistenceDir: join(tempRoot, 'preset-replay') });
+  const rows = {};
+  const legacy = [
+    ['antigravityOrchestratorV5', 5, ORCHESTRATOR_PROJECTION_KEY, ORCHESTRATOR_EVENTS.config],
+    ['antigravitySwarm', 2, SWARM_PROJECTION_KEY, SWARM_EVENTS.config],
+  ];
+  const handles = [];
+  try {
+    const { session, closeHandle } = await h.registerAgent('legacy-checkpoint', PLANNER_ROUTE, { meta: { agentPreset: 'antigravity' } });
+    for (const [, , , type] of legacy) appendPluginRecord(session, type, { enabled: true });
+    session.append('agent-preset/selected', { agentPreset: 'standard' });
+    const events = await session.readEvents(0, session.seq);
+    await h.app.sessions.flush(session);
+    await closeHandle();
+    // The legacy readers can only report true if DSH actually used the supplied rows.
+    const schema = zod.object({ enabled: zod.boolean() });
+    for (const [key, stateVersion] of legacy) {
+      rows[key] = { ver: stateVersion, seq: events.at(-1).seq, val: { enabled: true } };
+      handles.push(await h.app.sessionProjections.register({
+        key, stateVersion, stateSchema: schema, init: () => ({ enabled: false }), apply: state => state,
+        wire: { viewSchema: schema, view: state => state, summary: false },
+      }));
+    }
+    h.app.provide('sessionProjectionCache', { checkpointRowsForHeader: () => rows, checkpointRowsFor: () => rows });
+    const cold = await h.app.sessionData.open(session.id, { mode: 'read' });
+    try {
+      const { values } = h.app.sessionProjections.getProjections(cold);
+      for (const [oldKey, , key] of legacy) {
+        assert.equal(values[oldKey].enabled, true);
+        assert.equal(values[key].enabled, false);
+      }
+      assert.equal(values[ORCHESTRATOR_PROJECTION_KEY].phase, 'off');
+    } finally {
+      await cold.close();
+    }
+  } finally {
+    for (const handle of handles) await handle.dispose();
+    await h.cleanup();
+  }
+});
+
+test('real preset switch isolates blank sessions, removes command routes and stays off after the first turn', async () => {
+  const h = await createOrchestratorHarness({ withPresets: true });
+  const create = (id, agentPreset) => h.registerAgent(id, PLANNER_ROUTE, { meta: { agentPreset } });
+  const request = async (sessionId, line) => {
+    const route = h.fetchRoutes.get(`/api/dsh-antigravity/${line ? 'command' : 'commands'}`);
+    const response = await route.fetch({ json: async () => ({ sessionId, line }), signal: new AbortController().signal });
+    return response.json();
+  };
+  const snapshot = session => h.app.sessionProjections.getProjections(session).values;
+  const check = async (session, preset, enabled) => {
+    const values = snapshot(session);
+    assert.equal(values.agentPreset, preset);
+    for (const key of [ORCHESTRATOR_PROJECTION_KEY, SWARM_PROJECTION_KEY]) assert.equal(values[key].enabled, enabled);
+    assert.equal(values[ORCHESTRATOR_PROJECTION_KEY].phase, enabled ? 'planning' : 'off');
+    const list = await request(session.id);
+    assert.deepEqual(list.value.commands.map(item => item.name), preset === 'antigravity' ? ['orchestrator', 'swarm'] : []);
+  };
+  try {
+    const { session, agent } = await create('switch-primary', 'antigravity');
+    const other = await create('switch-neighbor', 'antigravity');
+    const fresh = await create('switch-fresh', 'standard');
+    const enable = async () => {
+      for (const name of ['orchestrator', 'swarm']) {
+        const result = await request(session.id, `/${name} on`);
+        assert.equal(result.value.result.kind, 'success');
+      }
+      await check(session, 'antigravity', true);
+    };
+    await enable();
+    appendPluginRecord(session, ORCHESTRATOR_EVENTS.handoff, { to: 'executing', plan: 'old plan', replanTriggers: ['old trigger'], fastTrack: true });
+    appendPluginRecord(session, ORCHESTRATOR_EVENTS.mutated, {});
+    assert.equal(h.app.sessionQuery.getListMetadata(session).blank, true);
+    assert.equal(snapshot(session).agentPresetSelectable, true);
+    await h.app.agentPresets.select(agent, 'standard');
+    await check(session, 'standard', false);
+    await check(other.session, 'antigravity', false);
+    await check(fresh.session, 'standard', false);
+    const state = h.readState(session);
+    assert.equal(state.expectedRoute, null);
+    assert.equal(state.activePlan, null);
+    assert.deepEqual(state.activeReplanTriggers, []);
+    assert.equal(state.fastTrackThisTurn || state.mutatedThisTurn || state.reviewedThisTurn || state.planCompacted, false);
+    assert.deepEqual(state.planner, PLANNER_ROUTE);
+    assert.equal((await request(session.id, '/orchestrator off')).error.code, 'antigravity/unknown-command');
+    await h.app.agentPresets.select(agent, 'antigravity');
+    await check(session, 'antigravity', false);
+    await enable();
+    await h.app.agentPresets.select(agent, 'standard');
+    session.append('turn/start', { turn: 1 });
+    session.append('turn/end', { turn: 1 });
+    assert.equal(h.app.sessionQuery.getListMetadata(session).blank, false);
+    assert.equal(snapshot(session).agentPresetSelectable, false);
+    await assert.rejects(h.app.agentPresets.select(agent, 'antigravity'), { code: 'agent-preset/locked' });
+    await check(session, 'standard', false);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('delayed model validation cannot write events, defaults or model selections across a preset change', { timeout: 10000 }, async () => {
+  const h = await createOrchestratorHarness({ withPresets: true, storageDir: join(tempRoot, 'switch-defaults') });
+  const resolve = h.app.llm.resolveCallConfig;
+  try {
+    for (const [id, command, returnToPreset] of [
+      ['leave', 'on', false], ['round-trip', 'on', true], ['set', 'set planner', true], ['phase', 'phase executing', true],
+    ]) {
+      const { session, agent } = await h.registerAgent(id, PLANNER_ROUTE, { meta: { agentPreset: 'antigravity' } });
+      if (command !== 'on') assert.equal((await h.runCommand(agent, '/orchestrator on')).result.kind, 'success');
+      const entered = Promise.withResolvers();
+      const resume = Promise.withResolvers();
+      h.app.llm.resolveCallConfig = async route => {
+        entered.resolve();
+        await resume.promise;
+        return resolve(route);
+      };
+      const suffix = command.startsWith('phase') ? '' : ` ${formatRoute(EXECUTOR_ROUTE)}`;
+      const pending = h.runCommand(agent, `/orchestrator ${command}${suffix}`);
+      try {
+        await entered.promise;
+        await h.app.agentPresets.select(agent, 'standard');
+        if (returnToPreset) await h.app.agentPresets.select(agent, 'antigravity');
+        const seq = session.seq;
+        resume.resolve();
+        assert.equal((await pending).result.kind, 'error');
+        assert.equal(session.seq, seq, id);
+        assert.equal(h.readState(session).enabled, false);
+        assert.deepEqual(agent.model.current(), PLANNER_ROUTE);
+        assert.deepEqual(readOrchestratorDefaults(h.app.storageDomain.get(STORAGE_DOMAIN_NAME)), {});
+      } finally {
+        h.app.llm.resolveCallConfig = resolve;
+        resume.resolve();
+        await pending;
+      }
+    }
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('a pending command cannot outlive its agent or preset registration', async () => {
+  const h = await createOrchestratorHarness();
+  try {
+    const { agent, session } = await h.registerAgent('pending-ownership');
+    const seq = session.seq;
+    const stale = h.runCommand(agent, '/orchestrator on');
+    h.liveAgents.set(session.id, createFakeAgent(session));
+    assert.equal((await stale).result.kind, 'error');
+    h.liveAgents.set(session.id, agent);
+    const pending = h.runCommand(agent, '/orchestrator on');
+    await h.orchestratorFiber.dispose();
+    assert.equal((await pending).result.kind, 'error');
+    assert.equal(session.seq, seq);
+    assert.deepEqual(agent._selectedHistory, []);
   } finally {
     await h.cleanup();
   }
@@ -965,6 +1183,17 @@ test('13. compaction recall footer is idempotent and dual-constraint threshold s
   assert.equal(resolveSoftCompactThreshold(1000000, null, null), null);
 });
 
+/** Load the browser client with an explicit authenticated command transport. */
+function loadDockClient(source, executed) {
+  new Function('fetch', source)(async (url, init) => {
+    assert.equal(url, 'api/dsh-antigravity/command');
+    assert.equal(init.method, 'POST');
+    const { sessionId, line } = JSON.parse(init.body);
+    executed.push([sessionId, line]);
+    return { ok: true, json: async () => ({ ok: true, value: { name: 'orchestrator', result: { kind: 'success' } } }) };
+  });
+}
+
 test('14. client.js registers all 11 tool rows, OrchestratorDock power-off button, tiered feedback, and Settings panel', async () => {
   const collectText = (node) => {
     if (node == null || typeof node === 'boolean') return '';
@@ -987,7 +1216,8 @@ test('14. client.js registers all 11 tool rows, OrchestratorDock power-off butto
 
   const effectCleanups = [];
   try {
-    new Function(clientSource)();
+    const executedRemote = [];
+    loadDockClient(clientSource, executedRemote);
     assert.ok(loadedEntry && typeof loadedEntry.factory === 'function', 'client.js should register module loader entry');
 
     const mockReact = {
@@ -1010,8 +1240,12 @@ test('14. client.js registers all 11 tool rows, OrchestratorDock power-off butto
     const registeredSlots = [];
     const registeredLocales = [];
     const listeners = new Map();
-    const executedRemote = [];
     const mockCtx = {
+      inject(deps) {
+        if (deps.includes('remote.commands')) {
+          assert.ok(deps.includes('remote'), 'client.js must inject both remote and remote.commands before reading remote.commands');
+        }
+      },
       locale: {
         register(ns, dict) {
           registeredLocales.push({ ns, dict });
@@ -1048,25 +1282,6 @@ test('14. client.js registers all 11 tool rows, OrchestratorDock power-off butto
         if (!listeners.has(eventName)) listeners.set(eventName, new Set());
         listeners.get(eventName).add(fn);
         return () => listeners.get(eventName)?.delete(fn);
-      },
-      inject(deps, fn) {
-        if (Array.isArray(deps) && deps.includes('remote.commands')) {
-          assert.ok(deps.includes('remote'), 'client.js must inject both remote and remote.commands before reading remote.commands');
-          fn({
-            remote: {
-              commands: {
-                execute: async (sid, line) => {
-                  executedRemote.push([sid, line]);
-                  return { ok: true, value: { result: { kind: 'success' } } };
-                },
-              },
-            },
-            effect: (cb) => {
-              const d = cb();
-              if (typeof d === 'function') effectCleanups.push(d);
-            },
-          });
-        }
       },
     };
 
@@ -1226,6 +1441,12 @@ test('14. client.js registers all 11 tool rows, OrchestratorDock power-off butto
       }),
       t: (k) => k,
     });
+    assert.equal(dockSlot.component({
+      sessionId: 'sess-dock-1',
+      useSession: () => false,
+      useProjection: (key) => key === 'agentPreset' ? 'standard' : { enabled: true },
+      t: (k) => k,
+    }), null, 'Standard mode hides both stale projections and feedback');
     const activeText = collectText(activeRender);
     assert.match(activeText, /planning/);
     assert.match(activeText, /workbuddy.*gemini-4-carbon.*High/);
@@ -1634,9 +1855,11 @@ test('19. host /api/dsh-antigravity/models route and OrchestratorDock model/reas
     };
 
     try {
-      new Function(clientSource)();
+      const executedRemote = [];
+      loadDockClient(clientSource, executedRemote);
 
       // Stateful mock React to drive dropdown open -> model pick -> reasoning effort pick
+      const effects = [];
       let stateSlots = [];
       let stateCursor = 0;
       let refSlots = [];
@@ -1657,7 +1880,7 @@ test('19. host /api/dsh-antigravity/models route and OrchestratorDock model/reas
           };
           return [stateSlots[idx], setter];
         },
-        useEffect: () => {},
+        useEffect: (effect) => effects.push(effect),
         useRef: (init) => {
           const idx = refCursor++;
           if (!(idx in refSlots)) refSlots[idx] = { current: init };
@@ -1671,7 +1894,6 @@ test('19. host /api/dsh-antigravity/models route and OrchestratorDock model/reas
       });
 
       const registeredSlots = [];
-      const executedRemote = [];
       const catalogGroups = httpRes.value.groups;
       let catalogCalls = 0;
 
@@ -1696,19 +1918,6 @@ test('19. host /api/dsh-antigravity/models route and OrchestratorDock model/reas
         effect: (fn) => fn() || (() => {}),
         on: () => () => {},
         inject(deps, fn) {
-          if (Array.isArray(deps) && deps.includes('remote.commands')) {
-            fn({
-              remote: {
-                commands: {
-                  execute: async (sid, line) => {
-                    executedRemote.push([sid, line]);
-                    return { ok: true, value: { result: { kind: 'success' } } };
-                  },
-                },
-              },
-              effect: () => () => {},
-            });
-          }
           if (Array.isArray(deps) && deps.includes('remote.session')) {
             fn({
               remote: {
@@ -1748,13 +1957,14 @@ test('19. host /api/dsh-antigravity/models route and OrchestratorDock model/reas
         return collectText(node.children ?? node.props?.children);
       };
 
-      const renderDock = (running) => {
+      const renderDock = (running, agentPreset = 'antigravity', sessionId = 'dock-picker-sess') => {
+        effects.length = 0;
         stateCursor = 0;
         refCursor = 0;
         return dockSlot.component({
-          sessionId: 'dock-picker-sess',
-          useSession: () => running,
-          useProjection: () => ({
+          sessionId,
+          useSession: (select) => select({ running }),
+          useProjection: (key) => key === 'agentPreset' ? agentPreset : key === ORCHESTRATOR_PROJECTION_KEY && ({
             enabled: true,
             phase: 'planning',
             planner: PLANNER_ROUTE,
@@ -1864,6 +2074,19 @@ test('19. host /api/dsh-antigravity/models route and OrchestratorDock model/reas
         'dock-picker-sess',
         '/orchestrator set planner deepseek-official/deepseek-pro',
       ]);
+
+      // Switching presets must not leave an open picker in a retained dock.
+      const openPicker = findElements(renderDock(false), 'button').find((b) => b.props?.['data-role'] === 'planner');
+      openPicker.props.onClick({});
+      const hasPicker = (tree) => findElements(tree, 'div').some((el) => el.props?.className === 'antigravity-orch-menu-shell');
+      assert.equal(hasPicker(renderDock(false)), true);
+      const hookCounts = [stateCursor, refCursor, effects.length];
+      assert.equal(hasPicker(renderDock(false, 'antigravity', 'other-session')), false);
+      assert.equal(renderDock(false, 'standard'), null);
+      assert.deepEqual([stateCursor, refCursor, effects.length], hookCounts);
+      const cleanups = effects.map((effect) => effect());
+      assert.equal(hasPicker(renderDock(false)), false);
+      for (const cleanup of cleanups) cleanup?.();
 
       // 6. While running, route triggers stay visible & click-disabled
       const runningTree = renderDock(true);

@@ -14,6 +14,7 @@ const releases = {
   '0.8.10': 'f33d85d7d1d3d61cb31586aaa60d84989b75c57c',
   '0.9.0': 'cd311518651bb8a67a4f4090aa030e95cb001c47',
   '0.9.1': '185ce37d7d357c11ef6a94f4d587b93c3305cd81',
+  '0.9.2': 'fd67229729e86621a7fcc36df4c44d1132af7b4b',
 };
 const latest = Object.keys(releases).at(-1);
 // Before release preparation, exercise the next module namespace in the temporary

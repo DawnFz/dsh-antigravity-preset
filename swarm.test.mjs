@@ -767,6 +767,119 @@ test('8. swarm-approval.js governs worker approval requests under delegate-root,
   }
 });
 
+/** Simulate a committed preset round trip while the original scope still exists. */
+async function restartSwarm(h, agent) {
+  for (const agentPreset of ['standard', 'antigravity']) {
+    agent.session.append('agent-preset/selected', { agentPreset });
+    assert.equal(h.readState(agent.session).enabled, false);
+  }
+  assert.equal((await h.runCommand(agent, '/swarm on New team')).result.kind, 'success');
+}
+
+test('preset switch cancels Swarm startup before its first config or kickoff', async () => {
+  const h = await createSwarmHarness();
+  try {
+    const { session, agent } = await h.registerCoordinator('swarm-pending-start');
+    for (const command of ['/swarm on', '/swarm Investigate a failure']) {
+      const pending = h.runCommand(agent, command);
+      session.append('agent-preset/selected', { agentPreset: 'standard' });
+      session.append('agent-preset/selected', { agentPreset: 'antigravity' });
+      const seq = session.seq;
+      assert.equal((await pending).result.kind, 'error');
+      assert.equal(session.seq, seq);
+      assert.equal(h.readState(session).enabled, false);
+      assert.deepEqual(agent._steered, []);
+      assert.deepEqual(agent._followedUp, []);
+    }
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('preset round trip rolls back a late activation instead of adding a stale worker', { timeout: 10000 }, async () => {
+  const h = await createSwarmHarness();
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  try {
+    const { session, agent } = await h.registerCoordinator('swarm-pending-spawn');
+    await h.runCommand(agent, '/swarm on');
+    const start = h.app.subagents.startActivation;
+    h.app.subagents.startActivation = async spec => {
+      const activation = await start(spec);
+      started.resolve(activation);
+      await release.promise;
+      return activation;
+    };
+    const pending = h.callSwarmTool('swarm', { action: 'add', name: 'late', n: 2, brief: 'Investigate' }, agent);
+    const worker = await started.promise;
+    await restartSwarm(h, agent);
+    const seq = session.seq;
+    release.resolve();
+    await assert.rejects(pending, /no longer available/);
+    assert.equal(session.seq, seq);
+    assert.deepEqual(h.readState(session).members, {});
+    assert.equal(h.activations.length, 1);
+    assert.deepEqual(h.disposedActivations, [worker.childId]);
+    assert.equal(h.liveAgents.has(worker.childId), false);
+    await h.callSwarmTool('swarm', { action: 'add', name: 'late-1', brief: 'Retry' }, agent);
+    assert.equal(h.readState(session).members['late-1'].state, 'working');
+  } finally {
+    release.resolve();
+    await h.cleanup();
+  }
+});
+
+test('preset round trip stops stale approvals, message delivery and worker teardown from affecting a new team', { timeout: 10000 }, async () => {
+  const h = await createSwarmHarness();
+  const resume = Promise.withResolvers();
+  try {
+    const { session, agent } = await h.registerCoordinator('swarm-pending-calls');
+    await h.runCommand(agent, '/swarm on');
+    await h.callSwarmTool('swarm', { action: 'add', name: 'team', n: 2, brief: 'Inspect' }, agent);
+    const first = h.liveAgents.get(h.readState(session).members['team-1'].sessionId);
+    const approving = Promise.withResolvers();
+    const sending = Promise.withResolvers();
+    const closing = Promise.withResolvers();
+    const approval = h.app.waterfall(scopeTarget(first, first), 'approval/request', {
+      agent: first, toolName: 'edit_file', callId: 'old-call', signal: new AbortController().signal,
+    }, async () => {
+      approving.resolve();
+      await resume.promise;
+      return 'unavailable';
+    });
+    const send = h.app.subagents.sendMessage;
+    h.app.subagents.sendMessage = async (...args) => {
+      const result = await send(...args);
+      sending.resolve();
+      await resume.promise;
+      return result;
+    };
+    const post = h.callSwarmTool('swarm_post', { message: '@all test' }, agent);
+    await Promise.all([approving.promise, sending.promise]);
+    first.whenIdle = () => { closing.resolve(); return resume.promise; };
+    const off = h.runCommand(agent, '/swarm off');
+    await closing.promise;
+    await restartSwarm(h, agent);
+    const seq = session.seq;
+    resume.resolve();
+    await assert.rejects(post, /no longer available/);
+    assert.equal(await approval, 'unavailable');
+    assert.equal((await off).result.kind, 'error');
+    assert.equal(session.seq, seq);
+    const state = h.readState(session);
+    assert.equal(state.enabled, true);
+    assert.deepEqual(state.approvals, []);
+    assert.deepEqual(state.members, {});
+    assert.equal(state.posts.length, 1);
+    assert.equal(h.rootApprovals.length, 0);
+    assert.equal(h.sentMessages.length, 1);
+    assert.equal(h.interrupted.length, 1);
+  } finally {
+    resume.resolve();
+    await h.cleanup();
+  }
+});
+
 test('9. swarm.js zero leakedServices, subagent turn lifecycle, and cordis.patch.yml validation', async () => {
   const h = await createSwarmHarness();
   try {
@@ -847,7 +960,27 @@ test('10. client.js Phase 3 Swarm UI registers tools, SwarmDock, sidebar tab, an
   let forcedGraphFilter = null;
 
   try {
-    new Function(clientSource)();
+    const executedRemote = [];
+    const fallbackCalls = [];
+    const requests = [];
+    const presets = new Set();
+    const available = ['orchestrator', 'swarm'];
+    const reply = (body, status = 200) => ({ ok: status === 200, status, json: async () => body });
+    const directory = (names) => reply({ ok: true, value: { commands: names.map((name) => ({ name })) } });
+    const success = (text) => reply({ ok: true, value: { name: 'swarm', result: { kind: 'success', text } } });
+    let listCommands = () => directory(available);
+    let runCommand = () => success('done');
+    new Function('fetch', clientSource)(async (url, init) => {
+      assert.equal(init.method, 'POST');
+      const { sessionId, line } = JSON.parse(init.body);
+      if (url === 'api/dsh-antigravity/commands') {
+        requests.push(sessionId);
+        return listCommands(sessionId);
+      }
+      assert.equal(url, 'api/dsh-antigravity/command');
+      executedRemote.push([sessionId, line]);
+      return runCommand(sessionId, line);
+    });
     const mockReact = {
       createElement: (type, props, ...children) => ({
         type,
@@ -879,7 +1012,6 @@ test('10. client.js Phase 3 Swarm UI registers tools, SwarmDock, sidebar tab, an
     const registeredSources = [];
     const sidebarTabs = [];
     const openedTabs = [];
-    const executedRemote = [];
     const listeners = new Map();
 
     const mockCtx = {
@@ -917,9 +1049,14 @@ test('10. client.js Phase 3 Swarm UI registers tools, SwarmDock, sidebar tab, an
         if (Array.isArray(deps) && deps.includes('remote.commands') && deps.includes('remote')) {
           fn({
             remote: {
+              $on(event, listener) {
+                assert.equal(event, 'agent-preset/selected');
+                presets.add(listener);
+                return () => presets.delete(listener);
+              },
               commands: {
                 execute: async (sid, line) => {
-                  executedRemote.push([sid, line]);
+                  fallbackCalls.push([sid, line]);
                   return { ok: true, value: { result: { kind: 'success' } } };
                 },
               },
@@ -1053,12 +1190,31 @@ test('10. client.js Phase 3 Swarm UI registers tools, SwarmDock, sidebar tab, an
     const dockActive = swarmDock.component({
       sessionId: 'sw-2',
       useSession: () => false,
-      useProjection: (key) => (key === 'antigravitySwarm' ? sampleSwarm : null),
+      useProjection: (key) => (key === projectionsMod.SWARM_PROJECTION_KEY ? sampleSwarm : null),
       t: (k) => k,
     });
+    const renderSwarm = (slot, sessionId, agentPreset, state = null) => slot.component({
+      sessionId,
+      useSession: () => false,
+      useProjection: (key) => key === 'agentPreset' ? agentPreset : key === projectionsMod.SWARM_PROJECTION_KEY ? state : null,
+      t: (k) => k,
+    });
+    for (const slot of [swarmDock, sidebarBody]) {
+      assert.equal(renderSwarm(slot, 'sw-1', 'standard', sampleSwarm), null);
+      for (const preset of ['antigravity', null, undefined]) {
+        assert.ok(renderSwarm(slot, 'sw-2', preset, sampleSwarm));
+      }
+    }
     const dockBtns = findElements(dockActive, 'button');
     const panelBtn = dockBtns.find((b) => collectText(b).trim() === 'panel');
     assert.ok(panelBtn);
+    const running = swarmDock.component({
+      sessionId: 'sw-2', useSession: () => true,
+      useProjection: key => key === 'agentPreset' ? 'antigravity' : sampleSwarm, t: key => key,
+    });
+    const disabled = findElements(running, 'button');
+    assert.equal(disabled.length, dockBtns.length);
+    assert.ok(disabled.every(button => button.props.disabled));
     panelBtn.props.onClick();
     assert.deepEqual(openedTabs, [['sw-2', 'antigravity-swarm']]);
 
@@ -1103,14 +1259,14 @@ test('10. client.js Phase 3 Swarm UI registers tools, SwarmDock, sidebar tab, an
       },
       t: (k) => k,
     });
-    assert.deepEqual(panelKeys, new Set([projectionsMod.SWARM_PROJECTION_KEY, projectionsMod.ORCHESTRATOR_PROJECTION_KEY]));
+    assert.deepEqual(panelKeys, new Set(['agentPreset', projectionsMod.SWARM_PROJECTION_KEY, projectionsMod.ORCHESTRATOR_PROJECTION_KEY]));
     assert.match(collectText(boardView), /Please inspect auth\.js/);
 
     // Members tab + Kill button
     forcedPanelTab = 'members';
     const membersView = sidebarBody.component({
       sessionId: 'sw-2',
-      useProjection: (key) => (key === 'antigravitySwarm' ? sampleSwarm : null),
+      useProjection: (key) => (key === projectionsMod.SWARM_PROJECTION_KEY ? sampleSwarm : null),
       t: (k) => k,
     });
     assert.match(collectText(membersView), /@reviewer/);
@@ -1124,7 +1280,7 @@ test('10. client.js Phase 3 Swarm UI registers tools, SwarmDock, sidebar tab, an
     forcedPanelTab = 'graph';
     const graphView = sidebarBody.component({
       sessionId: 'sw-2',
-      useProjection: (key) => (key === 'antigravitySwarm' ? sampleSwarm : null),
+      useProjection: (key) => (key === projectionsMod.SWARM_PROJECTION_KEY ? sampleSwarm : null),
       t: (k) => k,
     });
     const svgs = findElements(graphView, 'svg');
@@ -1201,7 +1357,7 @@ test('10. client.js Phase 3 Swarm UI registers tools, SwarmDock, sidebar tab, an
     forcedPanelTab = 'board';
     const multiBoard = sidebarBody.component({
       sessionId: 'sw-3',
-      useProjection: (key) => (key === 'antigravitySwarm' ? multiSwarm : null),
+      useProjection: (key) => (key === projectionsMod.SWARM_PROJECTION_KEY ? multiSwarm : null),
       t: (k) => k,
     });
     const multiBoardText = collectText(multiBoard);
@@ -1230,7 +1386,7 @@ test('10. client.js Phase 3 Swarm UI registers tools, SwarmDock, sidebar tab, an
     forcedPanelTab = 'members';
     const multiMembers = sidebarBody.component({
       sessionId: 'sw-3',
-      useProjection: (key) => (key === 'antigravitySwarm' ? multiSwarm : null),
+      useProjection: (key) => (key === projectionsMod.SWARM_PROJECTION_KEY ? multiSwarm : null),
       t: (k) => k,
     });
     const multiMembersText = collectText(multiMembers);
@@ -1256,7 +1412,7 @@ test('10. client.js Phase 3 Swarm UI registers tools, SwarmDock, sidebar tab, an
     forcedGraphFilter = 'default';
     const defaultFilteredGraph = sidebarBody.component({
       sessionId: 'sw-3',
-      useProjection: (key) => (key === 'antigravitySwarm' ? multiSwarm : null),
+      useProjection: (key) => (key === projectionsMod.SWARM_PROJECTION_KEY ? multiSwarm : null),
       t: (k) => k,
     });
     const defaultSvg = findElements(defaultFilteredGraph, 'svg').find((s) => s.props?.role === 'img');
@@ -1266,7 +1422,7 @@ test('10. client.js Phase 3 Swarm UI registers tools, SwarmDock, sidebar tab, an
     forcedGraphFilter = 'all';
     const multiGraph = sidebarBody.component({
       sessionId: 'sw-3',
-      useProjection: (key) => (key === 'antigravitySwarm' ? multiSwarm : null),
+      useProjection: (key) => (key === projectionsMod.SWARM_PROJECTION_KEY ? multiSwarm : null),
       t: (k) => k,
     });
     const mainSvg = findElements(multiGraph, 'svg').find((s) => s.props?.role === 'img');
@@ -1337,6 +1493,7 @@ test('10. client.js Phase 3 Swarm UI registers tools, SwarmDock, sidebar tab, an
     assert.deepEqual(await agSource.candidates({ sessionId: 'sw-2' }, { position: 'inline', query: '' }), []);
     const allCandidates = await agSource.candidates({ sessionId: 'sw-2' }, { position: 'leading', query: '' });
     assert.deepEqual(allCandidates.map((c) => c.name), ['orchestrator', 'swarm']);
+    assert.notEqual(allCandidates[0].value, allCandidates[1].value);
     for (const candidate of allCandidates) {
       assert.equal(candidate.section, 'cmdSection');
       assert.equal(candidate.label, 'cmdLabel');
@@ -1348,24 +1505,152 @@ test('10. client.js Phase 3 Swarm UI registers tools, SwarmDock, sidebar tab, an
     }
     const filteredCandidates = await agSource.candidates({ sessionId: 'sw-2' }, { position: 'leading', query: 'sw' });
     assert.deepEqual(filteredCandidates.map((c) => c.name), ['swarm']);
+    assert.equal(filteredCandidates[0].value, allCandidates[1].value);
 
     const beforeRemoteCount = executedRemote.length;
-    const pickOutcome = agSource.onPick({ session: { sessionId: 'sw-pick' }, candidate: allCandidates[1] });
+    const first = { sessionId: 'sw-2' };
+    const second = { sessionId: 'sw-3' };
+    const candidates = (session = first, signal) => agSource.candidates(session, { position: 'leading', query: '', signal });
+    const pick = (candidate, session = first) => agSource.onPick({ session, candidate });
+    const space = (session = first) => agSource.matchSpace(session, '/orchestrator');
+    const enter = (session = first) => agSource.matchEnter(session, '/swarm status');
+    const switchPreset = () => { for (const listener of presets) listener(first.sessionId, 'standard'); };
+    const reset = () => { for (const listener of listeners.get('connection/reset') ?? []) listener(); };
+    const feedback = (session = first) => renderSwarm(swarmDock, session.sessionId, 'antigravity');
+    assert.equal(space(second), undefined, 'No optimistic cold claims');
+    assert.equal(pick(allCandidates[1], second), undefined, 'A candidate cannot cross sessions');
+    const pickOutcome = pick(allCandidates[1]);
     assert.equal(pickOutcome.claim.name, 'swarm');
     assert.equal(pickOutcome.claim.token, '/swarm ');
     assert.equal((await pickOutcome.claim.submit('status')).kind, 'success');
-
-    const spaceOutcome = agSource.matchSpace({ sessionId: 'sw-space' }, '/orchestrator');
+    const spaceOutcome = space();
     assert.equal(spaceOutcome.claim.name, 'orchestrator');
     assert.equal(spaceOutcome.claim.token, '/orchestrator ');
-
-    const enterOutcome = await agSource.matchEnter({ sessionId: 'sw-enter' }, '/swarm status');
+    const enterOutcome = await enter(second);
     assert.equal(enterOutcome.claim.name, 'swarm');
     assert.equal((await enterOutcome.claim.submit('status')).kind, 'success');
     assert.deepEqual(executedRemote.slice(beforeRemoteCount), [
-      ['sw-pick', '/swarm status'],
-      ['sw-enter', '/swarm status'],
+      ['sw-2', '/swarm status'],
+      ['sw-3', '/swarm status'],
     ]);
+    assert.ok(feedback() && feedback(second));
+    switchPreset();
+    assert.equal(feedback(), null);
+    assert.ok(feedback(second));
+    assert.equal(space(), undefined);
+    assert.ok(space(second));
+    assert.deepEqual(await candidates({}), []);
+    assert.equal(await agSource.matchEnter(first, '/other'), undefined);
+    listCommands = () => directory([]);
+    assert.deepEqual(await candidates(), []);
+    assert.equal(await enter(), undefined);
+    assert.equal(await agSource.matchClaim(first, '/swarm'), undefined);
+    assert.equal(space(), undefined);
+
+    // One shared directory request must survive cancellation of just one consumer.
+    const pending = Promise.withResolvers();
+    listCommands = () => pending.promise;
+    const beforeWarm = requests.length;
+    const cancelled = new AbortController();
+    agSource.warm(first);
+    const aborted = candidates(first, cancelled.signal);
+    const fresh = candidates();
+    const restored = agSource.matchClaim(first, '/swarm');
+    const concurrentEnter = enter();
+    const abortedClaim = agSource.matchClaim(first, '/swarm', cancelled.signal);
+    cancelled.abort();
+    await assert.rejects(abortedClaim, { name: 'AbortError' });
+    assert.deepEqual(await aborted, []);
+    pending.resolve(directory(available));
+    const freshCandidates = await fresh;
+    assert.equal((await restored).name, 'swarm');
+    assert.equal((await concurrentEnter).claim.name, 'swarm');
+    assert.deepEqual(requests.slice(beforeWarm), [first.sessionId]);
+    assert.equal(pick(allCandidates[1]), undefined, 'Old picks stay invalid after reactivation');
+    assert.equal((await pickOutcome.claim.submit('status')).kind, 'error');
+    assert.equal(executedRemote.length, beforeRemoteCount + 2);
+    assert.ok(pick(freshCandidates[1]));
+
+    // In-flight responses from previous generations cannot renew claims or feedback.
+    for (const [invalidate, replyLate] of [
+      [switchPreset, () => reply({ ok: false, error: { code: 'late', message: 'stale error' } })],
+      [switchPreset, () => reply({}, 404)],
+      [reset, () => success('stale success')],
+    ]) {
+      const staleList = Promise.withResolvers();
+      const staleCommand = Promise.withResolvers();
+      const staleClaim = space().claim;
+      listCommands = () => staleList.promise;
+      runCommand = () => staleCommand.promise;
+      const lookup = candidates();
+      const sending = staleClaim.submit('status');
+      const off = findElements(renderSwarm(swarmDock, first.sessionId, 'antigravity', sampleSwarm), 'button')
+        .find((button) => button.props?.title === 'turnOff');
+      const closing = off.props.onClick();
+      invalidate();
+      staleList.resolve(directory(available));
+      staleCommand.resolve(replyLate());
+      assert.deepEqual(await lookup, []);
+      assert.equal((await sending).kind, 'error');
+      await closing;
+      assert.equal(feedback(), null);
+      assert.equal(space(), undefined);
+      listCommands = () => directory(available);
+      await candidates();
+      assert.ok(space());
+    }
+    assert.equal(space(second), undefined);
+    assert.equal(feedback(second), null);
+
+    const obsolete = Promise.withResolvers();
+    listCommands = () => obsolete.promise;
+    const oldClaim = space().claim;
+    const oldSwarm = agSource.matchSpace(first, '/swarm').claim;
+    const oldRequest = candidates();
+    assert.equal(space(), undefined, 'Space cannot use the previous list during a pending refresh');
+    const staleSuccess = Promise.withResolvers();
+    runCommand = () => staleSuccess.promise;
+    const oldSending = oldSwarm.submit('status');
+    runCommand = () => reply({ ok: false, error: { code: 'antigravity/unknown-command', message: 'unavailable' } });
+    assert.equal((await oldClaim.submit('off')).kind, 'error');
+    obsolete.resolve(directory(available));
+    staleSuccess.resolve(success('outdated'));
+    assert.equal((await oldSending).kind, 'error');
+    assert.deepEqual(await oldRequest, []);
+    assert.equal(space(), undefined);
+    assert.equal(feedback(), null);
+    const beforeRetry = executedRemote.length;
+    assert.equal((await oldClaim.submit('off')).kind, 'error');
+    assert.equal(executedRemote.length, beforeRetry);
+    assert.deepEqual(fallbackCalls, []);
+
+    for (const fail of [
+      () => reply({}, 503),
+      () => reply({ ok: true, value: {} }),
+      () => { throw new TypeError('Invalid URL'); },
+      () => { throw new Error('offline'); },
+    ]) {
+      listCommands = () => directory(available);
+      await candidates();
+      assert.ok(space());
+      listCommands = fail;
+      assert.deepEqual(await candidates(), []);
+      assert.equal(space(), undefined);
+      await assert.rejects(enter(), 'Directory errors must preserve the draft');
+      await assert.rejects(agSource.matchClaim(first, '/swarm'));
+    }
+    assert.deepEqual(fallbackCalls, []);
+    listCommands = () => directory(['swarm']);
+    const rejected = { kind: 'error', text: 'Preset changed' };
+    runCommand = () => reply({ ok: true, value: { name: 'swarm', result: rejected } });
+    assert.deepEqual(await (await enter()).claim.submit('on'), rejected);
+    for (const unavailable of [() => reply({}, 404), () => { throw new TypeError('Invalid URL'); }]) {
+      runCommand = unavailable;
+      const { claim } = await enter();
+      assert.equal(space(), undefined);
+      assert.equal((await claim.submit('status')).kind, 'success');
+    }
+    assert.deepEqual(fallbackCalls, Array(2).fill([first.sessionId, '/swarm status']));
 
     assert.equal(stateOverrideIndex >= 0, true);
   } finally {
@@ -1822,7 +2107,7 @@ test('19. client.js Swarm Members panel renders paused status and verifier role 
     };
     const rendered = sidebarBody.component({
       sessionId: 'ui-role-sess',
-      useProjection: (key) => (key === 'antigravitySwarm' ? {
+      useProjection: (key) => (key === projectionsMod.SWARM_PROJECTION_KEY ? {
         enabled: true,
         title: 'UI Test',
         defaultWorktree: false,
@@ -1994,7 +2279,7 @@ test('20. client.js SwarmGraphCanvas defaults to radial with readable focus came
       refCursor = 0;
       return expandTree(sidebarBody.component({
         sessionId: 'large-graph-sess',
-        useProjection: (key) => (key === 'antigravitySwarm' ? largeSwarm : null),
+        useProjection: (key) => (key === projectionsMod.SWARM_PROJECTION_KEY ? largeSwarm : null),
         t: (k) => k,
       }));
     };
@@ -2440,7 +2725,7 @@ test('25. client.js SwarmDock truncates 35-char titles without squishing stats a
     const dockTree = expandTree(swarmDock.component({
       sessionId: 'dock-truncate-sess',
       useSession: () => false,
-      useProjection: (key) => (key === 'antigravitySwarm' ? cluster24 : null),
+      useProjection: (key) => (key === projectionsMod.SWARM_PROJECTION_KEY ? cluster24 : null),
       t: (k) => k,
     }));
     const badgeSpan = findElements(dockTree, 'span').find((s) => String(s.props?.className || '').includes('antigravity-swarm-dock-badge'));
@@ -2456,7 +2741,7 @@ test('25. client.js SwarmDock truncates 35-char titles without squishing stats a
       refCursor = 0;
       return expandTree(sidebarBody.component({
         sessionId: 'graph-scheme-c-sess',
-        useProjection: (key) => (key === 'antigravitySwarm' ? cluster24 : null),
+        useProjection: (key) => (key === projectionsMod.SWARM_PROJECTION_KEY ? cluster24 : null),
         t: (k) => k,
       }));
     };

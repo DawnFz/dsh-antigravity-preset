@@ -1,6 +1,6 @@
 {
   "name": "dsh-antigravity-preset",
-  "version": "0.9.2",
+  "version": "0.9.3",
   "description": "Google Antigravity 行为规范与工具集，支持双模型 Orchestrator、原生 Swarm 协作与 9 段式压缩。",
   "icon": "./icon.svg",
   "keywords": [
@@ -24,27 +24,27 @@
     "dsh": "^0.4.0-rc.1"
   },
   "exports": {
-    ".": "./runtime-0.9.2/index.js",
-    "./prompt": "./runtime-0.9.2/prompt-text.js",
+    ".": "./runtime-0.9.3/index.js",
+    "./prompt": "./runtime-0.9.3/prompt-text.js",
     "./client": "./client.js",
-    "./compaction": "./runtime-0.9.2/compaction.js",
-    "./sections": "./runtime-0.9.2/sections.js",
+    "./compaction": "./runtime-0.9.3/compaction.js",
+    "./sections": "./runtime-0.9.3/sections.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json",
-    "./orchestrator": "./runtime-0.9.2/orchestrator.js",
-    "./swarm": "./runtime-0.9.2/swarm.js",
-    "./swarm-worktree": "./runtime-0.9.2/swarm-worktree.js",
-    "./swarm-approval": "./runtime-0.9.2/swarm-approval.js",
-    "./projections": "./runtime-0.9.2/projections.js",
-    "./llm-routes": "./runtime-0.9.2/llm-routes.js",
-    "./tools": "./runtime-0.9.2/tools.js",
-    "./adapters": "./runtime-0.9.2/adapters.js"
+    "./orchestrator": "./runtime-0.9.3/orchestrator.js",
+    "./swarm": "./runtime-0.9.3/swarm.js",
+    "./swarm-worktree": "./runtime-0.9.3/swarm-worktree.js",
+    "./swarm-approval": "./runtime-0.9.3/swarm-approval.js",
+    "./projections": "./runtime-0.9.3/projections.js",
+    "./llm-routes": "./runtime-0.9.3/llm-routes.js",
+    "./tools": "./runtime-0.9.3/tools.js",
+    "./adapters": "./runtime-0.9.3/adapters.js"
   },
   "files": [
     "client.js",
-    "runtime-0.9.2/*.js",
+    "runtime-0.9.3/*.js",
     "cordis.patch.yml",
     "skills/*/SKILL.md",
     "locale/*.json",

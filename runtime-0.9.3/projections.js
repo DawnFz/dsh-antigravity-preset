@@ -8,9 +8,10 @@
  */
 
 // Retained agents still own the old key. Version the derived view, never the persisted events below.
-const ORCHESTRATOR_STATE_VERSION = 5;
+const ORCHESTRATOR_STATE_VERSION = 6;
 export const ORCHESTRATOR_PROJECTION_KEY = `antigravityOrchestratorV${ORCHESTRATOR_STATE_VERSION}`;
-export const SWARM_PROJECTION_KEY = 'antigravitySwarm';
+const SWARM_STATE_VERSION = 3;
+export const SWARM_PROJECTION_KEY = `antigravitySwarmV${SWARM_STATE_VERSION}`;
 
 export const DEFAULT_COMPACT_TOKENS = 375000;
 export const DEFAULT_COMPACT_RATIO = 0.6;
@@ -44,6 +45,50 @@ function createRouteSchema(zod) {
     model: zod.string().min(1),
     reasoningEffort: zod.string().min(1).optional(),
   }).strict();
+}
+
+/** An unrecorded session may already run the default Antigravity composition. */
+function initialPresetState(header) {
+  return { presetActive: header?.agentPreset == null || header.agentPreset === 'antigravity', presetEpoch: 0 };
+}
+
+/** Keep lifecycle metadata in checkpoints, not in either client view. */
+function presetStateShape(zod) {
+  return { presetActive: zod.boolean(), presetEpoch: zod.number().int().nonnegative() };
+}
+
+/** Only leaving invalidates work: the first turn can merely record the current preset. */
+function selectPreset(state, event, disable) {
+  const preset = event.data?.agentPreset;
+  if (typeof preset !== 'string' || !preset) return state;
+  const presetActive = preset === 'antigravity';
+  if (presetActive === state.presetActive) return state;
+  if (presetActive) return { ...state, presetActive };
+  return { ...disable(state), presetActive, presetEpoch: state.presetEpoch + 1 };
+}
+
+/** Clear transient planning state while retaining route and compaction preferences. */
+function disableOrchestrator(state) {
+  return {
+    ...state,
+    enabled: false,
+    phase: 'off',
+    expectedRoute: null,
+    mutatedThisTurn: false,
+    reviewedThisTurn: false,
+    fastTrackThisTurn: false,
+    activePlan: null,
+    activeReplanTriggers: [],
+    planCompacted: false,
+    lastTransition: state.enabled
+      ? { kind: 'config', reason: 'disabled', from: state.phase, to: 'off' }
+      : state.lastTransition,
+  };
+}
+
+/** A new preset generation must not address workers from the previous one. */
+function disableSwarm(state) {
+  return { ...state, enabled: false, members: {}, posts: [], totalPosts: 0, approvals: [] };
 }
 
 /**
@@ -331,10 +376,12 @@ export function findShellMutationReason(command, depth = 0) {
 
 /**
  * Create the initial un-enabled Orchestrator state snapshot.
+ * @param header - optional immutable session metadata.
  * @returns initial projection state object.
  */
-export function createInitialOrchestratorState() {
+export function createInitialOrchestratorState(header) {
   return {
+    ...initialPresetState(header),
     enabled: false,
     phase: 'off',
     planner: null,
@@ -365,6 +412,8 @@ export function createInitialOrchestratorState() {
  * @returns next state snapshot.
  */
 export function foldOrchestratorEvent(state, event) {
+  if (event?.type === 'agent-preset/selected') return selectPreset(state, event, disableOrchestrator);
+  if (!state.presetActive) return state;
   switch (event?.type) {
     case 'turn/start':
       if (
@@ -428,30 +477,11 @@ export function foldOrchestratorEvent(state, event) {
           || data.compactThresholdTokens !== undefined
           || data.compactThresholdRatio !== undefined);
 
-      if (!enabled) {
-        return {
-          ...state,
-          enabled: false,
-          phase: 'off',
-          planner,
-          executor,
-          autoReview,
-          frictionThreshold,
-          compactThresholdTokens,
-          compactThresholdRatio,
-          compactOverridden,
-          expectedRoute: null,
-          mutatedThisTurn: false,
-          reviewedThisTurn: false,
-          fastTrackThisTurn: false,
-          activePlan: null,
-          activeReplanTriggers: [],
-          planCompacted: false,
-          lastTransition: state.enabled
-            ? { kind: 'config', reason: 'disabled', from: state.phase, to: 'off' }
-            : state.lastTransition,
-        };
-      }
+      const configured = {
+        ...state, planner, executor, autoReview, frictionThreshold,
+        compactThresholdTokens, compactThresholdRatio, compactOverridden,
+      };
+      if (!enabled) return disableOrchestrator(configured);
 
       const phase = state.phase === 'off' ? 'planning' : state.phase;
       const expectedRoute = data.expectedRoute !== undefined
@@ -461,20 +491,7 @@ export function foldOrchestratorEvent(state, event) {
         ? { kind: 'config', reason: 'enabled', from: 'off', to: phase }
         : state.lastTransition;
 
-      return {
-        ...state,
-        enabled: true,
-        phase,
-        planner,
-        executor,
-        autoReview,
-        frictionThreshold,
-        compactThresholdTokens,
-        compactThresholdRatio,
-        compactOverridden,
-        expectedRoute,
-        lastTransition,
-      };
+      return { ...configured, enabled: true, phase, expectedRoute, lastTransition };
     }
 
     case ORCHESTRATOR_EVENTS.phase: {
@@ -575,7 +592,7 @@ export function readOrchestratorStateFromSession(session) {
     ? session.snapshotEvents()
     : (Array.isArray(session?.events) ? session.events : null);
   if (!Array.isArray(events)) {
-    return createInitialOrchestratorState();
+    return createInitialOrchestratorState(session?.header);
   }
   const len = events.length;
   const lastSeq = len > 0 ? events[len - 1]?.seq : undefined;
@@ -585,7 +602,7 @@ export function readOrchestratorStateFromSession(session) {
   }
 
   let startIndex = 0;
-  let state = createInitialOrchestratorState();
+  let state = createInitialOrchestratorState(session.header);
   if (
     cached
     && len > cached.length
@@ -628,6 +645,7 @@ export function createOrchestratorProjection(zod) {
     .nullable();
 
   const stateSchema = zod.object({
+    ...presetStateShape(zod),
     enabled: zod.boolean(),
     phase: phaseSchema,
     planner: routeSchema.nullable(),
@@ -689,7 +707,7 @@ export function createOrchestratorProjection(zod) {
 }
 
 /**
- * Build the `antigravitySwarm` session projection definition using host `zod`.
+ * Build the versioned Swarm session projection definition using host `zod`.
  * Folds Swarm config, member roster, bounded message board posts, and approval audit records.
  * @param zod - `z` exported by host `zod`.
  * @returns DSH session projection definition.
@@ -743,20 +761,18 @@ export function createSwarmProjection(zod) {
 
   return {
     key: SWARM_PROJECTION_KEY,
-    stateVersion: 2,
-    stateSchema: swarmStateSchema,
-    init: () => ({
-      enabled: false,
+    stateVersion: SWARM_STATE_VERSION,
+    stateSchema: swarmStateSchema.extend(presetStateShape(zod)),
+    init: (header) => disableSwarm({
+      ...initialPresetState(header),
       title: '',
       defaultWorktree: false,
       maxWorkers: 8,
       approvalPolicy: 'delegate-root',
-      members: {},
-      posts: [],
-      totalPosts: 0,
-      approvals: [],
     }),
     apply: (state, event) => {
+      if (event.type === 'agent-preset/selected') return selectPreset(state, event, disableSwarm);
+      if (!state.presetActive) return state;
       switch (event.type) {
         case SWARM_EVENTS.config: {
           const data = event.data ?? {};
@@ -866,7 +882,7 @@ export function createSwarmProjection(zod) {
     },
     wire: {
       viewSchema: swarmStateSchema,
-      view: (state) => state,
+      view: ({ presetActive, presetEpoch, ...view }) => view,
       summary: false,
     },
   };
@@ -892,6 +908,49 @@ function getAgentScopeChain(agent, scopeChainOfFn) {
     }
   }
   return [agent];
+}
+
+/** Bind pending work to the original live agent, preset scope and selection generation. */
+export function createPresetLifecycle(ctx, scope, readState, disposed) {
+  const scopeKey = scope?.scopeOf?.(ctx);
+  const unavailable = 'Antigravity operation is no longer available in this session.';
+
+  /** Capture before the first await; switching away and back can reuse the same scope. */
+  function capture(agent, signal, requireEnabled = true) {
+    const session = agent.session;
+    const { presetEpoch } = readState(session);
+    /** Check liveness before consulting a potentially disposed projection handle. */
+    function isCurrent() {
+      if (disposed() || signal?.aborted || agent.session !== session || ctx.agents.get(agent.id) !== agent) return false;
+      // DSH rebinds the live scope before committing agent-preset/selected.
+      if (scopeKey !== undefined && !getAgentScopeChain(agent, scope.scopeChainOf).includes(scopeKey)) return false;
+      const state = readState(session);
+      return state.presetActive && state.presetEpoch === presetEpoch && (!requireEnabled || state.enabled);
+    }
+    /** Tools stop immediately; command handlers translate expiry to a normal error. */
+    function assertCurrent() {
+      if (!isCurrent()) throw new Error(unavailable);
+    }
+    return { isCurrent, assertCurrent };
+  }
+
+  /** Slash commands can enable a disabled feature; stale calls return a business error. */
+  function command(handler) {
+    return async (request) => {
+      const guard = capture(request.agent, request.signal, false);
+      try {
+        guard.assertCurrent();
+        const result = await handler(request, guard);
+        guard.assertCurrent();
+        return result;
+      } catch (error) {
+        if (guard.isCurrent()) throw error;
+        return { kind: 'error', text: unavailable };
+      }
+    };
+  }
+
+  return { scopeKey, capture, command };
 }
 
 function resolveMatchingAntigravityCommands(agent, scopeChainOfFn) {

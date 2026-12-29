@@ -1,7 +1,7 @@
 /**
  * Worker approval governance bridge for native Swarm (`dsh-antigravity-preset/swarm`).
  *
- * Audits worker approval requests into `antigravitySwarm.approvals`, optionally
+ * Audits worker approval requests into the Swarm projection, optionally
  * auto-approves read-only tools under `auto-read`, and delegates unanswered
  * worker requests to the active root coordinator turn or posts a board alert.
  * @module dsh-antigravity-preset/swarm-approval
@@ -28,10 +28,10 @@ export const READ_ONLY_TOOLS = new Set([
 /**
  * Subscribe to Cordis `approval/request` waterfall to govern and audit Swarm worker tool approvals.
  * @param ctx - Cordis plugin context.
- * @param deps - `{ resolveRoot, readState, workerNameOf, recordEvent }`.
+ * @param deps - `{ resolveRoot, readState, workerNameOf, recordEvent, capture }`.
  * @returns disposer function returned by `ctx.on`.
  */
-export function registerSwarmApprovalBridge(ctx, { resolveRoot, readState, workerNameOf, recordEvent }) {
+export function registerSwarmApprovalBridge(ctx, { resolveRoot, readState, workerNameOf, recordEvent, capture }) {
   return ctx.on('approval/request', async (req, next) => {
     if (!req?.agent) return next();
     const root = resolveRoot(req.agent);
@@ -39,6 +39,8 @@ export function registerSwarmApprovalBridge(ctx, { resolveRoot, readState, worke
 
     const state = readState(root.session);
     if (!state?.enabled) return next();
+    const guard = capture(root, req.signal);
+    if (!guard.isCurrent()) return next();
 
     const worker = workerNameOf(req.agent, state) ?? req.agent.id;
     const policy = state.approvalPolicy ?? 'delegate-root';
@@ -67,6 +69,7 @@ export function registerSwarmApprovalBridge(ctx, { resolveRoot, readState, worke
     });
 
     let outcome = await next();
+    if (!guard.isCurrent()) return outcome;
     if (outcome === 'unavailable' && (policy === 'delegate-root' || policy === 'auto-read')) {
       const boundary = ctx.agents?.turnBoundaryOf?.(root.session);
       const rootTurnOpen = boundary?.openTurnStartSeq !== null && boundary?.openTurnStartSeq !== undefined;
@@ -80,6 +83,7 @@ export function registerSwarmApprovalBridge(ctx, { resolveRoot, readState, worke
           reason: `[Swarm worker "${worker}"] ${req.reason || 'Requested tool approval'}`,
           signal: req.signal,
         }).catch(() => 'unavailable');
+        if (!guard.isCurrent()) return 'cancelled';
       } else {
         recordEvent(root.session, SWARM_EVENTS.post, {
           id: `post-${randomUUID().slice(0, 8)}`,

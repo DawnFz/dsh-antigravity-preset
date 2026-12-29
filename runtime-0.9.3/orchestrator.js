@@ -36,6 +36,7 @@ import {
   MIN_ORCHESTRATOR_COMPACT_TOKENS,
   ORCHESTRATOR_EVENTS,
   createOrchestratorProjection,
+  createPresetLifecycle,
   findShellMutationReason,
   formatRoute,
   normalizeRoute,
@@ -428,7 +429,6 @@ export async function apply(ctx) {
     resolveHostModule(ctx, '@deepseek-ai/dsh-scope').catch(() => ({})),
   ]);
   const brandString = typeof brandMod?.brandString === 'function' ? brandMod.brandString : (s) => s;
-  const scopeKey = typeof scopeMod?.scopeOf === 'function' ? scopeMod.scopeOf(ctx) : undefined;
   const SessionClass = sessionMod?.Session;
   const appendPluginRecord = sessionMod?.appendPluginRecord;
 
@@ -446,7 +446,8 @@ export async function apply(ctx) {
   }, 'antigravity-orchestrator: lifecycle');
 
   const readState = (session) => projectionHandle.stateOf(session);
-  const isActiveRoot = (agent) => isRootAgent(agent) && readState(agent.session).enabled === true;
+  const lifecycle = createPresetLifecycle(ctx, scopeMod, readState, () => disposed);
+  const isActiveRoot = (agent) => !disposed && isRootAgent(agent) && readState(agent.session).enabled === true;
 
   const resolveRootAgent = (agent) => {
     if (!agent) return undefined;
@@ -509,9 +510,10 @@ export async function apply(ctx) {
     return domain;
   }
 
-  async function ensureTransitionRoute(agent, role, signal) {
+  async function ensureTransitionRoute(agent, role, guard, signal) {
     const state = readState(agent.session);
     const domain = await ensureDefaultsDomain().catch(() => null);
+    if (!guard.isCurrent()) return {};
     const saved = readOrchestratorDefaults(domain);
     const currentRoute = agent.model.current() ? normalizeRoute(agent.model.current()) : null;
     const sessionRoute = state[role] ?? null;
@@ -522,8 +524,10 @@ export async function apply(ctx) {
       currentRoute,
       signal,
     });
+    if (!guard.isCurrent()) return {};
     if (resolved.savedRepair !== undefined && domain) {
       await writeOrchestratorDefaults(domain, { [role]: resolved.savedRepair }).catch(() => {});
+      if (!guard.isCurrent()) return {};
     }
     if (!resolved.route) {
       return { route: sessionRoute ?? currentRoute, notice: null };
@@ -615,7 +619,9 @@ export async function apply(ctx) {
       if (!plan) throw new Error('orchestrator_handoff_to_executor requires a non-empty `plan`');
       if (!state.executor) throw new Error('Orchestrator executor route is not configured');
 
-      const { route: targetExecutor } = await ensureTransitionRoute(exec.agent, 'executor', exec.signal);
+      const guard = lifecycle.capture(exec.agent, exec.signal);
+      const { route: targetExecutor } = await ensureTransitionRoute(exec.agent, 'executor', guard, exec.signal);
+      guard.assertCurrent();
       if (!targetExecutor) throw new Error('Orchestrator executor route is unavailable');
       const replanTriggers = Array.isArray(args.replan_triggers)
         ? args.replan_triggers.filter((item) => typeof item === 'string' && item.trim() !== '').map((item) => item.trim())
@@ -671,7 +677,9 @@ export async function apply(ctx) {
       }
       if (!state.planner) throw new Error('Orchestrator planner route is not configured');
 
-      const { route: targetPlanner } = await ensureTransitionRoute(exec.agent, 'planner', exec.signal);
+      const guard = lifecycle.capture(exec.agent, exec.signal);
+      const { route: targetPlanner } = await ensureTransitionRoute(exec.agent, 'planner', guard, exec.signal);
+      guard.assertCurrent();
       if (!targetPlanner) throw new Error('Orchestrator planner route is unavailable');
       resetTracker(exec.agent.session);
       recordEvent(exec.agent.session, ORCHESTRATOR_EVENTS.handoff, {
@@ -726,8 +734,10 @@ export async function apply(ctx) {
 
   // ── Execution Tracking & Automatic Friction Hand-Back ───────────────────────
   ctx.on('tools/post-execute', async (exec, result, next) => {
+    if (!isActiveRoot(exec.agent)) return next();
+    const guard = lifecycle.capture(exec.agent, exec.signal);
     const downstream = await next();
-    if (!isActiveRoot(exec.agent)) return downstream;
+    if (!guard.isCurrent()) return downstream;
     const state = readState(exec.agent.session);
     if (
       state.phase === 'planning'
@@ -736,7 +746,8 @@ export async function apply(ctx) {
       && result?.value?.approved === true
       && state.executor
     ) {
-      const { route: targetExecutor } = await ensureTransitionRoute(exec.agent, 'executor', exec.signal);
+      const { route: targetExecutor } = await ensureTransitionRoute(exec.agent, 'executor', guard, exec.signal);
+      if (!guard.isCurrent()) return downstream;
       if (targetExecutor) {
         resetTracker(exec.agent.session);
         recordEvent(exec.agent.session, ORCHESTRATOR_EVENTS.handoff, {
@@ -805,7 +816,8 @@ export async function apply(ctx) {
       .join('\n');
     resetTracker(exec.agent.session);
 
-    const { route: targetPlanner } = await ensureTransitionRoute(exec.agent, 'planner', exec.signal);
+    const { route: targetPlanner } = await ensureTransitionRoute(exec.agent, 'planner', guard, exec.signal);
+    if (!guard.isCurrent()) return downstream;
     const effectivePlanner = targetPlanner ?? state.planner;
     recordEvent(exec.agent.session, ORCHESTRATOR_EVENTS.friction, { reason: frictionReason });
     exec.agent.model.select(effectivePlanner);
@@ -851,11 +863,13 @@ export async function apply(ctx) {
   ctx.on('agent/turn-stopping', async ({ agent, signal }) => {
     if (!isActiveRoot(agent)) return;
     const state = readState(agent.session);
-    if (!state.planner) return;
+    if (!state.planner || state.phase === 'planning') return;
+    const guard = lifecycle.capture(agent, signal);
+    const { route: targetPlanner } = await ensureTransitionRoute(agent, 'planner', guard, signal);
+    if (!guard.isCurrent()) return;
+    const effectivePlanner = targetPlanner ?? state.planner;
 
     if (state.phase === 'executing' && state.autoReview && state.mutatedThisTurn && !state.reviewedThisTurn && !state.fastTrackThisTurn) {
-      const { route: targetPlanner } = await ensureTransitionRoute(agent, 'planner', signal);
-      const effectivePlanner = targetPlanner ?? state.planner;
       recordEvent(agent.session, ORCHESTRATOR_EVENTS.phase, {
         phase: 'reviewing',
         expectedRoute: effectivePlanner,
@@ -876,34 +890,32 @@ export async function apply(ctx) {
       return;
     }
 
-    if (state.phase !== 'planning') {
-      const { route: targetPlanner } = await ensureTransitionRoute(agent, 'planner', signal);
-      const effectivePlanner = targetPlanner ?? state.planner;
-      resetTracker(agent.session);
-      recordEvent(agent.session, ORCHESTRATOR_EVENTS.phase, {
-        phase: 'planning',
-        expectedRoute: effectivePlanner,
-        reason: 'turn completed; reset to planner',
-      });
-      agent.model.select(effectivePlanner);
-    }
+    resetTracker(agent.session);
+    recordEvent(agent.session, ORCHESTRATOR_EVENTS.phase, {
+      phase: 'planning',
+      expectedRoute: effectivePlanner,
+      reason: 'turn completed; reset to planner',
+    });
+    agent.model.select(effectivePlanner);
   });
 
   // ── Plan-Mode Coordination (without crossing isolate: { planMode: true }) ───
   ctx.on('session/event', (session, event) => {
     if (event?.type !== 'plan/mode') return;
     const active = event.data?.active;
+    const agent = ctx.agents.get(session.id);
+    if (agent?.session !== session || !isActiveRoot(agent)) return;
+    const guard = lifecycle.capture(agent);
     queueMicrotask(async () => {
       try {
-        if (disposed) return;
-        const agent = ctx.agents.get(session.id);
-        if (!isActiveRoot(agent)) return;
+        if (!guard.isCurrent()) return;
         const state = readState(session);
 
         if (active === true && state.phase === 'executing' && state.planner) {
-          const { route: targetPlanner } = await ensureTransitionRoute(agent, 'planner');
+          const { route: targetPlanner } = await ensureTransitionRoute(agent, 'planner', guard);
+          if (!guard.isCurrent()) return;
           const latest = readState(session);
-          if (disposed || !latest.enabled || latest.phase !== 'executing') return;
+          if (latest.phase !== 'executing') return;
           const effectivePlanner = targetPlanner ?? latest.planner;
           if (!effectivePlanner) return;
           resetTracker(session);
@@ -919,9 +931,10 @@ export async function apply(ctx) {
         if (active === false && state.phase === 'planning' && state.executor) {
           const hasOpenTurn = ctx.agents.turnBoundaryOf?.(session)?.openTurnStartSeq !== null;
           if (hasOpenTurn) {
-            const { route: targetExecutor } = await ensureTransitionRoute(agent, 'executor');
+            const { route: targetExecutor } = await ensureTransitionRoute(agent, 'executor', guard);
+            if (!guard.isCurrent()) return;
             const latest = readState(session);
-            if (disposed || !latest.enabled || latest.phase !== 'planning') return;
+            if (latest.phase !== 'planning') return;
             const effectiveExecutor = targetExecutor ?? latest.executor;
             if (!effectiveExecutor) return;
             resetTracker(session);
@@ -944,13 +957,14 @@ export async function apply(ctx) {
     name: 'orchestrator',
     description: 'Configure or toggle dual-model Orchestrator (Planner + Executor)',
     hint: '[on|off|status|models|set|config|phase]',
-    handler: async ({ agent, rawInput, signal }) => {
+    handler: lifecycle.command(async ({ agent, rawInput, signal }, guard) => {
         if (!isRootAgent(agent)) {
           return { kind: 'error', text: '/orchestrator can only be used in the root session.' };
         }
         const tokens = tokenizeArgs(rawInput);
         const sub = (tokens[0] ?? 'status').toLowerCase();
         const domain = await ensureDefaultsDomain();
+        guard.assertCurrent();
         const saved = readOrchestratorDefaults(domain);
         const compactionDefaults = readCompactionDefaults(domain);
         const state = readState(agent.session);
@@ -1033,6 +1047,7 @@ export async function apply(ctx) {
               if (!planner && resolved.error) throw resolved.error;
             }
 
+            guard.assertCurrent();
             if (executorSpec !== undefined) {
               executor = await validateRoute(ctx.llm, parseRouteSpec(executorSpec, fallbackProvider), signal);
             } else {
@@ -1055,6 +1070,7 @@ export async function apply(ctx) {
             return { kind: 'error', text: error instanceof Error ? error.message : String(error) };
           }
 
+          guard.assertCurrent();
           if (!planner || !executor) {
             const catalog = await listAvailableRoutes(ctx.llm);
             return {
@@ -1081,6 +1097,7 @@ export async function apply(ctx) {
             await writeOrchestratorDefaults(domain, savedRepairs);
           }
 
+          guard.assertCurrent();
           resetTracker(agent.session);
           recordEvent(agent.session, ORCHESTRATOR_EVENTS.config, {
             enabled: true,
@@ -1127,7 +1144,9 @@ export async function apply(ctx) {
             return { kind: 'error', text: error instanceof Error ? error.message : String(error) };
           }
 
+          guard.assertCurrent();
           await writeOrchestratorDefaults(domain, { [role]: route });
+          guard.assertCurrent();
           if (state.enabled) {
             const switchingActive = (role === 'planner' && state.phase !== 'executing')
               || (role === 'executor' && state.phase === 'executing');
@@ -1149,6 +1168,7 @@ export async function apply(ctx) {
           if (key === 'auto-review' && (val === 'on' || val === 'off')) {
             const autoReview = val === 'on';
             await writeOrchestratorDefaults(domain, { autoReview });
+            guard.assertCurrent();
             if (state.enabled) recordEvent(agent.session, ORCHESTRATOR_EVENTS.config, { autoReview });
             return { kind: 'success', text: `Orchestrator auto-review set to ${val}.` };
           }
@@ -1158,6 +1178,7 @@ export async function apply(ctx) {
               return { kind: 'error', text: 'Friction threshold must be an integer between 1 and 10.' };
             }
             await writeOrchestratorDefaults(domain, { frictionThreshold: n });
+            guard.assertCurrent();
             if (state.enabled) recordEvent(agent.session, ORCHESTRATOR_EVENTS.config, { frictionThreshold: n });
             return { kind: 'success', text: `Orchestrator friction threshold set to ${n}.` };
           }
@@ -1172,10 +1193,12 @@ export async function apply(ctx) {
               compactThresholdTokens: parsed.tokens,
               compactThresholdRatio: parsed.ratio,
             });
+            guard.assertCurrent();
             await writeOrchestratorDefaults(domain, {
               compactThresholdTokens: parsed.tokens,
               compactThresholdRatio: parsed.ratio,
             });
+            guard.assertCurrent();
             if (state.enabled) {
               recordEvent(agent.session, ORCHESTRATOR_EVENTS.config, {
                 compactThresholdTokens: parsed.tokens,
@@ -1213,7 +1236,8 @@ export async function apply(ctx) {
           if (!state[role]) {
             return { kind: 'error', text: `Cannot switch to ${targetPhase}: route is not configured.` };
           }
-          const { route: targetRoute, notice: fallbackNotice } = await ensureTransitionRoute(agent, role, signal);
+          const { route: targetRoute, notice: fallbackNotice } = await ensureTransitionRoute(agent, role, guard, signal);
+          guard.assertCurrent();
           if (!targetRoute) {
             return { kind: 'error', text: `Cannot switch to ${targetPhase}: no available model route.` };
           }
@@ -1234,6 +1258,6 @@ export async function apply(ctx) {
         }
 
         return { kind: 'error', text: `Unknown subcommand "${sub}".\n\n${COMMAND_USAGE}` };
-      },
-  }, scopeKey), 'antigravity: /orchestrator command');
+      }),
+  }, lifecycle.scopeKey), 'antigravity: /orchestrator command');
 }

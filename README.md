@@ -41,7 +41,7 @@
   </tr>
 </table>
 
-为 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 打造的 **Google Antigravity 智能体模式插件**（当前版本 `v0.9.2`，需 DSH `^0.4.0-rc.1`）。
+为 [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) 打造的 **Google Antigravity 智能体模式插件**（当前版本 `v0.9.3`，需 DSH `^0.4.0-rc.1`）。
 
 > **推荐配套**：可按需搭配姐妹主题插件 **[Antigravity 主题 (`dsh-antigravity-theme`)](https://github.com/DawnFz/dsh-antigravity-theme)**（零依赖绑定，独立装卸），获得更接近原生 Antigravity 的桌面视觉体验。
 
@@ -159,7 +159,9 @@ flowchart LR
 - **Orchestrator**（蓝色双向交换图标）：配置或切换双模型编排（规划模型 + 执行模型）
 - **Swarm**（紫色集群拓扑图标）：开启或管理原生多智能体 Swarm 协作
 
-点击菜单项、输入命令后按空格、或直接输入完整命令回车均可触发补全与执行，执行结果直接呈现在输入框上方的反馈卡片中。
+点击菜单项、输入命令后按空格、或直接输入完整命令回车均可触发补全与执行，执行结果直接呈现在输入框上方的反馈卡片中。只有在当前会话已确认命令可用时，空格才会触发补全。
+
+在同一会话中切换到其他预设时，Orchestrator 和 Swarm 会关闭，状态条和命令反馈也会收起。切回 Antigravity 模式不会自动重新开启；需要时请再次输入 `/orchestrator on` 或 `/swarm on`。已保存的默认设置不变。
 
 ---
 
@@ -239,9 +241,9 @@ flowchart LR
 
 ## 安装指南
 
-### 从 0.8.9、0.8.10、0.9.0 或 0.9.1 更新
+### 更新已有安装
 
-在 DSH 的 **插件 → Antigravity 模式** 中直接更新到 `0.9.2`。不需要先停用或卸载；此前更新失败、退回 `0.8.9` 的用户也可以跳过 `0.8.10`。
+在 DSH 的 **插件 → Antigravity 模式** 中直接更新到 `0.9.3`，无需先停用或卸载。
 
 看到「已安装，重启后生效」时，可能仍有会话在使用旧版。请等当前任务结束后重启 DSH，不必重复安装。如果显示「更新失败，已恢复到旧版」，则这次更新没有成功。
 
@@ -275,7 +277,7 @@ dsh-antigravity-preset/
 ├── package.json                       # 插件清单、exports 与 DSH 客户端注入声明
 ├── cordis.patch.yml                   # Antigravity 模式 Cordis 分组与插件装配配置
 ├── client.js                          # Web 客户端：工具行、Dock、Slash 菜单与 Swarm 面板
-├── runtime-0.9.2/                     # Host 与预设代码，目录名随发布版本更新
+├── runtime-0.9.3/                     # Host 与预设代码，目录名随发布版本更新
 │   ├── index.js                       # Host 入口：投影注册、Defaults 域与 HTTP 命令路由
 │   ├── adapters.js                    # 跨作用域安全模块解析器 (`resolveHostModule`)
 │   ├── tools.js / tool-params.js       # 工具实现与参数归一化
@@ -303,7 +305,7 @@ dsh-antigravity-preset/
 
 ## 开发与测试
 
-五组自动化测试仅随源码提供。新增工具应从 Schema 派生兼容规则，测试别名、占位、冲突、非法输入零副作用、权限和预览；例外须说明原因。升级测试需要完整的 Git 历史、`tar` 和 `node`。它在临时 `DSH_HOME` 中运行 DSH 自带的更新器和会话服务，仅用离线文件模拟包查询、安装与移除，不连接 npm，也不操作桌面端配置。覆盖 `0.8.9`、`0.8.10`、`0.9.0` 和 `0.9.1`；工作树尚未升版时只在临时副本模拟下一版本目录。
+五组自动化测试仅随源码提供。新增工具应从 Schema 派生兼容规则，测试别名、占位、冲突、非法输入零副作用、权限和预览；例外须说明原因。升级测试需要完整的 Git 历史、`tar` 和 `node`。它在临时 `DSH_HOME` 中运行 DSH 自带的更新器和会话服务，仅用离线文件模拟包查询、安装与移除，不连接 npm，也不操作桌面端配置。覆盖 `0.8.9`、`0.8.10`、`0.9.0`、`0.9.1` 和 `0.9.2`；工作树尚未升版时只在临时副本模拟下一版本目录。
 
 ```powershell
 # 1. JS 语法与清单校验

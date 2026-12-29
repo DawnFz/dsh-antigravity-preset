@@ -2,6 +2,14 @@
 
 All notable changes to `dsh-antigravity-preset` are documented in this file.
 
+## [0.9.3] - 2026-12-30
+
+### Fixed
+- 从 Antigravity 模式切到其他预设时，关闭当前会话的 Orchestrator 和 Swarm，收起状态条、选模弹层与命令反馈。隔离旧版会话检查点，防止切换前启动的命令和目录请求在切换后重新激活功能或恢复失效的命令。切回后需手动开启，保留已保存的默认设置。（[Issue #4](https://github.com/DawnFz/dsh-antigravity-preset/issues/4)）
+
+### Tests
+- 补充预设切换、旧版检查点恢复、异步操作失效及命令缓存的回归测试，增加从 `0.9.2` 升级的正式版样本。（[Issue #4](https://github.com/DawnFz/dsh-antigravity-preset/issues/4)）
+
 ## [0.9.2] - 2026-12-30
 
 ### Changed

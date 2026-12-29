@@ -109,6 +109,19 @@ async function buildDefaultsSnapshot(cCtx, domain, signal) {
   };
 }
 
+/** Resolve the live root at dispatch time, after asynchronous request and module loading. */
+function commandAgent(ctx, sessionId) {
+  const agent = sessionId ? ctx.get('agents')?.get(sessionId) : undefined;
+  if (!agent || agent.session?.header?.origin === 'subagent') return undefined;
+  const subagents = ctx.get('subagents');
+  try {
+    if (typeof subagents?.rootOf === 'function' && subagents.rootOf(agent) !== agent) return undefined;
+  } catch {
+    // A standalone root may not belong to the subagent tree.
+  }
+  return agent;
+}
+
 async function resolveScopeChainOf(ctx) {
   try {
     const scopeMod = await resolveHostModule(ctx, '@deepseek-ai/dsh-scope');
@@ -195,22 +208,10 @@ export async function apply(ctx) {
             body = {};
           }
           const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
-          const agents = cCtx.get?.('agents');
-          const subagents = cCtx.get?.('subagents');
-          const agent = sessionId ? agents?.get?.(sessionId) : undefined;
-          const isSubagent = Boolean(
-            agent && (
-              agent.session?.header?.origin === 'subagent'
-              || (typeof subagents?.rootOf === 'function' && (() => {
-                try { return subagents.rootOf(agent) !== agent; } catch { return false; }
-              })())
-            ),
-          );
-          if (!agent || isSubagent) {
-            return jsonNoStore({ ok: true, value: { commands: [] } });
-          }
           const scopeChainOf = await loadScopeChainOf();
-          return jsonNoStore({ ok: true, value: { commands: listAntigravityCommands(agent, scopeChainOf) } });
+          const agent = commandAgent(cCtx, sessionId);
+          const commands = agent ? listAntigravityCommands(agent, scopeChainOf) : [];
+          return jsonNoStore({ ok: true, value: { commands } });
         },
       }), 'antigravity: /api/dsh-antigravity/commands route');
 
@@ -227,12 +228,11 @@ export async function apply(ctx) {
           }
           const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
           const line = typeof body?.line === 'string' ? body.line : '';
-          const agents = cCtx.get?.('agents');
-          const agent = sessionId ? agents?.get?.(sessionId) : undefined;
+          const scopeChainOf = await loadScopeChainOf();
+          const agent = commandAgent(cCtx, sessionId);
           if (!agent) {
             return jsonNoStore({ ok: false, error: { code: 'antigravity/no-agent', message: 'Session agent is not active.' } });
           }
-          const scopeChainOf = await loadScopeChainOf();
           const execution = await executeAntigravityCommand(agent, line, request.signal, scopeChainOf);
           if (!execution) {
             return jsonNoStore({ ok: false, error: { code: 'antigravity/unknown-command', message: 'Command is unavailable in this session.' } });

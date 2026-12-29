@@ -509,6 +509,8 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       cmdSection: 'Antigravity',
       cmdLabel: 'Orchestrator',
       cmdDesc: 'Configure or toggle dual-model Orchestrator (Planner + Executor)',
+      cmdExpired: 'This command has expired. Select it again in the current session.',
+      cmdUnavailable: 'Could not load Antigravity commands. Please try again.',
     };
     const orchZh = {
       title: 'Orchestrator',
@@ -544,6 +546,8 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       cmdSection: 'Antigravity',
       cmdLabel: 'Orchestrator',
       cmdDesc: '配置或切换双模型编排（规划模型 + 执行模型）',
+      cmdExpired: '命令已失效，请在当前会话中重新选择。',
+      cmdUnavailable: '无法加载 Antigravity 命令，请重试。',
     };
 
     const orchStyles = `
@@ -759,7 +763,8 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
 `;
 
     const swarmLocale = 'antigravity-swarm';
-    const ORCHESTRATOR_PROJECTION_KEY = 'antigravityOrchestratorV5';
+    const ORCHESTRATOR_PROJECTION_KEY = 'antigravityOrchestratorV6';
+    const SWARM_PROJECTION_KEY = 'antigravitySwarmV3';
     const SWARM_TAB_ID = 'dsh-antigravity-preset/swarm';
     const SWARM_TAB_KIND = 'antigravity-swarm';
     const swarmEn = {
@@ -946,9 +951,10 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
           listeners.add(listener);
           return () => listeners.delete(listener);
         },
-        clearAll() {
+        clearAll(dispose = false) {
           map.clear();
-          listeners.clear();
+          if (dispose) listeners.clear();
+          else notify();
         },
       };
     }
@@ -979,7 +985,8 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
     }
 
     function useCommandFeedback(store, sessionId, running) {
-      const [output, setOutput] = useState(() => store.get(sessionId));
+      const output = store.get(sessionId);
+      const [, setOutput] = useState(output);
       const [busy, setBusy] = useState(false);
       const prevRunningRef = useRef(false);
       const boxRef = useRef(null);
@@ -1083,25 +1090,7 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       if (!sessionId || typeof runRemoteCommand !== 'function') return;
       setBusy(true);
       try {
-        const res = await runRemoteCommand(sessionId, line);
-        if (res && res.ok === false) {
-          store.set(sessionId, {
-            kind: 'error',
-            text: res.error?.message || String(res.error?.code || 'Command failed'),
-          });
-        } else if (res?.ok && res.value?.result?.kind === 'error') {
-          store.set(sessionId, {
-            kind: 'error',
-            text: res.value.result.text || 'Command failed',
-          });
-        } else if (clearOnSuccess) {
-          store.clear(sessionId);
-        }
-      } catch (error) {
-        store.set(sessionId, {
-          kind: 'error',
-          text: error instanceof Error ? error.message : String(error),
-        });
+        await runRemoteCommand(sessionId, line, { dockStore: store, clearOnSuccess });
       } finally {
         setBusy(false);
       }
@@ -1209,13 +1198,15 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       };
     }
 
-    function createOrchestratorDock(getRemoteRunner, fetchModelCatalog) {
+    function createOrchestratorDock(getRemoteRunner, fetchModelCatalog, usePresetVisible) {
       return function OrchestratorDock({ sessionId, useSession, useProjection, t }) {
         const state = typeof useProjection === 'function' ? useProjection(ORCHESTRATOR_PROJECTION_KEY) : null;
+        const visible = usePresetVisible(sessionId, useProjection);
         const running = typeof useSession === 'function' ? Boolean(useSession((s) => s?.running)) : false;
         const { output, busy, setBusy, feedbackControls } = useCommandFeedback(orchOutputStore, sessionId, running);
 
-        const [openRole, setOpenRole] = useState(null);
+        const [picker, setPicker] = useState(null);
+        const openRole = picker?.sessionId === sessionId ? picker?.role : null;
         const [anchorRect, setAnchorRect] = useState(null);
         const [query, setQuery] = useState('');
         const [hoveredModel, setHoveredModel] = useState(null);
@@ -1228,17 +1219,17 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
         const hoveredRowRef = useRef(null);
 
         const actionDisabled = busy || running;
-        const enabled = Boolean(state && state.enabled);
+        const enabled = visible && Boolean(state?.enabled);
 
         const closePicker = () => {
-          setOpenRole(null);
+          setPicker(null);
           setHoveredModel(null);
           hoveredRowRef.current = null;
         };
 
         useEffect(() => {
-          if (actionDisabled) closePicker();
-        }, [actionDisabled]);
+          if (!enabled || actionDisabled || (picker && picker.sessionId !== sessionId)) closePicker();
+        }, [enabled, actionDisabled, sessionId, picker]);
 
         useEffect(() => {
           if (!enabled || catalogState.status !== 'idle' || typeof fetchModelCatalog !== 'function') return undefined;
@@ -1275,7 +1266,7 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
           };
         }, [openRole]);
 
-        if (!enabled && !output) return null;
+        if (!visible || (!enabled && !output)) return null;
 
         const runRemoteCommand = typeof getRemoteRunner === 'function' ? getRemoteRunner() : null;
         const runQuick = (line, clearOnSuccess = false) => {
@@ -1340,7 +1331,7 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
           setQuery('');
           hoveredRowRef.current = null;
           setHoveredModel(null);
-          setOpenRole(role);
+          setPicker({ sessionId, role });
           void loadCatalog(false);
         };
 
@@ -1650,14 +1641,15 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       return `${text.slice(0, max)}...`;
     }
 
-    function createSwarmDock(getRemoteRunner, openSwarmTab) {
+    function createSwarmDock(getRemoteRunner, openSwarmTab, usePresetVisible) {
       return function SwarmDock({ sessionId, useSession, useProjection, t }) {
-        const state = typeof useProjection === 'function' ? useProjection('antigravitySwarm') : null;
+        const state = typeof useProjection === 'function' ? useProjection(SWARM_PROJECTION_KEY) : null;
+        const visible = usePresetVisible(sessionId, useProjection);
         const running = typeof useSession === 'function' ? Boolean(useSession((s) => s?.running)) : false;
         const { output, busy, setBusy, feedbackControls } = useCommandFeedback(swarmOutputStore, sessionId, running);
 
-        const enabled = Boolean(state && state.enabled);
-        if (!enabled && !output) return null;
+        const enabled = visible && Boolean(state?.enabled);
+        if (!visible || (!enabled && !output)) return null;
 
         const runRemoteCommand = typeof getRemoteRunner === 'function' ? getRemoteRunner() : null;
         const actionDisabled = busy || running;
@@ -1687,7 +1679,7 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
               pendingApprovals > 0 && h('span', { className: 'antigravity-orch-pill' }, `${pendingApprovals} ${t('approvalsPending')}`)),
             h('div', { className: 'antigravity-orch-actions' },
               typeof openSwarmTab === 'function' && sessionId && h('button', {
-                type: 'button', className: 'antigravity-orch-btn',
+                type: 'button', className: 'antigravity-orch-btn', disabled: actionDisabled,
                 onClick: () => openSwarmTab(sessionId),
               }, t('panel')),
               runRemoteCommand && sessionId && h('button', {
@@ -3022,15 +3014,17 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
       ];
     }
 
-    function createSwarmPanel(getRemoteRunner) {
+    function createSwarmPanel(getRemoteRunner, usePresetVisible) {
       return function SwarmPanel({ sessionId, useProjection, t }) {
-        const swarm = typeof useProjection === 'function' ? useProjection('antigravitySwarm') : null;
+        const swarm = typeof useProjection === 'function' ? useProjection(SWARM_PROJECTION_KEY) : null;
         const orch = typeof useProjection === 'function' ? useProjection(ORCHESTRATOR_PROJECTION_KEY) : null;
+        const visible = usePresetVisible(sessionId, useProjection);
         const [activeTab, setActiveTab] = useState('board');
         const [boardSort, setBoardSort] = useState(() => readSavedBoardSort());
         const [killing, setKilling] = useState(null);
         const [expandedPosts, setExpandedPosts] = useState({});
         const [expandedMembers, setExpandedMembers] = useState({});
+        if (!visible) return null;
 
         const runRemoteCommand = typeof getRemoteRunner === 'function' ? getRemoteRunner() : null;
         const members = Object.values(swarm?.members ?? {});
@@ -3969,6 +3963,44 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
         });
 
         const availableCache = new Map();
+        let nextGeneration = 0;
+
+        /** Share one transport generation between a session's docks and slash source. */
+        function commandScope(sid) {
+          if (!availableCache.has(sid)) {
+            availableCache.set(sid, { id: String(++nextGeneration), names: null, pending: null, controller: new AbortController() });
+          }
+          return availableCache.get(sid);
+        }
+
+        /** Losing the preset revokes pending responses as well as already issued claims. */
+        function invalidateSession(sid) {
+          if (typeof sid !== 'string') return;
+          availableCache.get(sid)?.controller.abort();
+          availableCache.delete(sid);
+          orchOutputStore.clear(sid);
+          swarmOutputStore.clear(sid);
+        }
+
+        /** Discard old responses on reconnect, retaining subscribers until unload. */
+        function resetSessions(dispose = false) {
+          for (const scope of availableCache.values()) scope.controller.abort();
+          availableCache.clear();
+          orchOutputStore.clearAll(dispose);
+          swarmOutputStore.clearAll(dispose);
+          catalogCache = null;
+        }
+
+        /** A missing or unrecorded preset is not evidence that the session switched away. */
+        function usePresetVisible(sessionId, useProjection) {
+          const preset = typeof useProjection === 'function' ? useProjection('agentPreset') : undefined;
+          const visible = typeof preset !== 'string' || preset === 'antigravity';
+          useEffect(() => {
+            if (!visible) invalidateSession(sessionId);
+          }, [sessionId, visible]);
+          return visible;
+        }
+
         const recordCommandFeedback = (sessionId, cmdName, result, line = '') => {
           if (!sessionId) return;
           const parts = typeof line === 'string' ? line.trim().split(/\s+/u) : [];
@@ -3987,12 +4019,11 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
           ctx.inject(['remote', 'remote.commands'], (rCtx) => {
             const commandsRemote = rCtx.remote?.commands;
             runRemoteCommand = commandsRemote ? (sid, line) => commandsRemote.execute(sid, line, []) : null;
-            if (typeof rCtx.remote?.$on === 'function') {
-              rCtx.remote.$on('agent-preset/selected', (sid) => {
-                if (typeof sid === 'string') availableCache.delete(sid);
-              });
-            }
-            rCtx.effect?.(() => () => { runRemoteCommand = null; }, 'antigravity: remote commands');
+            const offPreset = rCtx.remote?.$on?.('agent-preset/selected', invalidateSession);
+            rCtx.effect?.(() => () => {
+              if (typeof offPreset === 'function') offPreset();
+              runRemoteCommand = null;
+            }, 'antigravity: remote commands');
           });
         }
 
@@ -4043,44 +4074,56 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
           return { ok: false, error: 'Model catalog unavailable.' };
         };
 
-        const runAntigravityCommand = async (sessionId, line, opts = {}) => {
-          const recordOutput = Boolean(opts?.recordOutput);
+        /** Use the plugin transport first; preserve the legacy runner only for missing routes. */
+        async function sendCommand(sessionId, line, scope, signal) {
           if (typeof fetch === 'function') {
+            let response;
             try {
-              const response = await fetch('api/dsh-antigravity/command', {
+              response = await fetch('api/dsh-antigravity/command', {
                 method: 'POST',
                 headers: { 'content-type': 'application/json' },
                 body: JSON.stringify({ sessionId, line }),
-                ...(opts?.signal ? { signal: opts.signal } : {}),
+                ...(signal ? { signal } : {}),
               });
-              if (response.status === 404 && runRemoteCommand) {
-                return runRemoteCommand(sessionId, line);
-              }
-              const data = await response.json().catch(() => null);
-              if (!response.ok || !data || data.ok !== true) {
-                const msg = data?.error?.message || `HTTP ${response.status}`;
-                if (recordOutput) {
-                  const cmdName = String(line || '').trim().split(/\s+/u)[0].slice(1).toLowerCase();
-                  recordCommandFeedback(sessionId, cmdName, { kind: 'error', text: msg });
-                }
-                return { ok: false, error: data?.error ?? { code: 'antigravity/http', message: msg } };
-              }
-              const exec = data.value;
-              if (recordOutput && exec?.result) {
-                recordCommandFeedback(sessionId, exec.name, exec.result, line);
-              }
-              return { ok: true, value: { result: exec?.result } };
             } catch (error) {
-              const isRelativeUrlErr = error instanceof TypeError && /parse URL|Invalid URL/i.test(error.message);
-              if (isRelativeUrlErr && runRemoteCommand) {
-                return runRemoteCommand(sessionId, line);
+              if (!(error instanceof TypeError && /parse URL|Invalid URL/i.test(error.message) && runRemoteCommand)) throw error;
+            }
+            if (response) {
+              const data = await response.json().catch(() => null);
+              if (response.ok && data?.ok === true) return data;
+              if (response.status !== 404 || data?.error?.code || !runRemoteCommand) {
+                return { ok: false, error: data?.error ?? { code: 'antigravity/http', message: 'HTTP ' + response.status } };
               }
-              throw error;
             }
           }
-          if (runRemoteCommand) return runRemoteCommand(sessionId, line);
+          if (runRemoteCommand && !signal?.aborted && availableCache.get(sessionId) === scope) return runRemoteCommand(sessionId, line);
           return { ok: false, error: { code: 'antigravity/unavailable', message: 'Command runner unavailable.' } };
-        };
+        }
+
+        /** Commit command feedback only while the original session generation is current. */
+        async function runAntigravityCommand(sessionId, line, opts = {}) {
+          const scope = commandScope(sessionId);
+          let res;
+          try {
+            res = await sendCommand(sessionId, line, scope, opts.signal ?? scope.controller.signal);
+          } catch (error) {
+            res = { ok: false, error: { message: error instanceof Error ? error.message : String(error) } };
+          }
+          if (availableCache.get(sessionId) !== scope) return { ok: false, error: { message: tOrch('cmdExpired') } };
+          if (['antigravity/unknown-command', 'antigravity/no-agent'].includes(res?.error?.code)) {
+            invalidateSession(sessionId);
+            return res;
+          }
+          const result = res?.ok ? res.value?.result : { kind: 'error', text: res?.error?.message || 'Command failed' };
+          if (opts.recordOutput && result) {
+            const name = res?.value?.name ?? line.trim().split(/\s+/u)[0].slice(1).toLowerCase();
+            recordCommandFeedback(sessionId, name, result, line);
+          } else if (opts.dockStore) {
+            if (result?.kind === 'error') opts.dockStore.set(sessionId, result);
+            else if (opts.clearOnSuccess) opts.dockStore.clear(sessionId);
+          }
+          return res;
+        }
 
         let sidebarController = null;
         const openSwarmTab = (sessionId) => {
@@ -4101,18 +4144,12 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
           })
           : undefined;
         const offConnReset = typeof ctx.on === 'function'
-          ? ctx.on('connection/reset', () => {
-            availableCache.clear();
-            catalogCache = null;
-          })
+          ? ctx.on('connection/reset', () => resetSessions())
           : undefined;
         ctx.effect(() => () => {
           if (typeof offCommandExecuted === 'function') offCommandExecuted();
           if (typeof offConnReset === 'function') offConnReset();
-          availableCache.clear();
-          catalogCache = null;
-          orchOutputStore.clearAll();
-          swarmOutputStore.clearAll();
+          resetSessions(true);
         }, 'antigravity: command feedback cleanup');
 
         ctx.effect(() => ctx.locale.register(orchLocale, { en: orchEn, zh: orchZh }), 'antigravity: orchestrator locale');
@@ -4138,10 +4175,11 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
           }
         };
 
+        const tOrch = typeof ctx.locale?.bind === 'function' ? ctx.locale.bind(orchLocale) : (k) => k;
         const getRunner = () => runAntigravityCommand;
-        const OrchestratorDock = createOrchestratorDock(getRunner, fetchModelCatalog);
-        const SwarmDock = createSwarmDock(getRunner, openSwarmTab);
-        const SwarmPanel = createSwarmPanel(getRunner);
+        const OrchestratorDock = createOrchestratorDock(getRunner, fetchModelCatalog, usePresetVisible);
+        const SwarmDock = createSwarmDock(getRunner, openSwarmTab, usePresetVisible);
+        const SwarmPanel = createSwarmPanel(getRunner, usePresetVisible);
         const SettingsPanel = createSettingsPanel(fetchModelCatalog, fetchDefaultsApi);
 
         ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
@@ -4166,120 +4204,146 @@ button.antigravity-tool-trigger,.antigravity-tool-path,.antigravity-tool-inspect
             const inputTriggers = tCtx.inputTriggers ?? tCtx.get?.('inputTriggers');
             if (!inputTriggers || typeof inputTriggers.registerSource !== 'function') return undefined;
 
-            const tOrch = typeof ctx.locale?.bind === 'function' ? ctx.locale.bind(orchLocale) : (k) => k;
             const tSwarm = typeof ctx.locale?.bind === 'function' ? ctx.locale.bind(swarmLocale) : (k) => k;
 
-            const COMMAND_HINTS = {
-              orchestrator: '[on|off|status|models|set|config|phase]',
-              swarm: '[on|off|status|title|config|board|kill]',
+            const COMMANDS = {
+              orchestrator: { t: tOrch, icon: OrchestratorMenuIcon, hint: '[on|off|status|models|set|config|phase]' },
+              swarm: { t: tSwarm, icon: SwarmMenuIcon, hint: '[on|off|status|title|config|board|kill]' },
             };
 
-            const fetchAvailable = async (sessionId, signal, refresh = false) => {
-              const sid = typeof sessionId === 'string' ? sessionId : '';
-              if (!refresh && sid && availableCache.has(sid)) return availableCache.get(sid);
-              if (!sid || typeof fetch !== 'function') {
-                return new Set(['orchestrator', 'swarm']);
-              }
+            /** Never infer plugin commands from built-ins or from a failed directory request. */
+            async function loadDirectory(sid, scope) {
               try {
                 const response = await fetch('api/dsh-antigravity/commands', {
                   method: 'POST',
                   headers: { 'content-type': 'application/json' },
                   body: JSON.stringify({ sessionId: sid }),
-                  ...(signal ? { signal } : {}),
+                  signal: scope.controller.signal,
                 });
-                if (!response.ok) return new Set(['orchestrator', 'swarm']);
                 const payload = await response.json().catch(() => null);
-                const list = payload?.ok === true && Array.isArray(payload?.value?.commands)
-                  ? payload.value.commands
-                  : null;
-                if (!list) return new Set(['orchestrator', 'swarm']);
-                const names = new Set(list.map((c) => c?.name).filter(Boolean));
-                availableCache.set(sid, names);
-                return names;
-              } catch (error) {
-                const isRelativeUrlErr = error instanceof TypeError && /parse URL|Invalid URL/i.test(error.message);
-                if (isRelativeUrlErr) return new Set(['orchestrator', 'swarm']);
-                return new Set(['orchestrator', 'swarm']);
-              }
-            };
-
-            const makeClaim = (session, cmdName) => ({
-              name: cmdName,
-              token: `/${cmdName} `,
-              hint: COMMAND_HINTS[cmdName],
-              submit: async (args) => {
-                const suffix = typeof args === 'string' ? args : '';
-                const line = `/${cmdName}${suffix ? ` ${suffix}` : ''}`;
-                const res = await runAntigravityCommand(session?.sessionId, line, { recordOutput: true });
-                if (res && res.ok === false) {
-                  return { kind: 'error', text: res.error?.message || 'Command failed' };
+                const commands = payload?.value?.commands;
+                if (!response.ok || payload?.ok !== true || !Array.isArray(commands)) {
+                  throw new Error(payload?.error?.message || tOrch('cmdUnavailable'));
                 }
-                return { kind: 'success' };
-              },
-            });
+                if (availableCache.get(sid) !== scope) throw new Error(tOrch('cmdExpired'));
+                const names = new Set(commands.map((item) => item?.name).filter((name) => Object.hasOwn(COMMANDS, name)));
+                // Losing a command revokes chips issued for the old directory even when
+                // a best-effort preset notification was missed during a reconnect.
+                if (scope.names && [...scope.names].some((name) => !names.has(name))) invalidateSession(sid);
+                const current = commandScope(sid);
+                current.names = names;
+                return current;
+              } catch (error) {
+                if (availableCache.get(sid) === scope) availableCache.delete(sid);
+                throw error;
+              } finally {
+                scope.pending = null;
+              }
+            }
+
+            /** Cancelling one caller must neither block on the network nor cancel other waiters. */
+            async function waitForDirectory(pending, signal) {
+              if (!signal) return pending;
+              let onAbort;
+              const cancelled = new Promise((_, reject) => {
+                onAbort = () => reject(signal.reason);
+                signal.addEventListener('abort', onAbort, { once: true });
+              });
+              try {
+                return await Promise.race([pending, cancelled]);
+              } finally {
+                signal.removeEventListener('abort', onAbort);
+              }
+            }
+
+            /** Share one lookup; a generation change must never silently submit a prompt. */
+            async function fetchAvailable(sid, signal) {
+              if (typeof sid !== 'string' || !sid.trim()) return undefined;
+              signal?.throwIfAborted();
+              const scope = commandScope(sid);
+              scope.pending ??= loadDirectory(sid, scope);
+              const current = await waitForDirectory(scope.pending, signal);
+              signal?.throwIfAborted();
+              if (availableCache.get(sid) !== current) throw new Error(tOrch('cmdExpired'));
+              return current;
+            }
+
+            /** Capture identity, never the mutable composer context, when issuing a claim. */
+            function makeClaim(sid, cmdName, scope) {
+              if (!scope?.names?.has(cmdName) || availableCache.get(sid) !== scope) return undefined;
+              return {
+                name: cmdName,
+                token: '/' + cmdName + ' ',
+                hint: COMMANDS[cmdName].hint,
+                submit: async (args) => {
+                  if (availableCache.get(sid) !== scope) return { kind: 'error', text: tOrch('cmdExpired') };
+                  const suffix = typeof args === 'string' && args ? ' ' + args : '';
+                  const res = await runAntigravityCommand(sid, '/' + cmdName + suffix, { recordOutput: true });
+                  if (!res?.ok) return { kind: 'error', text: res?.error?.message || 'Command failed' };
+                  return res.value?.result?.kind === 'error' ? res.value.result : { kind: 'success' };
+                },
+              };
+            }
+
+            /** Return the host pick shape only for a currently available claim. */
+            function pickOutcome(claim) {
+              return claim ? { claim } : undefined;
+            }
+
+            /** Keep row identity stable within a generation, but distinct for each command. */
+            function candidateValue(scope, name) {
+              return scope.id + ':' + name;
+            }
+
+            /** Enter and persisted chips must surface lookup failures rather than sending a prompt. */
+            async function resolveClaim(sid, token, signal) {
+              if (!token?.startsWith('/') || !Object.hasOwn(COMMANDS, token.slice(1))) return undefined;
+              const scope = await fetchAvailable(sid, signal);
+              if (scope && availableCache.get(sid) !== scope) throw new Error(tOrch('cmdExpired'));
+              return makeClaim(sid, token.slice(1), scope);
+            }
 
             tCtx.effect?.(() => inputTriggers.registerSource({
               trigger: '/',
               name: 'antigravity',
               order: 2,
               warm: (session) => {
-                fetchAvailable(session?.sessionId, undefined, true).catch(() => {});
+                fetchAvailable(session?.sessionId).catch(() => {});
               },
               candidates: async (session, req) => {
                 if (req?.position !== 'leading') return [];
-                const avail = await fetchAvailable(session?.sessionId, req?.signal, true);
-                const allItems = [];
-                if (avail.has('orchestrator')) {
-                  allItems.push({
-                    name: 'orchestrator',
-                    label: tOrch('cmdLabel'),
-                    icon: OrchestratorMenuIcon,
-                    section: tOrch('cmdSection'),
-                    description: tOrch('cmdDesc'),
-                    hint: COMMAND_HINTS.orchestrator,
-                  });
-                }
-                if (avail.has('swarm')) {
-                  allItems.push({
-                    name: 'swarm',
-                    label: tSwarm('cmdLabel'),
-                    icon: SwarmMenuIcon,
-                    section: tSwarm('cmdSection'),
-                    description: tSwarm('cmdDesc'),
-                    hint: COMMAND_HINTS.swarm,
-                  });
-                }
+                const scope = await fetchAvailable(session?.sessionId, req?.signal).catch(() => null);
+                if (!scope || availableCache.get(session.sessionId) !== scope) return [];
+                const allItems = Object.entries(COMMANDS)
+                  .filter(([name]) => scope.names.has(name))
+                  .map(([name, { t, icon, hint }]) => ({
+                    name, icon, hint,
+                    value: candidateValue(scope, name),
+                    label: t('cmdLabel'),
+                    section: t('cmdSection'),
+                    description: t('cmdDesc'),
+                  }));
                 const q = typeof req?.query === 'string' ? req.query.trim().toLowerCase() : '';
                 if (!q) return allItems;
                 return allItems.filter((item) => item.name.includes(q) || item.label.toLowerCase().includes(q));
               },
-              onPick: (pick) => ({
-                claim: makeClaim(pick.session, pick.candidate.name),
-              }),
+              onPick: ({ session, candidate }) => {
+                const sid = session?.sessionId;
+                const scope = availableCache.get(sid);
+                if (!scope || candidate.value !== candidateValue(scope, candidate.name)) return undefined;
+                return pickOutcome(makeClaim(sid, candidate.name, scope));
+              },
               matchSpace: (session, token) => {
-                const cmdName = token === '/orchestrator' ? 'orchestrator' : token === '/swarm' ? 'swarm' : null;
-                if (!cmdName) return undefined;
-                const cached = session?.sessionId ? availableCache.get(session.sessionId) : undefined;
-                if (cached && !cached.has(cmdName)) return undefined;
-                return { claim: makeClaim(session, cmdName) };
+                if (!token?.startsWith('/')) return undefined;
+                const sid = session?.sessionId;
+                const scope = availableCache.get(sid);
+                if (scope?.pending) return undefined;
+                return pickOutcome(makeClaim(sid, token.slice(1), scope));
               },
-              matchClaim: async (session, token, signal) => {
-                const cmdName = token === '/orchestrator' ? 'orchestrator' : token === '/swarm' ? 'swarm' : null;
-                if (!cmdName) return undefined;
-                const avail = await fetchAvailable(session?.sessionId, signal, true);
-                if (!avail.has(cmdName)) return undefined;
-                return makeClaim(session, cmdName);
-              },
+              matchClaim: (session, token, signal) => resolveClaim(session?.sessionId, token, signal),
               matchEnter: async (session, line, signal) => {
-                const trimmed = typeof line === 'string' ? line.trim() : '';
-                if (!trimmed.startsWith('/')) return undefined;
-                const ws = trimmed.search(/\s/u);
-                const token = ws === -1 ? trimmed : trimmed.slice(0, ws);
-                const cmdName = token.slice(1).toLowerCase();
-                if (cmdName !== 'orchestrator' && cmdName !== 'swarm') return undefined;
-                const avail = await fetchAvailable(session?.sessionId, signal, true);
-                if (!avail.has(cmdName)) return undefined;
-                return { claim: makeClaim(session, cmdName) };
+                const token = typeof line === 'string' ? line.trim().split(/\s+/u)[0].toLowerCase() : '';
+                return pickOutcome(await resolveClaim(session?.sessionId, token, signal));
               },
             }), 'antigravity: slash menu source');
             return undefined;

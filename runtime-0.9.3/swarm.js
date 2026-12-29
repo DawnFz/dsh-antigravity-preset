@@ -27,6 +27,7 @@ import {
 import {
   SWARM_EVENTS,
   createSwarmProjection,
+  createPresetLifecycle,
   findShellMutationReason,
   formatRoute,
   normalizeRoute,
@@ -263,7 +264,6 @@ export async function apply(ctx, config = {}) {
     ? llmMod.createUserMessage
     : ({ content, source }) => ({ role: 'user', content, source });
   const brandString = typeof brandMod?.brandString === 'function' ? brandMod.brandString : (s) => s;
-  const scopeKey = typeof scopeMod?.scopeOf === 'function' ? scopeMod.scopeOf(ctx) : undefined;
   const SessionClass = sessionMod?.Session;
   const appendPluginRecord = sessionMod?.appendPluginRecord;
 
@@ -285,6 +285,7 @@ export async function apply(ctx, config = {}) {
     : 120_000;
 
   const readState = (session) => projectionHandle.stateOf(session);
+  const lifecycle = createPresetLifecycle(ctx, scopeMod, readState, () => disposed);
 
   function getHostMaxActiveSubagents() {
     const direct = ctx.subagents?.maxActiveSubagents;
@@ -308,11 +309,12 @@ export async function apply(ctx, config = {}) {
     const active = activeMembers(state);
     if (active.length === 0 || active.some((m) => m.state === 'working')) return;
 
+    const guard = lifecycle.capture(rootAgent);
     const timer = setTimeout(() => {
+      if (stallTimers.get(rootAgent.id) !== timer) return;
       stallTimers.delete(rootAgent.id);
-      if (disposed) return;
+      if (!guard.isCurrent()) return;
       const latest = readState(rootAgent.session);
-      if (!latest?.enabled) return;
       const stillActive = activeMembers(latest);
       if (stillActive.length === 0 || stillActive.some((m) => m.state === 'working')) return;
 
@@ -376,6 +378,24 @@ export async function apply(ctx, config = {}) {
     }
   }
 
+  /** Roll back only resources acquired by a failed batch; never discard worker changes. */
+  async function rollbackWorker({ worktree, activation, sessionId }, caller) {
+    if (sessionId) {
+      try {
+        ctx.subagents?.interrupt?.(sessionId, { kind: 'ancestor', agent: caller });
+      } catch {
+        // Best-effort interrupt on batch rollback.
+      }
+      await disposeActivation(sessionId);
+    } else if (activation?.dispose) {
+      await activation.dispose().catch(() => {});
+    }
+    if (worktree) {
+      const result = await removeWorkerWorktree(worktree).catch(() => null);
+      if (result?.removed) worktreeRepos.delete(worktree.worktreePath);
+    }
+  }
+
   function resolveRoot(agent) {
     if (!agent) return undefined;
     if (typeof ctx.subagents?.rootOf === 'function') {
@@ -434,7 +454,8 @@ export async function apply(ctx, config = {}) {
     return domain;
   }
 
-  async function killWorker({ caller, callerName, isRoot, root, state, workerName, reason, force = false, allowDirtyPreserve = false }) {
+  async function killWorker({ caller, callerName, isRoot, root, state, guard, workerName, reason, force = false, allowDirtyPreserve = false }) {
+    guard.assertCurrent();
     const member = state.members[workerName];
     if (!member) {
       throw new Error(`Swarm worker "${workerName}" does not exist.`);
@@ -465,6 +486,7 @@ export async function apply(ctx, config = {}) {
       }
     }
 
+    guard.assertCurrent();
     if (member.sessionId && typeof ctx.subagents?.interrupt === 'function') {
       try {
         ctx.subagents.interrupt(member.sessionId, { kind: 'ancestor', agent: caller });
@@ -474,11 +496,13 @@ export async function apply(ctx, config = {}) {
     }
     if (member.sessionId) {
       await disposeActivation(member.sessionId);
+      guard.assertCurrent();
     }
 
     let worktreeResult = { removed: true };
     if (member.worktreePath) {
       worktreeResult = await removeWorkerWorktree({
+        assertCurrent: guard.assertCurrent,
         repoRoot: worktreeRepos.get(member.worktreePath),
         worktreePath: member.worktreePath,
         branch: member.worktreeBranch,
@@ -489,6 +513,7 @@ export async function apply(ctx, config = {}) {
       }
     }
 
+    guard.assertCurrent();
     recordEvent(root.session, SWARM_EVENTS.member, {
       name: workerName,
       state: 'killed',
@@ -514,6 +539,7 @@ export async function apply(ctx, config = {}) {
 
   // ── Approval Bridge, Exclusive Guard, Model Sync & Lifecycle Observers ─────
   const offApproval = registerSwarmApprovalBridge(ctx, {
+    capture: lifecycle.capture,
     resolveRoot,
     readState,
     workerNameOf,
@@ -637,18 +663,17 @@ export async function apply(ctx, config = {}) {
   ctx.on('session/event', (session, event) => {
     if (event?.type !== 'turn/start' && event?.type !== 'turn/end') return;
     if (session?.header?.origin !== 'subagent') return;
+    const agent = ctx.agents.get(session.id);
+    const resolvedRoot = agent ? resolveRoot(agent) : null;
+    const candidates = resolvedRoot
+      ? [resolvedRoot]
+      : (ctx.agents.list?.() ?? []).filter((a) => isRootSession(a.session));
+    const pending = candidates.map(root => [root, lifecycle.capture(root)]);
     queueMicrotask(() => {
-      if (disposed) return;
-      const agent = ctx.agents.get(session.id);
-      const resolvedRoot = agent ? resolveRoot(agent) : null;
       const nextWorkerState = event.type === 'turn/start' ? 'working' : 'waiting';
-      const candidates = resolvedRoot
-        ? [resolvedRoot]
-        : (ctx.agents.list?.() ?? []).filter((a) => isRootSession(a.session));
-
-      for (const rootCandidate of candidates) {
+      for (const [rootCandidate, guard] of pending) {
+        if (!guard.isCurrent()) continue;
         const state = readState(rootCandidate.session);
-        if (!state?.enabled) continue;
         for (const member of Object.values(state.members)) {
           if (member.sessionId !== session.id || member.state === 'killed') continue;
           if (nextWorkerState === 'waiting' && member.state === 'paused') {
@@ -789,6 +814,8 @@ export async function apply(ctx, config = {}) {
       if (!state.enabled) {
         throw new Error('Swarm is not enabled in this session. Ask the user to run /swarm on.');
       }
+      const guard = lifecycle.capture(root, exec.signal);
+      guard.assertCurrent();
       const { isCoordinator, callerName } = callerIdentity(caller, root, state);
       const callerRole = isCoordinator ? 'coordinator' : (state.members[callerName]?.role ?? 'worker');
       if ((callerRole === 'verifier' || callerRole === 'monitor') && READ_ONLY_BLOCKED_SWARM_ACTIONS.has(args.action)) {
@@ -967,6 +994,7 @@ export async function apply(ctx, config = {}) {
             );
           }
 
+          guard.assertCurrent();
           const workspace = args.workspace ?? (state.defaultWorktree ? 'worktree' : 'inherit');
           const needsWorktree = workspace === 'worktree' || workspace === 'share' || workspace === 'branch';
           const workingDirSvc = typeof ctx.get === 'function' ? ctx.get('workingDirectory') : ctx.workingDirectory;
@@ -979,9 +1007,11 @@ export async function apply(ctx, config = {}) {
           const createdBatch = [];
           try {
             for (const target of targets) {
+              guard.assertCurrent();
               let worktree = null;
               if (needsWorktree) {
                 worktree = await createWorkerWorktree({
+                  assertCurrent: guard.assertCurrent,
                   cwd: parentCwd,
                   workerName: target.name,
                   mode: workspace,
@@ -989,57 +1019,38 @@ export async function apply(ctx, config = {}) {
                 worktreeRepos.set(worktree.worktreePath, worktree.repoRoot);
               }
 
-              let activation;
-              try {
-                activation = await ctx.subagents.startActivation({
-                  provider,
-                  parent: caller,
-                  name: target.name,
-                  label: clipText(target.brief, 80),
-                  ...(worktree ? { cwd: worktree.worktreePath } : {}),
-                  prompt: [{
-                    type: 'text',
-                    text: buildWorkerPrompt({
-                      workerName: target.name,
-                      parentName: callerName,
-                      role,
-                      brief: target.brief,
-                      workspace,
-                      cwd: worktree?.worktreePath ?? parentCwd,
-                      swarmTitle: state.title,
-                    }),
-                  }],
-                  ...(route ? { agentOptions: route } : {}),
-                  signal: exec.signal,
-                  delivery: 'parent',
-                });
-              } catch (error) {
-                if (worktree) {
-                  await removeWorkerWorktree({ ...worktree, force: true });
-                  worktreeRepos.delete(worktree.worktreePath);
-                }
-                throw error;
-              }
-
-              const sessionId = activation?.childId ?? activation?.id ?? null;
-              trackActivation(sessionId, activation);
-              createdBatch.push({ target, worktree, activation, sessionId });
+              const item = { target, worktree };
+              createdBatch.push(item);
+              guard.assertCurrent();
+              const activation = await ctx.subagents.startActivation({
+                provider,
+                parent: caller,
+                name: target.name,
+                label: clipText(target.brief, 80),
+                ...(worktree ? { cwd: worktree.worktreePath } : {}),
+                prompt: [{
+                  type: 'text',
+                  text: buildWorkerPrompt({
+                    workerName: target.name,
+                    parentName: callerName,
+                    role,
+                    brief: target.brief,
+                    workspace,
+                    cwd: worktree?.worktreePath ?? parentCwd,
+                    swarmTitle: state.title,
+                  }),
+                }],
+                ...(route ? { agentOptions: route } : {}),
+                signal: exec.signal,
+                delivery: 'parent',
+              });
+              item.sessionId = activation?.childId ?? activation?.id ?? null;
+              item.activation = activation;
+              trackActivation(item.sessionId, activation);
+              guard.assertCurrent();
             }
           } catch (batchError) {
-            for (const item of createdBatch.reverse()) {
-              if (item.sessionId && typeof ctx.subagents?.interrupt === 'function') {
-                try {
-                  ctx.subagents.interrupt(item.sessionId, { kind: 'ancestor', agent: caller });
-                } catch {
-                  // Best-effort interrupt on batch rollback.
-                }
-              }
-              if (item.sessionId) await disposeActivation(item.sessionId);
-              if (item.worktree) {
-                await removeWorkerWorktree({ ...item.worktree, force: true }).catch(() => {});
-                worktreeRepos.delete(item.worktree.worktreePath);
-              }
-            }
+            for (const item of createdBatch.reverse()) await rollbackWorker(item, caller);
             throw batchError;
           }
 
@@ -1107,6 +1118,7 @@ export async function apply(ctx, config = {}) {
           exec.signal,
         );
 
+        guard.assertCurrent();
         if (targetName === 'coordinator') {
           if (!isCoordinator) {
             throw new Error('Only the coordinator can switch its own model.');
@@ -1129,7 +1141,7 @@ export async function apply(ctx, config = {}) {
           };
         }
 
-        const member = state.members[targetName];
+        const member = readState(root.session).members[targetName];
         if (!member) {
           throw new Error(`Swarm worker "${targetName}" does not exist.`);
         }
@@ -1190,11 +1202,13 @@ export async function apply(ctx, config = {}) {
           throw new Error(`Worker "@${targetName}" has no worktree branch to land (workspace: ${member.workspace}).`);
         }
         const landed = await landWorkerWorktree({
+          assertCurrent: guard.assertCurrent,
           repoRoot: member.worktreePath ? worktreeRepos.get(member.worktreePath) : undefined,
           worktreePath: member.worktreePath,
           branch: member.worktreeBranch,
           strategy: args.strategy ?? 'auto',
         });
+        guard.assertCurrent();
         if (!landed.landed) {
           throw new Error(landed.error || `Failed to land @${targetName} (${member.worktreeBranch}).`);
         }
@@ -1232,6 +1246,7 @@ export async function apply(ctx, config = {}) {
           throw new Error('Cannot kill coordinator.');
         }
         await killWorker({
+          guard,
           caller,
           callerName,
           isRoot: isCoordinator,
@@ -1300,6 +1315,8 @@ export async function apply(ctx, config = {}) {
       if (!state.enabled) {
         throw new Error('Swarm is not enabled in this session.');
       }
+      const guard = lifecycle.capture(root, exec.signal);
+      guard.assertCurrent();
       const message = typeof args.message === 'string' ? args.message.trim() : '';
       if (!message) {
         throw new Error('swarm_post requires a non-empty `message`.');
@@ -1338,6 +1355,7 @@ export async function apply(ctx, config = {}) {
             [{ type: 'text', text: `[swarm board | from @${callerName}]\n${message}` }],
             { signal: exec.signal },
           );
+          guard.assertCurrent();
           delivered.push(target);
           if (target === 'coordinator') {
             clearStallTimer(root.id);
@@ -1356,6 +1374,7 @@ export async function apply(ctx, config = {}) {
             }
           }
         } catch {
+          guard.assertCurrent();
           skipped.push(target);
         }
       }
@@ -1381,13 +1400,14 @@ export async function apply(ctx, config = {}) {
     name: 'swarm',
     description: 'Enable or manage native multi-agent Swarm collaboration',
     hint: '[on|off|status|title|config|board|land|kill|<task>]',
-    handler: async ({ agent, rawInput }) => {
+    handler: lifecycle.command(async ({ agent, rawInput }, guard) => {
         if (!isRootSession(agent?.session)) {
           return { kind: 'error', text: '/swarm can only be used in the root session.' };
         }
         const tokens = tokenizeArgs(rawInput);
         const sub = (tokens[0] ?? 'status').toLowerCase();
         const domain = await ensureDefaultsDomain();
+        guard.assertCurrent();
         const saved = readSwarmDefaults(domain);
         const state = readState(agent.session);
         const hostMax = getHostMaxActiveSubagents();
@@ -1437,6 +1457,7 @@ export async function apply(ctx, config = {}) {
           const preservedUnmerged = [];
           for (const member of active) {
             const killed = await killWorker({
+              guard,
               caller: agent,
               callerName: 'coordinator',
               isRoot: true,
@@ -1447,6 +1468,7 @@ export async function apply(ctx, config = {}) {
               force: false,
               allowDirtyPreserve: true,
             }).catch(() => null);
+            guard.assertCurrent();
             if (killed && !killed.worktreeResult?.removed && member.worktreePath) {
               if (killed.worktreeResult?.unmerged) {
                 preservedUnmerged.push(`@${member.name} (${member.worktreeBranch}, ${killed.worktreeResult.aheadCommits} commit(s)): ${member.worktreePath}`);
@@ -1481,6 +1503,7 @@ export async function apply(ctx, config = {}) {
           if (key === 'worktree' && (val === 'on' || val === 'off')) {
             const defaultWorktree = val === 'on';
             await writeSwarmDefaults(domain, { defaultWorktree });
+            guard.assertCurrent();
             if (state.enabled) recordEvent(agent.session, SWARM_EVENTS.config, { defaultWorktree });
             return { kind: 'success', text: `Swarm default worktree set to ${val}.` };
           }
@@ -1490,12 +1513,14 @@ export async function apply(ctx, config = {}) {
               return { kind: 'error', text: 'Swarm max-workers must be an integer between 1 and 16.' };
             }
             await writeSwarmDefaults(domain, { maxWorkers: n });
+            guard.assertCurrent();
             if (state.enabled) recordEvent(agent.session, SWARM_EVENTS.config, { maxWorkers: n });
             const note = n > hostMax ? ` (effective spawn cap limited by host maxActiveSubagents=${hostMax})` : '';
             return { kind: 'success', text: `Swarm max-workers set to ${n}${note}.` };
           }
           if (key === 'approval' && ['delegate-root', 'auto-read', 'strict'].includes(val)) {
             await writeSwarmDefaults(domain, { approvalPolicy: val });
+            guard.assertCurrent();
             if (state.enabled) recordEvent(agent.session, SWARM_EVENTS.config, { approvalPolicy: val });
             return { kind: 'success', text: `Swarm approval policy set to ${val}.` };
           }
@@ -1528,11 +1553,13 @@ export async function apply(ctx, config = {}) {
             return { kind: 'error', text: `Worker "@${target}" has no worktree branch to land.` };
           }
           const landed = await landWorkerWorktree({
+            assertCurrent: guard.assertCurrent,
             repoRoot: member.worktreePath ? worktreeRepos.get(member.worktreePath) : undefined,
             worktreePath: member.worktreePath,
             branch: member.worktreeBranch,
             strategy,
           });
+          guard.assertCurrent();
           if (!landed.landed) {
             return { kind: 'error', text: landed.error || `Failed to land "@${target}".` };
           }
@@ -1568,6 +1595,7 @@ export async function apply(ctx, config = {}) {
             for (const member of active) {
               try {
                 await killWorker({
+                  guard,
                   caller: agent,
                   callerName: 'coordinator',
                   isRoot: true,
@@ -1578,6 +1606,7 @@ export async function apply(ctx, config = {}) {
                 });
                 killedCount += 1;
               } catch (error) {
+                guard.assertCurrent();
                 failed.push(`@${member.name}: ${error instanceof Error ? error.message : String(error)}`);
               }
             }
@@ -1591,6 +1620,7 @@ export async function apply(ctx, config = {}) {
           }
           try {
             await killWorker({
+              guard,
               caller: agent,
               callerName: 'coordinator',
               isRoot: true,
@@ -1660,6 +1690,6 @@ export async function apply(ctx, config = {}) {
         }
 
         return { kind: 'error', text: `Unknown subcommand "${sub}".\n\n${SWARM_COMMAND_USAGE}` };
-      },
-  }, scopeKey), 'antigravity: /swarm command');
+      }),
+  }, lifecycle.scopeKey), 'antigravity: /swarm command');
 }

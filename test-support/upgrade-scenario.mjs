@@ -54,7 +54,7 @@ async function command(api, agent, line) {
 }
 
 /** Exercise both live command handlers and the data a client would receive, without calling an LLM. */
-async function checkAgent(ctx, agent, { friction = 2, version = target } = {}) {
+async function checkAgent(ctx, agent, { friction = 2, version = target, enabled = false } = {}) {
   const legacyTools = version === '0.8.9';
   const api = await projections();
   const tools = ctx.get('tools').getAll(agent).map(tool => tool.name);
@@ -70,6 +70,7 @@ async function checkAgent(ctx, agent, { friction = 2, version = target } = {}) {
   const { values, meta } = ctx.get('sessionProjections').getProjections(agent.session);
   for (const key of [api.ORCHESTRATOR_PROJECTION_KEY, api.SWARM_PROJECTION_KEY]) {
     assert.equal(meta[key]?.error, false, key);
+    assert.equal(values[key].enabled, enabled, `${key} in ${version}`);
   }
   assert.equal(values[api.ORCHESTRATOR_PROJECTION_KEY].frictionThreshold, friction);
 }
@@ -112,8 +113,21 @@ async function exercise(ctx) {
       const api = await projections();
       // Check a shared default separately from an event that belongs only to this session.
       await command(api, old.agent, '/orchestrator config auto-review off');
-      appendPluginRecord(old.agent.session, api.ORCHESTRATOR_EVENTS.config, { frictionThreshold: prior.friction });
-      await checkAgent(ctx, old.agent, prior);
+      // Older folds keep both features enabled across a real round trip. The candidate
+      // must replay the same records correctly, even while the old scope remains live.
+      appendPluginRecord(old.agent.session, api.ORCHESTRATOR_EVENTS.config, {
+        enabled: true, autoReview: false, frictionThreshold: prior.friction,
+      });
+      appendPluginRecord(old.agent.session, api.SWARM_EVENTS.config, { enabled: true });
+      await checkAgent(ctx, old.agent, { ...prior, enabled: true });
+      const other = 'upgrade-switch';
+      const unregister = await registry.register({ id: other, plugins: [] });
+      try {
+        await registry.select(old.agent, other);
+        await registry.select(old.agent, preset);
+      } finally {
+        await unregister();
+      }
     }
     await update(ctx);
     current = await create();

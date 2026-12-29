@@ -41,7 +41,7 @@
   </tr>
 </table>
 
-**Google Antigravity Agent Mode Plugin** for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) (`v0.9.2`, requires DSH `^0.4.0-rc.1`).
+**Google Antigravity Agent Mode Plugin** for [DeepSeek Harness (DSH)](https://github.com/deepseek-ai/deepseek-harness) (`v0.9.3`, requires DSH `^0.4.0-rc.1`).
 
 > **Recommended Companion**: Pair with **[Antigravity Theme (`dsh-antigravity-theme`)](https://github.com/DawnFz/dsh-antigravity-theme)** (zero hard dependency — install or uninstall independently) for an experience closer to native Antigravity.
 
@@ -142,6 +142,8 @@ Typing `/` presents a dedicated **`Antigravity`** group above/outside generic ho
 - **`Orchestrator`** (`/orchestrator`) — blue swap icon, capitalized label, localized English/Chinese descriptions
 - **`Swarm`** (`/swarm`) — purple cluster icon, capitalized label, localized English/Chinese descriptions
 
+Space completes a command only after the host confirms it is available in this session. Switching to another preset turns off Orchestrator and Swarm and clears their dock bars and command feedback. Switching back to Antigravity Mode keeps both off until you run `/orchestrator on` or `/swarm on` again. Saved defaults are preserved.
+
 ---
 
 ## Dual-Model Orchestrator (`/orchestrator`)
@@ -201,9 +203,9 @@ Right-sidebar **`Swarm`** panel features:
 3. **Restart DSH Desktop** so Host HTTP routes and projections register cleanly.
 4. Select **「Antigravity 模式」** as the session preset.
 
-### Updating from 0.8.9, 0.8.10, 0.9.0 or 0.9.1
+### Updating an existing installation
 
-In **Plugins → Antigravity Mode**, update directly to `0.9.2`. There is no need to disable or uninstall the plugin, even if an earlier attempt rolled back to `0.8.9`. You can skip `0.8.10`.
+In **Plugins → Antigravity Mode**, update directly to `0.9.3`. There is no need to disable or uninstall the plugin first.
 
 If DSH says the update is installed but requires a restart, an existing session may still be using the old code. Let active tasks finish, then restart DSH. You don't need to reinstall. A message saying the previous version was restored means the update actually failed.
 
@@ -213,7 +215,7 @@ If DSH says the update is installed but requires a restart, an existing session 
 
 The five source-only suites cover Host contracts, tools, Orchestrator, Swarm, and upgrades. Derive compatibility from schemas and test aliases, placeholders, conflicts, zero side effects on invalid input, guards and previews. Document exceptions. The upgrade tests require a full Git checkout, `tar` and `node`. They run the installed DSH updater and session services in a temporary `DSH_HOME`, substituting offline files only for package lookup, installation and removal. They do not contact npm or change the desktop profile.
 
-Host and preset modules live in `runtime-0.9.2/`. Each release uses a distinct directory so active sessions can retain older code without mixing modules. Upgrade fixtures cover `0.8.9`, `0.8.10`, `0.9.0` and `0.9.1`. Before the manifest advances, only a temporary copy uses the next version’s runtime directory.
+Host and preset modules live in `runtime-0.9.3/`. Each release uses a distinct directory so active sessions can retain older code without mixing modules. Upgrade fixtures cover `0.8.9`, `0.8.10`, `0.9.0`, `0.9.1` and `0.9.2`. Before the manifest advances, only a temporary copy uses the next version’s runtime directory.
 
 ```powershell
 # 1. Syntax & manifest check
